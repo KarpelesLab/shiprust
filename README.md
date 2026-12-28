@@ -146,6 +146,23 @@ itself.
   member added to the workspace above. The git repository is made without
   `git`, on the branch your git configuration names (`init.defaultBranch`),
   `master` without one.
+- `ship package`: `--list`, `--no-verify`, `--no-metadata`,
+  `--allow-dirty`, `--exclude-lockfile`, `-p`, `--workspace`, `--exclude`,
+  features, `--target-dir`. The archive inside the `.crate` file is byte
+  for byte cargo's (file list, rewritten `Cargo.toml`, `Cargo.lock`,
+  `.cargo_vcs_info.json`); only its gzip compression differs. It is then
+  unpacked and built by `ship`.
+- `ship publish`: `--dry-run`, `--registry`, `--index`, `--no-verify`,
+  `--allow-dirty`, `-p`, `--workspace` (in dependency order). cargo's
+  upload, then the wait for the index (`publish.timeout`).
+- `ship login` and `ship logout`: the token of `$CARGO_HOME/
+  credentials.toml`, read from standard input. Tokens also come from
+  `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_<NAME>_TOKEN` and the
+  configuration, and are sent to a registry that says `auth-required`.
+- `ship yank` (`--version`, `--undo`), `ship owner` (`--add`, `--remove`,
+  `--list`) and `ship search` (`--limit`).
+- `ship vendor`: `[path]`, `--sync`, `--no-delete`, `--versioned-dirs`,
+  `--respect-source-config`, for packages of registries.
 - `ship toolchain`, `ship component` and `ship target`: see
   [Toolchains](#toolchains).
 - `ship gc`: see [Cleanup](#cleanup).
@@ -156,17 +173,18 @@ itself.
 
 ## Not supported yet
 
-- The other cargo commands: `config`, `info`, `login`, `logout`, `miri`,
-  `owner`, `package`, `publish`, `read-manifest`, `report`, `search`,
-  `vendor`, `verify-project`, `yank`. Each is refused:
+- The other cargo commands: `config`, `info`, `miri`, `read-manifest`,
+  `report`, `verify-project`. Each is refused:
   ``ship: `miri` is not supported yet``.
+- Credential providers other than cargo's `cargo:token`, and asymmetric
+  tokens. `ship vendor` of a git dependency, or without
+  `--respect-source-config` when the configuration replaces crates.io.
 - `-p` naming a dependency that is in the graph but that the selected
   features and platform do not build (one for another platform).
 - `ship rustc --print`, `ship fix --edition` across packages on different
   editions (and its rewriting of the manifest), `ship fmt
   --message-format`, `ship update --breaking`.
-- Registries with a git index, registries that need authentication
-  (no token is ever sent), the replacement of a source other than
+- Registries with a git index, the replacement of a source other than
   crates.io (so a vendored git dependency) or by a git repository.
 - `ship tree` with several `--target` or `-e public`; `ship add
   --registry`, `--public` and `--base`.
