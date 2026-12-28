@@ -202,7 +202,7 @@ pub fn packages(
     // be asked of it.
     let is_member = |spec: &str| members.iter().any(|c| member_matches(spec, c));
     let used: Vec<Candidate<'_>> = if args.packages.iter().all(|spec| is_member(spec)) {
-        Vec::new()
+        members.clone()
     } else {
         if !args.features.is_empty() || args.all_features || args.no_default_features {
             return Err("cannot specify features for packages outside of workspace".to_string());
