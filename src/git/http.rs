@@ -276,8 +276,12 @@ fn request_once(
         .header("User-Agent", USER_AGENT)
         .header("Accept-Encoding", "identity")
         .decompress(false)
-        .follow_redirects(false)
-        .proxy_resolver(std::sync::Arc::new(rsurl::net::from_env()));
+        .follow_redirects(false);
+    // Only when the environment names a proxy for this URL: a request given
+    // a resolver does not share connections, even if the answer is "direct".
+    if crate::registry::http::proxied(url) {
+        request = request.proxy_resolver(std::sync::Arc::new(rsurl::net::from_env()));
+    }
     for (name, value) in headers {
         request = request.header(name, value);
     }

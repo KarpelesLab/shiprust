@@ -69,17 +69,19 @@ fn fetch_once<W: Write>(
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<String, Error> {
     let other = |e: &dyn std::fmt::Display| Error::Other(e.to_string());
-    let mut body = rsurl::Request::get(url)
+    let mut request = rsurl::Request::get(url)
         .map_err(|e| other(&e))?
         .header("User-Agent", USER_AGENT)
         .header("Accept-Encoding", "identity")
         .decompress(false)
-        .follow_redirects(false)
-        // The proxy the environment names (`https_proxy`, `no_proxy`, ...),
-        // as rustup and cargo use it.
-        .proxy_resolver(std::sync::Arc::new(rsurl::net::from_env()))
-        .send_reader()
-        .map_err(|e| other(&e))?;
+        .follow_redirects(false);
+    // The proxy the environment names (`https_proxy`, `no_proxy`, ...), as
+    // rustup and cargo use it. Only when there is one: a request given a
+    // resolver does not share connections, even if the answer is "direct".
+    if crate::registry::http::proxied(url) {
+        request = request.proxy_resolver(std::sync::Arc::new(rsurl::net::from_env()));
+    }
+    let mut body = request.send_reader().map_err(|e| other(&e))?;
     match body.status() {
         200 => {}
         404 => return Err(Error::NotFound),
