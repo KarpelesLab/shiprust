@@ -25,6 +25,7 @@ fn real_lock() {
         locked: env("SHIP_RESOLVE_LOCKED").is_some(),
         rust_version_policy: None,
         toolchain: env("SHIP_RESOLVE_RUSTC").and_then(|v| RustVersion::parse(&v)),
+        ..ResolveOptions::default()
     };
     let previous = match env("SHIP_RESOLVE_KEEP") {
         Some(_) => fs::read_to_string(dir.join("Cargo.lock")).ok(),

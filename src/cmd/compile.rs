@@ -356,6 +356,7 @@ pub fn prepare(
             minor: version.minor,
             patch: version.patch,
         }),
+        ..ResolveOptions::default()
     };
     let lock_path = ws.root_dir.join("Cargo.lock");
     let previous = match std::fs::read_to_string(&lock_path) {

@@ -142,9 +142,36 @@ impl RustVersionPolicy {
     }
 }
 
+/// What a resolution forgets of the previous lock file: `ship update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Unlock {
+    /// Nothing: every locked version is kept while the manifests allow it.
+    #[default]
+    Nothing,
+    /// Everything: each dependency gets the newest version it can.
+    Everything,
+    /// These packages, as cargo's `update <spec>`: each may move, what
+    /// depends on them follows, and their own dependencies stay where they
+    /// are unless the new version cannot do with them.
+    Packages {
+        /// The packages, as the lock file has them.
+        ids: Vec<PackageId>,
+        /// `--recursive`: everything they depend on may move too.
+        recursive: bool,
+        /// `--precise`: the version the one registry package of `ids`
+        /// must get, or the commit its git repository must be at.
+        precise: Option<String>,
+    },
+}
+
 /// How to resolve.
 #[derive(Debug, Clone, Default)]
 pub struct ResolveOptions {
+    /// What to forget of the lock file.
+    pub unlock: Unlock,
+    /// Whether to find, for every registry package, the newest version
+    /// there is ([`Resolve::latest`]): the registry is asked about each.
+    pub find_latest: bool,
     /// `--locked`: fail if the lock file is missing or would change.
     pub locked: bool,
     /// The policy for versions that need a newer Rust; `None` is the
@@ -215,9 +242,17 @@ pub struct Resolve {
     lock_status: LockStatus,
     added: Vec<PackageId>,
     removed: Vec<PackageId>,
+    latest: HashMap<PackageId, crate::semver::Version>,
 }
 
 impl Resolve {
+    /// The newest version of the package `id` its registry has, when that
+    /// is newer than the one in use. Known only when the resolution was
+    /// asked for it ([`ResolveOptions::find_latest`]).
+    pub fn latest(&self, id: &PackageId) -> Option<&crate::semver::Version> {
+        self.latest.get(id)
+    }
+
     /// Every package, sorted by name, version and source.
     pub fn packages(&self) -> &[ResolvedPackage] {
         &self.packages
@@ -401,8 +436,10 @@ pub fn resolve(
         member_summaries.push(sources.add_local(member)?);
     }
     let locks = match &previous_lock {
-        Some(lock) => previous_locks(ws, sources, lock, &member_summaries),
-        None => Locks::default(),
+        Some(lock) if options.unlock != Unlock::Everything => {
+            previous_locks(ws, sources, lock, &member_summaries, &options.unlock)?
+        }
+        _ => Locks::default(),
     };
 
     let policy = options
@@ -426,6 +463,11 @@ pub fn resolve(
         .map(|summary| pool.add_local(summary.clone()))
         .collect();
     let solution = version::solve(&mut pool, &roots, progress)?;
+    let latest = if options.find_latest {
+        pool.latest(&solution.packages, progress)?
+    } else {
+        HashMap::new()
+    };
     let packages = graph(&mut pool, &solution, &roots)?;
     check_cycles(&packages)?;
     if let Some(previous) = &previous_lock {
@@ -531,6 +573,7 @@ pub fn resolve(
         lock_status,
         added,
         removed,
+        latest,
     })
 }
 
@@ -544,7 +587,8 @@ fn previous_locks(
     sources: &mut Sources<'_>,
     lock: &Lockfile,
     members: &[Arc<Summary>],
-) -> Locks {
+    unlock: &Unlock,
+) -> Result<Locks, ResolveError> {
     let entries: HashMap<PackageId, &lock::Package> =
         lock.packages.iter().map(|p| (p.id(), p)).collect();
     let mut by_name: HashMap<&str, Vec<&lock::Package>> = HashMap::new();
@@ -563,6 +607,65 @@ fn previous_locks(
             }
         }
     };
+    // What `ship update` moves: not locked, and not preferred either.
+    let mut locks = Locks::default();
+    if let Unlock::Packages {
+        ids,
+        recursive,
+        precise,
+    } = unlock
+    {
+        for id in ids {
+            // The packages of a git repository move together.
+            let group: Vec<PackageId> = match &id.source {
+                Some(source) if source.is_git() => lock
+                    .packages
+                    .iter()
+                    .filter(|p| {
+                        p.source
+                            .as_ref()
+                            .is_some_and(|other| git_source::same_source(other, source))
+                    })
+                    .map(|p| p.id())
+                    .collect(),
+                _ => vec![id.clone()],
+            };
+            for id in group {
+                if *recursive {
+                    unpin(id, &mut avoid);
+                } else if entries.contains_key(&id) {
+                    avoid.insert(id);
+                }
+            }
+        }
+        if let (Some(precise), Some(id)) = (precise, ids.first()) {
+            match &id.source {
+                Some(source) if source.is_git() => {
+                    let full =
+                        precise.len() == 40 && precise.bytes().all(|b| b.is_ascii_hexdigit());
+                    if !full {
+                        return Err(ResolveError::Unsupported(format!(
+                            "`--precise {precise}` for a git dependency: only a full commit \
+                             hash is supported yet"
+                        )));
+                    }
+                    let mut pinned = source.without_precise();
+                    pinned.precise = Some(precise.to_ascii_lowercase());
+                    sources.pin(&pinned);
+                }
+                Some(_) => {
+                    let version = precise.parse().map_err(|_| {
+                        ResolveError::Graph(format!(
+                            "invalid version format for precise version `{precise}`"
+                        ))
+                    })?;
+                    locks.precise = Some((id.clone(), version));
+                }
+                None => {}
+            }
+        }
+    }
+    let moved = avoid.clone();
     let mut todo: Vec<(Arc<Summary>, bool)> = members.iter().map(|s| (s.clone(), true)).collect();
     let mut visited: HashSet<Location> = HashSet::new();
     while let Some((summary, member)) = todo.pop() {
@@ -599,9 +702,11 @@ fn previous_locks(
         }
     }
 
-    let mut locks = Locks::default();
     for package in &lock.packages {
         let id = package.id();
+        if moved.contains(&id) {
+            continue;
+        }
         locks.previous.insert(id.clone(), package.checksum.clone());
         if avoid.contains(&id) {
             continue;
@@ -628,7 +733,7 @@ fn previous_locks(
     for list in locks.by_name.values_mut() {
         list.sort();
     }
-    locks
+    Ok(locks)
 }
 
 /// The packages of a solution with their edges, sorted.

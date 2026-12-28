@@ -55,6 +55,9 @@ pub(super) struct Locks {
     /// Every package of the previous lock file with its checksum: these
     /// are preferred over other versions, and may be yanked.
     pub previous: HashMap<PackageId, Option<String>>,
+    /// `ship update --precise`: the locked package to move, and the
+    /// version to move it to.
+    pub precise: Option<(PackageId, Version)>,
 }
 
 impl Locks {
@@ -236,6 +239,16 @@ impl<'s, 'a> Pool<'s, 'a> {
                 });
             return None;
         };
+        // What asked for the package `--precise` moves now gets that
+        // version or nothing.
+        let precise = self.locks.precise.as_ref().and_then(|(old, version)| {
+            let same = match (&old.source, dep.location.source_id()) {
+                (Some(a), Some(b)) => super::git_source::same_source(a, b),
+                _ => false,
+            };
+            (locked.is_none() && same && old.name == dep.package && dep.matches(&old.version))
+                .then(|| version.clone())
+        });
         let mut list: Vec<Pkg> = listing
             .iter()
             .copied()
@@ -246,6 +259,10 @@ impl<'s, 'a> Pool<'s, 'a> {
                     None => dep.matches(&summary.id.version),
                 };
                 fits && (!summary.yanked || self.locks.previous.contains_key(&summary.id))
+            })
+            .filter(|&pkg| match &precise {
+                Some(version) => self.summaries[pkg as usize].id.version == *version,
+                None => true,
             })
             .collect();
         let prefer_msrv = !self.rust_versions.is_empty();
@@ -266,6 +283,58 @@ impl<'s, 'a> Pool<'s, 'a> {
         let list = Rc::new(list);
         self.candidates.insert(key, list.clone());
         Some(list)
+    }
+
+    /// Has every version of the remote packages among `packages` listed,
+    /// asking the sources for those that are not, and gives for each the
+    /// newest version that is not yanked when it is newer than the one in
+    /// use (a pre-release only for a package that is at one).
+    pub fn latest(
+        &mut self,
+        packages: &[Pkg],
+        progress: &mut dyn FnMut(Progress<'_>),
+    ) -> Result<HashMap<PackageId, Version>, ResolveError> {
+        let mut wanted: Vec<(Pkg, Lid)> = Vec::new();
+        for &pkg in packages {
+            let summary = self.summaries[pkg as usize].clone();
+            let registry = summary
+                .location
+                .source_id()
+                .is_some_and(|source| source.is_registry());
+            if !registry {
+                continue;
+            }
+            let lid = self.lid(&summary.location, &summary.id.name);
+            if self.listings[lid as usize].is_none() {
+                self.missing
+                    .entry((summary.location.clone(), summary.id.name.clone()))
+                    .or_insert_with(|| format!("failed to list `{}`", summary.id.name));
+            }
+            wanted.push((pkg, lid));
+        }
+        if !self.missing.is_empty() {
+            self.fetch_missing(progress)?;
+        }
+        let mut latest = HashMap::new();
+        for (pkg, lid) in wanted {
+            let current = &self.summaries[pkg as usize].id;
+            let Some(listing) = &self.listings[lid as usize] else {
+                continue;
+            };
+            let newest = listing
+                .iter()
+                .map(|&other| &self.summaries[other as usize])
+                .filter(|s| !s.yanked)
+                .filter(|s| current.version.is_prerelease() || !s.id.version.is_prerelease())
+                .map(|s| &s.id.version)
+                .max();
+            if let Some(newest) = newest
+                && *newest > current.version
+            {
+                latest.insert(current.clone(), newest.clone());
+            }
+        }
+        Ok(latest)
     }
 
     /// Fetches, in one batch, what the last search missed.
