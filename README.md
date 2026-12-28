@@ -5,24 +5,28 @@
 [![docs.rs](https://img.shields.io/docsrs/shiprust)](https://docs.rs/shiprust)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`ship` is a replacement for `cargo`, with improvements. It takes the same
-commands and arguments (`ship build`, `ship test -p foo`, ...), sets up a few
-things cargo leaves to you, and then runs the real cargo:
+`ship` is a replacement for `cargo`. It takes cargo's commands and
+arguments (`ship build`, `ship test -p foo`, ...), reads the same
+`Cargo.toml`, `Cargo.lock` and `.cargo/config.toml`, and does the work
+itself: it resolves the dependencies, downloads them, and runs `rustc`. It
+does not run cargo, and does not need one installed.
+
+It is not complete. What works and what does not is listed below; what is not
+supported is refused with a message, not ignored.
+
+What it does differently from cargo:
 
 - **Target directory outside the source tree.** Each project builds into its
   own directory under `/tmp/ship`, such as
   `/tmp/ship/home-me-projects-myapp`, instead of `./target`.
 - **Old build artifacts are removed.** Whatever has not been used for a week
-  is deleted, in the background, once a day. A debug target directory no
-  longer grows without bound.
+  is deleted, in the background, once a day.
 - **`+toolchain` without rustup.** `ship +1.95 test` and `ship +nightly build`
   work on their own, and a toolchain that is missing is downloaded from the
   Rust distribution server.
-- **Builds run at low priority.** CPU niceness and I/O priority are lowered,
-  so a build does not make the machine sluggish.
-- **Builds are sized to the available memory.** The number of parallel jobs
-  is capped by the free RAM, and where the system allows it the build is kept
-  out of swap.
+- **Builds run at low priority.** CPU niceness and I/O priority are lowered.
+- **Builds are sized to the available memory.** A compilation is not started
+  while the machine is short of memory.
 
 ## Install
 
@@ -30,8 +34,60 @@ things cargo leaves to you, and then runs the real cargo:
 cargo install shiprust
 ```
 
-This installs the `ship` binary. It needs a `cargo` to run: one on `PATH`, or
-a toolchain under `~/.rustup/toolchains`.
+This installs the `ship` binary. It needs a Rust toolchain to compile with:
+one under `~/.rustup/toolchains`, a `rustc` on `PATH`, or one it downloads
+itself.
+
+## What works
+
+- `ship build`, `ship check`, `ship run`, `ship test`, with cargo's output
+  and exit statuses.
+- Package selection: `-p` (workspace members, with `*` and `?`),
+  `--workspace`, `--exclude`, default members, `--manifest-path`.
+- Target selection: `--lib`, `--bin`, `--bins`, `--example`, `--examples`,
+  `--test`, `--tests`, `--bench`, `--benches`, `--all-targets`, and
+  `required-features`.
+- Features: `-F`/`--features`, `--all-features`, `--no-default-features`.
+- Profiles: `--release`, `--profile`, and the `[profile]` tables of the
+  manifest.
+- `--target <triple>` and `build.target` (one target per build).
+- `-j`, `--keep-going`, `--locked`, `--offline`, `--frozen`, `--target-dir`,
+  `-v`, `-q`, `--color`, `--message-format short`, `-C`, `--config`.
+- Dependencies from crates.io (sparse index, no credentials), from a path,
+  and from git (anonymous HTTPS, shallow fetch, submodules; no SSH and no
+  credentials). `Cargo.lock` is read, and written when it changes.
+- Build scripts, procedural macros, workspaces, incremental compilation.
+- `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `build.rustflags`,
+  `target.<triple>.rustflags`, `target.<triple>.linker`, `build.jobs`,
+  `build.target-dir`, `RUSTC_WRAPPER`.
+- `ship run`: cargo's choice of the binary (`--bin`, `--example`,
+  `default-run`), arguments after `--`.
+- `ship test`: unit and integration tests, a test name filter, arguments
+  after `--`, `--no-run`, `--no-fail-fast`.
+- `ship --version`, `ship --list`, `ship help`, `ship --explain`, `ship gc`.
+
+`ship` builds and tests itself this way.
+
+## Not supported yet
+
+- Every other cargo command (`doc`, `bench`, `clean`, `clippy`, `fmt`,
+  `install`, `publish`, `add`, `update`, `tree`, `metadata`, ...):
+  ``ship: `doc` is not supported yet``.
+- Documentation tests. `ship test` says so and runs the other tests.
+- `-p` naming a dependency instead of a workspace member.
+- Registries other than crates.io, the git index protocol, source
+  replacement (so `cargo vendor` directories too), registries that need
+  authentication.
+- Git dependencies over SSH or with credentials.
+- `[patch]` and `[replace]`.
+- `--message-format json`, `--timings`, `--unit-graph`, `--artifact-dir`,
+  `--future-incompat-report`, `-Z` flags and `cargo-features`.
+- `[profile]` tables in `.cargo/config.toml` (a warning is printed; the ones
+  in `Cargo.toml` are used), profile `rustflags` and `trim-paths`.
+- Artifact dependencies, several build scripts in one package, per-package
+  targets, `metabuild`, path bases.
+- `target.<triple>.runner` (`ship run` and `ship test` refuse to run), the
+  `[alias]` table.
 
 ## Configuration
 
@@ -49,31 +105,33 @@ gc-max-size = "200G"
 
 | Key | Default | Meaning |
 |---|---|---|
-| `target-dir` | `true` | `false` leaves the target directory to cargo (`./target`). |
+| `target-dir` | `true` | `false` builds into `./target` at the workspace root, as cargo does. |
 | `target-root` | `<temp dir>/ship` | Directory holding the per-project target directories. |
 | `gc` | `true` | Automatic background cleanup. |
 | `gc-interval` | `"1d"` | At most one automatic cleanup per interval. |
 | `gc-max-age` | `"7d"` | Remove artifacts not used for this long. |
 | `gc-max-size` | unset | Then remove the least recently used artifacts until under this size. |
-| `auto-install` | `true` | Download a toolchain that `+toolchain` asks for and is not installed. |
+| `rustc` | unset | Path of the compiler to use, instead of selecting a toolchain. |
+| `auto-install` | `true` | Download a toolchain that is asked for and is not installed. |
 | `toolchain-profile` | `"default"` | What to install: `minimal` is rustc, cargo and rust-std; `default` adds clippy and rustfmt. |
-| `cargo` | first on `PATH` | The cargo to run when no toolchain is asked for. |
+| `registry-connections` | `16` | How many requests to crates.io run at once (1 to 256). |
 | `nice` | `10` | CPU niceness (0 to 19); `false` leaves it alone. |
 | `ionice` | `"idle"` | I/O priority: `"idle"`, `"best-effort"` or `"best-effort:N"` (0 to 7); `false` leaves it alone. |
-| `nice-run` | `false` | Whether `ship run` and `ship bench` are lowered too. |
-| `mem-per-job` | `"1.5G"` | Memory to allow for each parallel job; `false` removes the cap. |
-| `no-swap` | `true` | Keep the build out of swap where an unprivileged way exists. |
+| `nice-run` | `false` | Whether the program `ship run` starts is lowered too. |
+| `mem-per-job` | `"1.5G"` | Memory to count for each parallel job; `false` or `0` turns the memory gate off. |
 | `oom-score-adj` | `500` | Make the build the first to go if memory runs out (0 to 1000); `false` leaves it alone. |
 
 Durations take `s`, `m`, `h`, `d` or `w` (a bare number is days); sizes take
 `K`, `M`, `G` or `T`.
 
+A configuration file that does not parse is an error.
+
 ## Target directory
 
 The directory is named after the workspace root: `/home/me/projects/myapp`
-builds into `/tmp/ship/home-me-projects-myapp`. `ship` stays out of the way
-when a target directory is chosen explicitly, with `--target-dir`,
-`CARGO_TARGET_DIR` or `build.target-dir` in cargo's configuration.
+builds into `/tmp/ship/home-me-projects-myapp`. A target directory chosen
+explicitly wins, in this order: `--target-dir`, `CARGO_TARGET_DIR` (or
+`CARGO_BUILD_TARGET_DIR`), `build.target-dir` in cargo's configuration.
 
 The root is created private to you (mode 0700). If `/tmp/ship` already exists
 and belongs to someone else, is a symbolic link, or is writable by others,
@@ -81,12 +139,20 @@ and belongs to someone else, is a symbolic link, or is writable by others,
 safe either.
 
 Each target directory holds a `.ship-project` file naming the project it
-belongs to.
+belongs to. The layout inside is `ship`'s own, not cargo's; the final
+binaries are where cargo puts them (`debug/`, `release/`,
+`<triple>/debug/`).
+
+## Caches
+
+Downloads are kept under `$CARGO_HOME/ship/` (`~/.cargo/ship/` by default):
+the crates.io index and crates in `registry/crates.io/`, git repositories in
+`git/`. They are not shared with cargo's own caches.
 
 ## Cleanup
 
-Once per `gc-interval`, `ship` starts a detached, lowest-priority helper that
-goes through every project under the root and removes:
+Once per `gc-interval`, a build starts a detached, lowest-priority helper
+that goes through every project under the root and removes:
 
 - artifacts not used (read or written) for `gc-max-age`;
 - then, if `gc-max-size` is set, the least recently used artifacts until the
@@ -113,47 +179,58 @@ rebuilds but breaks nothing.
 
 ## Toolchains
 
-`ship +<spec> ...` runs the cargo of that toolchain, with the rest of the
-toolchain (rustc, rustdoc, clippy, ...) to match. `<spec>` is what rustup
-accepts: `stable`, `beta`, `nightly`, a version (`1.95`, `1.95.0`), a dated
-channel (`nightly-2026-01-01`), each optionally followed by a target triple,
-or the name of a custom toolchain.
+`ship` picks the compiler itself. The first of these that applies wins:
+
+1. `ship +<spec> ...`;
+2. `[ship] rustc` (or `SHIP_RUSTC`);
+3. `RUSTUP_TOOLCHAIN`;
+4. a `rustup override`, a `rust-toolchain` or a `rust-toolchain.toml` file,
+   in the current directory or one above it;
+5. rustup's default toolchain;
+6. the first `rustc` on `PATH` that is not a rustup proxy;
+7. `stable` for the host.
+
+`<spec>` is what rustup accepts: `stable`, `beta`, `nightly`, a version
+(`1.95`, `1.95.0`), a dated channel (`nightly-2026-01-01`), each optionally
+followed by a target triple, or the name of a custom toolchain.
 
 Toolchains live where rustup keeps them, `~/.rustup/toolchains` (or
 `$RUSTUP_HOME/toolchains`), under the same names, so the two can share them.
-rustup itself is not needed. `+1.95` uses the toolchain installed as `1.95`
-if there is one, otherwise the highest installed `1.95.x`.
+rustup itself is not needed, and its proxies are never run. `+1.95` uses the
+toolchain installed as `1.95` if there is one, otherwise the highest
+installed `1.95.x`.
 
 A toolchain that is not installed is downloaded from
 `https://static.rust-lang.org` (or `$RUSTUP_DIST_SERVER`), checked against
 the SHA-256 published in the channel manifest, and installed. An installed
 `stable`, `beta` or `nightly` is used as it is: `ship` does not update it.
 
-Without `+<spec>`, `ship` runs the first `cargo` on `PATH`. If that is a plain
-cargo rather than rustup's, `ship` also honours `RUSTUP_TOOLCHAIN` and
-`rust-toolchain.toml` when the toolchain they name is installed.
+`ship -vV` shows the compiler that was selected and why.
 
 ## Priority and memory
 
-`nice` and `ionice` are applied to `ship` itself before it becomes cargo, so
-the compiler, linker and build scripts all inherit them. `ship run` and
-`ship bench` are left alone by default, because the program they start would
-run at low priority too; tests do run at low priority.
+`nice` and `ionice` apply to the build: the compiler, the linker and the
+build scripts. Tests run at low priority too. The program `ship run` starts
+is left alone unless `nice-run` is set; on Linux and Windows its build is
+still lowered.
 
-Unless a job count is given (`-j`, `CARGO_BUILD_JOBS` or `build.jobs`), the
-number of parallel jobs is limited to the available memory divided by
-`mem-per-job`.
+A compilation, a link or a build script is a job. At most `-j` of them run at
+once (by default the number of logical CPUs). Before each job after the
+first, `ship` reads the available memory. If it does not hold one
+`mem-per-job` on top of what is reserved for the jobs started in the last
+seconds, the job is not started: `ship` waits for a running job to finish or
+for a quarter of a second, and looks again. One job always runs, so a build
+makes progress however short of memory the machine is.
 
-Keeping a build out of swap needs a memory cgroup the user may manage: a
-systemd user session, or a cgroup delegated to the user. Where there is
-neither, the job limit is the only protection.
+Among the jobs that are ready, the one started first is the one with the
+longest chain of jobs depending on it.
 
 ## Platforms
 
-Linux is where everything applies. On macOS the I/O priority uses the
-system's throttling policy and there is no swap control; on Windows cargo is
-started at below-normal priority and there is no I/O priority, job limit or
-swap control.
+Linux is where `ship` is developed and where everything above was verified.
+macOS and Windows are built and tested in CI. On macOS the I/O priority uses
+the system's throttling policy; on Windows the compilers are started at
+below-normal priority and there is no I/O priority.
 
 ## License
 
