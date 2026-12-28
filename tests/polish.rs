@@ -119,3 +119,48 @@ fn add_and_remove_write_what_cargo_writes() {
         )
     );
 }
+
+/// An alias is looked up in the configuration the command runs with: the
+/// directory of `-C`, `--config` and `CARGO_ALIAS_<NAME>`. As in cargo, it
+/// wins over a short name (`b`) and loses to a command, with a warning.
+#[test]
+fn aliases_use_the_configuration_of_the_command() {
+    let sandbox = Sandbox::new("polish-alias");
+    sandbox.package("app", "app", "");
+    sandbox.write("app/src/lib.rs", "");
+    sandbox.write(
+        "app/.cargo/config.toml",
+        "[alias]\nwhere = \"locate-project --message-format plain\"\nb = \"where\"\n\
+         tree = \"nonsense\"\n",
+    );
+    sandbox.write("elsewhere/x", "");
+    let manifest = sandbox.path("app").join("Cargo.toml").display().to_string();
+    let found = |args: &[&str], cwd: &str| {
+        let said = ok(&mut sandbox.ship(cwd, args));
+        assert_eq!(said.stdout.trim_end(), manifest, "{args:?}");
+    };
+    found(&["-C", "../app", "where"], "elsewhere");
+    found(&["b"], "app");
+    let from_cli = "alias.there=\"locate-project --message-format plain\"";
+    found(&["--config", from_cli, "there"], "app");
+    found(
+        &["-C", "../app", "--config", "alias.there=['where']", "there"],
+        "elsewhere",
+    );
+    let said = ok(sandbox
+        .ship("app", &["zz"])
+        .env("CARGO_ALIAS_ZZ", "locate-project --message-format plain"));
+    assert_eq!(said.stdout.trim_end(), manifest);
+    // Not from where the command does not run.
+    common::fails(
+        &mut sandbox.ship("elsewhere", &["where"]),
+        101,
+        "no such command: `where`",
+    );
+    let said = ok(&mut sandbox.ship("app", &["tree"]));
+    assert_eq!(
+        said.stderr,
+        "warning: user-defined alias `tree` is ignored, because it is shadowed by a built-in \
+         command\n"
+    );
+}

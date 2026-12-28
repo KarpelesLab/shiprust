@@ -1135,6 +1135,35 @@ pub fn command_position(args: &[OsString]) -> Option<usize> {
     (position < args.len()).then_some(position)
 }
 
+/// The global options written before the command (`-C`, `--config`):
+/// what is known before the command is, which an `[alias]` may yet
+/// replace. `None` when they do not parse.
+pub fn leading_global(args: &[OsString]) -> Option<Global> {
+    let skipped = usize::from(
+        args.first()
+            .and_then(|a| a.to_str())
+            .is_some_and(|first| first.starts_with('+')),
+    );
+    let before = parse_options(
+        &global_options(),
+        &args[skipped..],
+        Mode::Global,
+        SHIP_USAGE,
+    )
+    .ok()?;
+    let mut global = Global::default();
+    let mut unstable = false;
+    merge_global(&mut global, &mut unstable, &before, SHIP_USAGE).ok()?;
+    Some(global)
+}
+
+/// Whether `name` is a command by its full name: one an `[alias]` of the
+/// configuration cannot replace. The short names (`b`, `t`, `rm`) can be,
+/// as in cargo.
+pub fn is_command_name(name: &str) -> bool {
+    COMMANDS.iter().any(|c| c.name == name)
+}
+
 /// The command of that name or alias, or cargo's "no such command" with
 /// the nearest name.
 fn find_command(name: &OsStr) -> Result<CommandInfo, CliError> {

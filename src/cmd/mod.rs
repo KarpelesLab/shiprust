@@ -123,27 +123,67 @@ fn alias_of(cfg: &Config, name: &str) -> Option<Vec<String>> {
     }
 }
 
+/// The configuration a command line runs with: the files seen from
+/// `cwd`, with the `--config` arguments of `global` on top.
+fn configuration(global: &Global, cwd: &std::path::Path) -> Result<Config, String> {
+    let mut tables = Vec::new();
+    for arg in &global.config {
+        // As in cargo: a value that names a file is a file to load.
+        let file = cwd.join(arg);
+        let table = if file.is_file() {
+            std::fs::read_to_string(&file)
+                .map_err(|e| e.to_string())
+                .and_then(|text| text.parse::<toml::Table>().map_err(|e| e.to_string()))
+                .map_err(|e| format!("failed to load --config file `{}`: {e}", file.display()))
+        } else {
+            cli::config_inline(arg)
+        };
+        tables.push(table?);
+    }
+    Ok(Config::load(cwd).with_cli(tables))
+}
+
 /// `args` with the command replaced by what the `[alias]` table of the
-/// configuration (of the current directory, or `CARGO_ALIAS_<NAME>`) says
-/// it stands for, when the command is not one of ship's: cargo's rule,
-/// where a command wins over an alias of its name. An alias may stand for
-/// another; one that comes back to itself is cargo's error. `None` when
-/// the command is no alias.
+/// configuration says it stands for, when the command is not one of
+/// ship's by its full name: cargo's rule, where a command wins over an
+/// alias of its name and an alias wins over a short name (`b`, `t`). An
+/// alias may stand for another; one that comes back to itself is cargo's
+/// error. `None` when the command is no alias.
+///
+/// The configuration is the one the command will run with: the files
+/// seen from the directory of `-C`, the `--config` arguments written
+/// before the command, and `CARGO_ALIAS_<NAME>`. (cargo reads its aliases
+/// before it applies `--config`, and so does not see one given there.)
 fn expand_alias(args: &[OsString]) -> Result<Option<Vec<OsString>>, String> {
-    let Ok(cwd) = std::env::current_dir() else {
+    let name_at = |args: &[OsString]| {
+        let position = cli::command_position(args)?;
+        Some((position, args[position].to_string_lossy().into_owned()))
+    };
+    // Nothing to read for a command given by its name.
+    match name_at(args) {
+        Some((_, name)) if !cli::is_command_name(&name) => {}
+        _ => return Ok(None),
+    }
+    let (Some(global), Ok(cwd)) = (cli::leading_global(args), std::env::current_dir()) else {
         return Ok(None);
     };
-    let cfg = Config::load(&cwd);
+    let cwd = match &global.directory {
+        Some(dir) => cwd.join(dir),
+        None => cwd,
+    };
+    // A configuration that cannot be used is for the command to report.
+    let Ok(cfg) = configuration(&global, &cwd) else {
+        return Ok(None);
+    };
     let mut args = args.to_vec();
     let mut seen: Vec<String> = Vec::new();
     loop {
-        if !matches!(cli::parse(&args), Err(cli::CliError::NoSuchCommand { .. })) {
+        let Some((position, name)) = name_at(&args) else {
+            return Ok((!seen.is_empty()).then_some(args));
+        };
+        if cli::is_command_name(&name) {
             return Ok((!seen.is_empty()).then_some(args));
         }
-        let Some(position) = cli::command_position(&args) else {
-            return Ok(None);
-        };
-        let name = args[position].to_string_lossy().into_owned();
         let Some(expansion) = alias_of(&cfg, &name).filter(|words| !words.is_empty()) else {
             // No such command: said about what was typed, or about what
             // the alias led to.
@@ -168,19 +208,16 @@ fn expand_alias(args: &[OsString]) -> Result<Option<Vec<OsString>>, String> {
 /// Runs `ship` with `args` (the arguments after the program's name) and
 /// gives the exit status of the process.
 pub fn main(args: &[OsString]) -> ExitCode {
-    let parsed = match cli::parse(args) {
-        Err(cli::CliError::NoSuchCommand { .. }) => match expand_alias(args) {
-            Ok(Some(expanded)) => cli::parse(&expanded),
-            Ok(None) => cli::parse(args),
-            Err(message) => {
-                let mut shell = Shell::stderr(Verbosity::Normal, None, &Config::default());
-                shell.error(message);
-                return ExitCode::from(101);
-            }
-        },
-        other => other,
+    let expanded = match expand_alias(args) {
+        Ok(expanded) => expanded,
+        Err(message) => {
+            let mut shell = Shell::stderr(Verbosity::Normal, None, &Config::default());
+            shell.error(message);
+            return ExitCode::from(101);
+        }
     };
-    let cli = match parsed {
+    let args = expanded.as_deref().unwrap_or(args);
+    let cli = match cli::parse(args) {
         Ok(cli) => cli,
         Err(error) => {
             let mut shell = Shell::stderr(Verbosity::Normal, None, &Config::default());
@@ -201,6 +238,16 @@ pub fn main(args: &[OsString]) -> ExitCode {
             return ExitCode::from(101);
         }
     };
+    // As cargo: an alias named like a command is never used, and said so.
+    if let Some(position) = cli::command_position(args) {
+        let name = args[position].to_string_lossy();
+        if cli::is_command_name(&name) && alias_of(&session.ctx.cfg, &name).is_some() {
+            session.shell.warning(format_args!(
+                "user-defined alias `{name}` is ignored, because it is shadowed by a built-in \
+                 command"
+            ));
+        }
+    }
     // What the toolchain lacks for this command, installed first.
     let provided = toolchains::provide(&mut session, &command);
     let result = match command {
@@ -281,24 +328,10 @@ impl Session {
             Ok(cwd) => cwd,
             Err(e) => return fail(format!("cannot find the current directory: {e}")),
         };
-        let mut tables = Vec::new();
-        for arg in &global.config {
-            // As in cargo: a value that names a file is a file to load.
-            let file = cwd.join(arg);
-            let table = if file.is_file() {
-                std::fs::read_to_string(&file)
-                    .map_err(|e| e.to_string())
-                    .and_then(|text| text.parse::<toml::Table>().map_err(|e| e.to_string()))
-                    .map_err(|e| format!("failed to load --config file `{}`: {e}", file.display()))
-            } else {
-                cli::config_inline(arg)
-            };
-            match table {
-                Ok(table) => tables.push(table),
-                Err(message) => return fail(message),
-            }
-        }
-        let cfg = Config::load(&cwd).with_cli(tables);
+        let cfg = match configuration(&global, &cwd) {
+            Ok(cfg) => cfg,
+            Err(message) => return fail(message),
+        };
         if let Some(message) = cfg.broken().first() {
             return fail(message.clone());
         }
