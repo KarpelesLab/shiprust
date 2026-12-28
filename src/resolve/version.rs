@@ -472,7 +472,7 @@ impl<'p, 's, 'a> Search<'p, 's, 'a> {
                 Err(BuildError::Fatal(error)) => return Err(error),
                 Err(BuildError::MissingFeature(feature)) => {
                     return Err(ResolveError::Conflict(format!(
-                        "Package `{}` does not have the feature `{feature}`",
+                        "package `{}` does not have the feature `{feature}`",
                         self.pool.summary(root).describe()
                     )));
                 }
@@ -978,14 +978,14 @@ impl<'p, 's, 'a> Search<'p, 's, 'a> {
                 Reason::MissingFeature(feature) => (feature, ""),
                 Reason::RequiredDepAsFeature(feature) => (
                     feature,
-                    "\nA required dependency with that name exists, but only optional \
-                     dependencies can be used as features.",
+                    "\nhelp: a dependency with that name exists but it is required dependency \
+                     and only optional dependencies can be used as features.",
                 ),
                 Reason::NonImplicitDepAsFeature(feature) => (
                     feature,
-                    "\nAn optional dependency with that name exists, but the `features` table \
-                     includes it with the \"dep:\" syntax so it does not have an implicit \
-                     feature with that name.",
+                    "\nhelp: an optional dependency with that name exists, but the `features` \
+                     table includes it with the \"dep:\" syntax so it does not have an \
+                     implicit feature with that name",
                 ),
                 Reason::Semver | Reason::Links(_) => continue,
             };
@@ -994,6 +994,19 @@ impl<'p, 's, 'a> Search<'p, 's, 'a> {
                  have that feature.{note}",
                 parent_summary.id.name, dep.package, dep.package
             ));
+            if let Some(&newest) = info.candidates.first() {
+                let available: Vec<&str> = self
+                    .pool
+                    .summary(newest)
+                    .features
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                message.push_str(&format!(
+                    "\nhelp: available features: {}\n",
+                    available.join(", ")
+                ));
+            }
         }
         let semver: Vec<Pkg> = conflicts
             .iter()

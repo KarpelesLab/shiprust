@@ -217,6 +217,7 @@ pub fn resolve_features(
         decouple_host: !v1,
         decouple_dev: !v1 && !request.dev,
         ignore_inactive: !v1,
+        roots: HashSet::new(),
         proc_macro: resolve
             .packages()
             .iter()
@@ -229,6 +230,7 @@ pub fn resolve_features(
     };
 
     let members = requested_members(resolve, request)?;
+    walk.roots = members.iter().map(|(member, _)| *member).collect();
     for (member, values) in &members {
         check_requested(resolve, *member, values)?;
         if !v1 && walk.proc_macro[*member] {
@@ -410,16 +412,23 @@ fn requested_members(
                 .iter()
                 .map(|(member, _)| packages[*member].id.name.as_str())
                 .collect();
-            return Err(ResolveError::Features(format!(
-                "none of the selected packages contains {}: {}\nselected packages: {}",
-                if missing.len() == 1 {
-                    "this feature"
-                } else {
-                    "these features"
-                },
-                missing.join(", "),
-                names.join(", ")
-            )));
+            let what = if missing.len() == 1 {
+                "this feature"
+            } else {
+                "these features"
+            };
+            let message = match names.as_slice() {
+                [name] => format!(
+                    "the package '{name}' does not contain {what}: {}",
+                    missing.join(", ")
+                ),
+                _ => format!(
+                    "none of the selected packages contains {what}: {}\nselected packages: {}",
+                    missing.join(", "),
+                    names.join(", ")
+                ),
+            };
+            return Err(ResolveError::Features(message));
         }
         return Ok(out);
     }
@@ -492,18 +501,20 @@ fn check_requested(
                     format!("does not have the feature `{feature}`")
                 } else if named.any(|d| d.optional) {
                     format!(
-                        "does not have feature `{feature}`. It has an optional dependency \
-                         with that name, but that dependency uses the \"dep:\" syntax in the \
-                         features table, so it does not have an implicit feature with that name."
+                        "does not have feature `{feature}`\nhelp: an optional dependency \
+                         with that name exists, but the `features` table includes it with \
+                         the \"dep:\" syntax so it does not have an implicit feature with \
+                         that name"
                     )
                 } else {
                     format!(
-                        "does not have feature `{feature}`. It has a required dependency \
-                         with that name, but only optional dependencies can be used as features."
+                        "does not have feature `{feature}`\nhelp: a dependency with that \
+                         name exists but it is required dependency and only optional \
+                         dependencies can be used as features."
                     )
                 };
                 return Err(ResolveError::Features(format!(
-                    "Package `{}` {note}",
+                    "package `{}` {note}",
                     summary.describe()
                 )));
             }
@@ -530,12 +541,17 @@ fn check_requested(
                             dependency.features.keys().map(String::as_str).collect();
                         available.sort_unstable();
                         return Err(ResolveError::Features(format!(
-                            "package `{}` depends on `{}` with feature `{dep_feature}` but \
-                             `{}` does not have that feature.\nhelp: available features: {}",
+                            "failed to select a version for `{dep}`.\n    ... required by \
+                             package `{}`\nversions that meet the requirements are: \
+                             {}\n\npackage `{}` depends on `{dep}` with feature \
+                             `{dep_feature}` but `{dep}` does not have that feature.\nhelp: \
+                             available features: {}\n\n\nfailed to select a version for \
+                             `{dep}` which could resolve this conflict",
+                            summary.describe(),
+                            dependency.id.version,
                             summary.id.name,
-                            dependency.id.name,
-                            dependency.id.name,
-                            available.join(", ")
+                            available.join(", "),
+                            dep = dependency.id.name,
                         )));
                     }
                 }
@@ -557,6 +573,9 @@ struct Walk<'a> {
     decouple_dev: bool,
     /// Leave out the dependencies that are for another platform.
     ignore_inactive: bool,
+    /// The members the request is about: the only packages whose
+    /// dev-dependencies can count.
+    roots: HashSet<usize>,
     proc_macro: Vec<bool>,
     /// The enabled features; `None` until the package is activated.
     features: Vec<[Option<BTreeSet<String>>; 2]>,
@@ -591,7 +610,7 @@ impl Walk<'_> {
                         continue;
                     }
                 }
-                if self.decouple_dev && dep.kind == DepKind::Dev {
+                if dep.kind == DepKind::Dev && (self.decouple_dev || !self.roots.contains(&pkg)) {
                     continue;
                 }
                 let dep_host = host
