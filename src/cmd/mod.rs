@@ -18,11 +18,13 @@
 //! that could not be read, and the status of the program for `ship run`.
 //! A build that was interrupted ends with 128 plus the signal's number.
 
+mod clean;
 mod compile;
 mod profile;
 mod report;
 mod run;
 mod select;
+mod spec;
 mod test;
 
 use crate::cli::{self, Cli, Command, Global};
@@ -108,6 +110,10 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Check(args) => compile::build_command(&mut session, &args, true),
         Command::Run(args) => run::run(&mut session, &args),
         Command::Test(args) => test::test(&mut session, &args),
+        Command::Clean(args) => clean::clean(&mut session, &args),
+        Command::Bench(_) | Command::Clippy(_) | Command::Fmt(_) | Command::Update(_) => {
+            Err(Failure::new("not supported yet"))
+        }
         Command::Gc(args) => gc::main(&session.ctx, &args).map_err(Failure::from),
         Command::Unsupported(name) => {
             // Not an `error:` line: the command is right, `ship` is behind.

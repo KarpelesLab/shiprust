@@ -3,20 +3,20 @@
 //!
 //! # What differs from cargo
 //!
-//! - `-p` selects workspace members only. Cargo also builds a dependency
-//!   alone (`-p serde`); that is refused as not supported yet.
-//! - A package is named by `name` or `name@version`, with `*` and `?` in
-//!   the name; cargo's full package ID specifications (URLs) are not read.
 //! - A target that is not found is answered with the list of the targets
 //!   there are; cargo first looks for one with a similar name.
-//! - `--benches` and `--bench` build with the profile of the command:
-//!   there is no `bench` command yet to give them their own.
+//! - `-p` with a pattern (`*`, `?`) selects among the workspace members,
+//!   as in cargo; any other value is a package ID specification
+//!   ([`super::spec`]) and may name any package of the graph. A package
+//!   that is not a member is built with the features the selected members
+//!   (or, when none is selected, the default members) give it.
 
+use super::spec::{self, Candidate, Spec};
 use crate::build::{Intent, Mode, Selected};
 use crate::cli::{BuildArgs, Targets};
 use crate::lock::PackageId;
 use crate::manifest::{Package, Target, TargetKind};
-use crate::resolve::Resolve;
+use crate::resolve::{Location, Resolve};
 use crate::ui::Shell;
 use std::path::Path;
 use std::sync::Arc;
@@ -32,7 +32,8 @@ pub enum Scope {
     Named,
 }
 
-/// A selected workspace member.
+/// A selected package: a workspace member, or with `-p` any package of
+/// the graph.
 #[derive(Debug, Clone)]
 pub struct Member {
     /// Its identifier in the dependency graph.
@@ -44,7 +45,8 @@ pub struct Member {
 /// The packages a command is about.
 #[derive(Debug, Clone)]
 pub struct Packages {
-    /// The members, in workspace order.
+    /// The selected packages: the members in workspace order, then the
+    /// others.
     pub members: Vec<Member>,
     /// How they were chosen.
     pub scope: Scope,
@@ -101,47 +103,64 @@ fn is_glob(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
 }
 
-/// Whether the package `id` is what the `-p` value `spec` names.
-fn spec_matches(spec: &str, id: &PackageId) -> bool {
-    let (name, version) = match spec.split_once('@') {
-        Some((name, version)) => (name, Some(version)),
-        None => (spec, None),
-    };
-    let version_ok = version.is_none_or(|version| {
-        let full = id.version.to_string();
-        // `1`, `1.2` and `1.2.3` all name 1.2.3.
-        full == version || full.starts_with(&format!("{version}."))
-    });
-    version_ok && glob_match(name, &id.name)
+/// Every package of the graph as what a specification may name.
+pub fn candidates(resolved: &Resolve) -> Vec<Candidate<'_>> {
+    resolved
+        .packages()
+        .iter()
+        .map(|package| Candidate {
+            id: &package.id,
+            dir: match &package.summary.location {
+                Location::Path(dir) => Some(dir.as_path()),
+                Location::Remote(_) => None,
+            },
+        })
+        .collect()
 }
 
-/// The members the command line selects: `--workspace` (less `--exclude`),
-/// `-p`, or the default members.
+/// Whether the member `candidate` is what the `--exclude` or `-p` value
+/// `spec` names: a pattern on the name, or a specification.
+fn member_matches(spec: &str, candidate: &Candidate<'_>) -> bool {
+    if is_glob(spec) {
+        return glob_match(spec, &candidate.id.name);
+    }
+    Spec::parse(spec).is_ok_and(|spec| spec.matches(candidate))
+}
+
+/// The packages the command line selects, and how: `--workspace` (less
+/// `--exclude`), `-p`, or the default members.
 pub fn packages(
     resolved: &Resolve,
     workspace_root: &Path,
     args: &BuildArgs,
     shell: &mut Shell,
-) -> Result<Packages, String> {
-    let member = |id: &PackageId| -> Result<Member, String> {
-        let manifest = resolved
-            .get(id)
-            .and_then(|package| package.manifest.clone())
-            .ok_or_else(|| format!("package `{id}` has no manifest"))?;
-        Ok(Member {
-            id: id.clone(),
-            manifest,
-        })
-    };
+) -> Result<(Vec<PackageId>, Scope), String> {
     if !args.exclude.is_empty() && !args.workspace {
         return Err("--exclude can only be used together with --workspace".to_string());
     }
-    let all: Vec<PackageId> = resolved.members().map(|p| p.id.clone()).collect();
-    let (ids, scope) = if args.workspace {
+    let everything = candidates(resolved);
+    let members: Vec<Candidate<'_>> = everything
+        .iter()
+        .filter(|candidate| resolved.get(candidate.id).is_some_and(|p| p.member))
+        .copied()
+        .collect();
+    // In the order of the workspace.
+    let in_order = |keep: &dyn Fn(&Candidate<'_>) -> bool| -> Vec<PackageId> {
+        resolved
+            .members()
+            .filter(|package| {
+                members
+                    .iter()
+                    .any(|candidate| *candidate.id == package.id && keep(candidate))
+            })
+            .map(|package| package.id.clone())
+            .collect()
+    };
+    if args.workspace {
         let missing: Vec<&str> = args
             .exclude
             .iter()
-            .filter(|spec| !all.iter().any(|id| spec_matches(spec, id)))
+            .filter(|spec| !members.iter().any(|c| member_matches(spec, c)))
             .map(String::as_str)
             .collect();
         if !missing.is_empty() {
@@ -151,40 +170,35 @@ pub fn packages(
                 workspace_root.display()
             ));
         }
-        let kept = all
-            .into_iter()
-            .filter(|id| !args.exclude.iter().any(|spec| spec_matches(spec, id)))
-            .collect();
-        (kept, Scope::Workspace)
-    } else if !args.packages.is_empty() {
-        for spec in &args.packages {
-            if all.iter().any(|id| spec_matches(spec, id)) {
-                continue;
-            }
-            if resolved
-                .packages()
-                .iter()
-                .any(|package| spec_matches(spec, &package.id))
-            {
+        let kept = in_order(&|c| !args.exclude.iter().any(|spec| member_matches(spec, c)));
+        return Ok((kept, Scope::Workspace));
+    }
+    if args.packages.is_empty() {
+        return Ok((resolved.default_members(), Scope::Default));
+    }
+    let mut patterns: Vec<&str> = Vec::new();
+    let mut named: Vec<&PackageId> = Vec::new();
+    for spec in &args.packages {
+        if is_glob(spec) {
+            if !members.iter().any(|c| glob_match(spec, &c.id.name)) {
                 return Err(format!(
-                    "package `{spec}` is a dependency, not a member of the workspace: \
-                     building a dependency by itself is not supported yet"
+                    "package pattern(s) `{spec}` not found in workspace `{}`",
+                    workspace_root.display()
                 ));
             }
-            return Err(format!(
-                "package ID specification `{spec}` did not match any packages"
-            ));
+            patterns.push(spec);
+        } else {
+            named.push(spec::find(spec, &everything)?);
         }
-        let kept = all
-            .into_iter()
-            .filter(|id| args.packages.iter().any(|spec| spec_matches(spec, id)))
-            .collect();
-        (kept, Scope::Named)
-    } else {
-        (resolved.default_members(), Scope::Default)
-    };
-    let members = ids.iter().map(member).collect::<Result<_, _>>()?;
-    Ok(Packages { members, scope })
+    }
+    let mut kept =
+        in_order(&|c| named.contains(&c.id) || patterns.iter().any(|p| glob_match(p, &c.id.name)));
+    for id in named {
+        if !kept.contains(id) {
+            kept.push(id.clone());
+        }
+    }
+    Ok((kept, Scope::Named))
 }
 
 /// The targets of one package to build.
@@ -374,19 +388,5 @@ mod tests {
         assert!(!glob_match("f?o", "fo"));
         assert!(glob_match("*", ""));
         assert!(!glob_match("a*b", "ac"));
-    }
-
-    #[test]
-    fn specs() {
-        let version = "1.2.3".parse().unwrap();
-        let id = PackageId::new("foo", version, None);
-        assert!(spec_matches("foo", &id));
-        assert!(spec_matches("foo@1.2.3", &id));
-        assert!(spec_matches("foo@1.2", &id));
-        assert!(spec_matches("foo@1", &id));
-        assert!(!spec_matches("foo@1.3", &id));
-        assert!(!spec_matches("foo@12", &id));
-        assert!(spec_matches("f*", &id));
-        assert!(!spec_matches("bar", &id));
     }
 }

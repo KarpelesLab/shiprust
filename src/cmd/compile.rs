@@ -52,7 +52,7 @@ use crate::resolve::{
 use crate::rustc::flags::{self, Tool};
 use crate::ui::{self, Verbosity};
 use crate::{gc, mem, sched, target, toolchain};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 use toml::Value;
@@ -218,6 +218,19 @@ fn sources(registry: &Registry, quiet: bool) -> Sources<'_> {
     sources
 }
 
+/// The target directory the command line, the environment or the
+/// configuration names (`--target-dir`, `CARGO_TARGET_DIR`,
+/// `build.target-dir`); `None` leaves it to [`crate::target`].
+pub fn configured_target_dir(cfg: &Config, cwd: &Path, flag: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = flag {
+        return Some(cwd.join(dir));
+    }
+    let env = std::env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty());
+    env.map(PathBuf::from)
+        .or_else(|| cfg.cargo_str("build.target-dir").map(PathBuf::from))
+        .map(|dir| cwd.join(dir))
+}
+
 /// Selects the toolchain, loads and resolves the workspace, and works out
 /// which packages the command line is about.
 pub fn prepare(
@@ -266,18 +279,10 @@ pub fn prepare(
     };
     super::profile::apply(cfg, &mut ws, &profile, shell)?;
 
-    let target_dir = match &args.target_dir {
-        Some(dir) => session.ctx.cwd.join(dir),
-        None => {
-            let env = std::env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty());
-            let configured = env
-                .map(PathBuf::from)
-                .or_else(|| cfg.cargo_str("build.target-dir").map(PathBuf::from));
-            match configured {
-                Some(dir) => session.ctx.cwd.join(dir),
-                None => target::default_dir(cfg, &ws.root_dir)?,
-            }
-        }
+    let target_dir = match configured_target_dir(cfg, &session.ctx.cwd, args.target_dir.as_deref())
+    {
+        Some(dir) => dir,
+        None => target::default_dir(cfg, &ws.root_dir)?,
     };
 
     let target = match &args.target {
@@ -387,7 +392,31 @@ pub fn prepare(
         ))
     })?;
 
-    let packages = select::packages(&resolved, &ws.root_dir, args, shell)?;
+    let (ids, scope) = select::packages(&resolved, &ws.root_dir, args, shell)?;
+    // The manifest of a selected package that is not local comes with its
+    // sources.
+    let remote: Vec<PackageId> = ids
+        .iter()
+        .filter(|id| resolved.get(id).is_some_and(|p| p.manifest.is_none()))
+        .cloned()
+        .collect();
+    let fetched = if remote.is_empty() {
+        None
+    } else {
+        let mut sources = self::sources(&registry, quiet);
+        let loaded = resolve::load_packages(&resolved, &remote, &mut sources, &mut |_| {});
+        Some(loaded.map_err(Failure::new)?)
+    };
+    let mut members = Vec::with_capacity(ids.len());
+    for id in ids {
+        let manifest = resolved
+            .get(&id)
+            .and_then(|package| package.manifest.clone())
+            .or_else(|| fetched.as_ref().and_then(|set| set.get(&id).cloned()))
+            .ok_or_else(|| Failure::new(format!("package `{id}` has no manifest")))?;
+        members.push(select::Member { id, manifest });
+    }
+    let packages = Packages { members, scope };
     Ok(Prepared {
         ws,
         resolved,
@@ -495,12 +524,23 @@ pub fn build(
     let resolved = &prepared.resolved;
     let compiler = &prepared.compiler;
     let dev = needs_dev(&roots);
-    let members: Vec<PackageId> = prepared
+    let selected: Vec<PackageId> = prepared
         .packages
         .members
         .iter()
         .map(|member| member.id.clone())
         .collect();
+    // Features are resolved from workspace members: a selected package
+    // that is not one gets what they give it.
+    let is_member = |id: &PackageId| resolved.get(id).is_some_and(|package| package.member);
+    let mut members: Vec<PackageId> = selected
+        .iter()
+        .filter(|id| is_member(id))
+        .cloned()
+        .collect();
+    if members.is_empty() {
+        members = resolved.default_members();
+    }
 
     let host_cfg = cfg_set(&compiler.host)?;
     let target_cfg = cfg_set(&compiler.target)?;
@@ -514,7 +554,9 @@ pub fn build(
     };
 
     // The sources.
-    let needed = resolved.reachable(&members, dev, &[target, host]);
+    let mut from: Vec<PackageId> = members.clone();
+    from.extend(selected.iter().filter(|id| !is_member(id)).cloned());
+    let needed = resolved.reachable(&from, dev, &[target, host]);
     let quiet = shell.verbosity() == Verbosity::Quiet;
     let mut sources = sources(&prepared.registry, quiet);
     let before = prepared.registry.stats();
@@ -598,6 +640,15 @@ pub fn build(
         match active.context {
             Context::Target => inputs[index].target = Some(side),
             Context::Host => inputs[index].host = Some(side),
+        }
+    }
+    for id in selected.iter().filter(|id| !is_member(id)) {
+        let built = build_id(resolved, id);
+        if !inputs.iter().any(|input| input.id == built) {
+            return Err(Failure::new(format!(
+                "package `{}` is not used by the workspace with these features on this                  platform: building it alone is not supported yet",
+                id.name
+            )));
         }
     }
     if !args.ignore_rust_version {

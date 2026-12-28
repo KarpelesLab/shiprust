@@ -1229,6 +1229,224 @@ pub fn main(ctx: &Ctx, args: &[OsString]) -> Result<ExitCode, String> {
 }
 
 // ---------------------------------------------------------------------------
+// For `ship clean`
+// ---------------------------------------------------------------------------
+
+/// What a removal came to.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Removed {
+    /// The files (and links) removed, or that would be.
+    pub files: u64,
+    /// Their sizes, added up.
+    pub bytes: u64,
+    /// What could not be removed.
+    pub errors: u64,
+}
+
+/// A target directory held open for `ship clean`: one that passed the
+/// checks `ship gc` makes of a directory before it removes anything in it,
+/// and in which everything is reached from the open directory, through no
+/// symbolic link and no mount point.
+pub(crate) struct Held(Plan);
+
+impl Held {
+    /// Opens the target directory `path`; `None` when there is none. An
+    /// error when it is there and does not look like a target directory
+    /// (see [`self`]).
+    pub(crate) fn open(path: &Path) -> Result<Option<Held>, String> {
+        let real = match std::fs::canonicalize(path) {
+            Ok(real) => real,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let plan = Plan::attach(&real).map_err(|e| format!("{}: {e}", real.display()))?;
+        plan.check()?;
+        Ok(Some(Held(plan)))
+    }
+
+    /// The directory `ship` made under a target root for the project at
+    /// `project` (its workspace root); `None` when it made none.
+    pub(crate) fn of_project(cfg: &Config, project: &Path) -> Result<Option<Held>, String> {
+        let canonical = std::fs::canonicalize(project);
+        let real = canonical.as_deref().unwrap_or(project);
+        let found = all_projects(cfg).into_iter().find(|plan| {
+            plan.project
+                .as_deref()
+                .is_some_and(|p| p == project || p == real)
+        });
+        match found {
+            Some(plan) => {
+                plan.check()?;
+                Ok(Some(Held(plan)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The path of the directory, to tell people.
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    /// The names in the directory `rel` (relative, with `/` between
+    /// components; empty for the target directory itself), each with
+    /// whether it is a directory. Nothing when `rel` is not a directory.
+    pub(crate) fn entries(&self, rel: &[u8]) -> Vec<(Vec<u8>, bool)> {
+        let listing = if rel.is_empty() {
+            list(&self.0.dir)
+        } else {
+            self.0.dir.open_dir(rel).and_then(|dir| list(&dir))
+        };
+        let mut entries: Vec<(Vec<u8>, bool)> = listing
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, meta)| (name, meta.is_dir()))
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// Removes `rel`, a file or a directory and everything in it; with
+    /// `dry_run` only counts. `seen` is told the path of everything that
+    /// goes, files before the directory they are in.
+    pub(crate) fn remove(&self, rel: &[u8], dry_run: bool, seen: &mut dyn FnMut(&Path)) -> Removed {
+        let mut out = Removed::default();
+        if rel.is_empty() {
+            return out;
+        }
+        let path = self.0.path.join(rel_path(rel));
+        let done = with_parent(&self.0.dir, rel, |parent, name| {
+            remove_counting(parent, name, self.0.dev, dry_run, &path, seen, &mut out);
+        });
+        if let Err(e) = done
+            && !not_found(&e)
+        {
+            out.errors += 1;
+        }
+        out
+    }
+
+    /// Removes the directory itself with everything in it. The file named
+    /// `last` (a lock that `guard` holds) goes last, once `guard` is
+    /// dropped.
+    pub(crate) fn remove_all<G>(
+        self,
+        last: &str,
+        guard: G,
+        dry_run: bool,
+        seen: &mut dyn FnMut(&Path),
+    ) -> Removed {
+        let mut out = Removed::default();
+        let plan = self.0;
+        for (name, _) in list(&plan.dir).unwrap_or_default() {
+            if name != last.as_bytes() {
+                let path = plan.path.join(os_name(&name));
+                remove_counting(&plan.dir, &name, plan.dev, dry_run, &path, seen, &mut out);
+            }
+        }
+        drop(guard);
+        let path = plan.path.join(last);
+        remove_counting(
+            &plan.dir,
+            last.as_bytes(),
+            plan.dev,
+            dry_run,
+            &path,
+            seen,
+            &mut out,
+        );
+        seen(&plan.path);
+        if !dry_run {
+            // Only the directory that was held: another one put there since
+            // is not empty, or not this one.
+            let same = plan
+                .parent
+                .symlink_metadata(&plan.name[..])
+                .is_ok_and(|meta| {
+                    meta.is_dir() && meta.device() == plan.dev && meta.inode() == plan.inode
+                });
+            if !same || plan.parent.remove_dir(&plan.name[..]).is_err() {
+                out.errors += 1;
+            }
+        }
+        out
+    }
+}
+
+/// A relative path of `/`-separated components as a path of the platform.
+fn rel_path(rel: &[u8]) -> PathBuf {
+    rel.split(|&b| b == b'/').map(os_name).collect()
+}
+
+/// [`remove_tree`] that counts: removes `name` (at `path`, for `seen`) from
+/// the open directory `parent`, or with `dry_run` only looks. A directory
+/// on another device than `dev` is left alone and counted as an error.
+fn remove_counting(
+    parent: &Dir,
+    name: &[u8],
+    dev: u64,
+    dry_run: bool,
+    path: &Path,
+    seen: &mut dyn FnMut(&Path),
+    out: &mut Removed,
+) {
+    let meta = match parent.symlink_metadata(name) {
+        Ok(meta) => meta,
+        Err(e) => {
+            out.errors += u64::from(!not_found(&e));
+            return;
+        }
+    };
+    if !meta.is_dir() {
+        let gone = dry_run
+            || match parent.remove_file(name) {
+                Ok(()) => true,
+                Err(e) if not_found(&e) => return,
+                // A link to a directory is a directory to some systems.
+                Err(_) => parent.remove_dir(name).is_ok(),
+            };
+        if gone {
+            seen(path);
+            out.files += 1;
+            out.bytes += meta.len();
+        } else {
+            out.errors += 1;
+        }
+        return;
+    }
+    if meta.device() != dev {
+        out.errors += 1;
+        return;
+    }
+    // Not a directory anymore, or a link now: the open fails, nothing is
+    // followed.
+    let dir = match parent.open_dir(name) {
+        Ok(dir) => dir,
+        Err(e) => {
+            out.errors += u64::from(!not_found(&e));
+            return;
+        }
+    };
+    match list(&dir) {
+        Ok(entries) => {
+            for (child, _) in entries {
+                let child_path = path.join(os_name(&child));
+                remove_counting(&dir, &child, dev, dry_run, &child_path, seen, out);
+            }
+        }
+        Err(e) => out.errors += u64::from(!not_found(&e)),
+    }
+    drop(dir);
+    seen(path);
+    if !dry_run
+        && let Err(e) = parent.remove_dir(name)
+        && !not_found(&e)
+    {
+        out.errors += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Automatic cleanup
 // ---------------------------------------------------------------------------
 

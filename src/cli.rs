@@ -28,8 +28,11 @@
 //! - Messages that cargo completes from the workspace (the packages a bare
 //!   `-p` could name, the binaries a bare `--bin` could name) stop before
 //!   that list: the workspace is not known here.
-//! - The other cargo commands (`doc`, `clean`, `update`, ...) are known by
+//! - The other cargo commands (`doc`, `fix`, `tree`, ...) are known by
 //!   name only ([`Command::Unsupported`]).
+//! - `clippy` and `fmt` are commands of `ship` itself (in cargo they are
+//!   `cargo-clippy` and `cargo-fmt`, with parsers of their own): `ship fmt
+//!   -p` takes one package per `-p`, and both take the common options.
 //! - External subcommands (`cargo foo` running `cargo-foo` from `PATH`) are
 //!   not supported: a name that is not a command is "no such command",
 //!   whatever is on `PATH`.
@@ -96,6 +99,16 @@ pub enum Command {
     Run(RunArgs),
     /// `ship test` (`t`).
     Test(TestArgs),
+    /// `ship bench`: the same arguments as `test`.
+    Bench(TestArgs),
+    /// `ship clippy`.
+    Clippy(ClippyArgs),
+    /// `ship fmt`.
+    Fmt(FmtArgs),
+    /// `ship clean`.
+    Clean(CleanArgs),
+    /// `ship update`.
+    Update(UpdateArgs),
     /// `ship gc`, with everything after `gc` untouched: it parses its own.
     Gc(Vec<OsString>),
     /// A cargo command `ship` does not have yet, by its name (`doc` for
@@ -115,7 +128,7 @@ pub enum Command {
     Explain(String),
 }
 
-/// The four build commands.
+/// The commands whose options are in a table ([`options`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subcommand {
     /// `build`.
@@ -126,6 +139,16 @@ pub enum Subcommand {
     Run,
     /// `test`.
     Test,
+    /// `bench`.
+    Bench,
+    /// `clippy`.
+    Clippy,
+    /// `fmt`.
+    Fmt,
+    /// `clean`.
+    Clean,
+    /// `update`.
+    Update,
 }
 
 impl Subcommand {
@@ -136,6 +159,11 @@ impl Subcommand {
             Subcommand::Check => "check",
             Subcommand::Run => "run",
             Subcommand::Test => "test",
+            Subcommand::Bench => "bench",
+            Subcommand::Clippy => "clippy",
+            Subcommand::Fmt => "fmt",
+            Subcommand::Clean => "clean",
+            Subcommand::Update => "update",
         }
     }
 
@@ -146,6 +174,11 @@ impl Subcommand {
             Subcommand::Check => "ship check [OPTIONS]",
             Subcommand::Run => "ship run [OPTIONS] [ARGS]...",
             Subcommand::Test => "ship test [OPTIONS] [TESTNAME] [-- [ARGS]...]",
+            Subcommand::Bench => "ship bench [OPTIONS] [BENCHNAME] [-- [ARGS]...]",
+            Subcommand::Clippy => "ship clippy [OPTIONS] [-- [ARGS]...]",
+            Subcommand::Fmt => "ship fmt [OPTIONS] [-- <rustfmt_options>...]",
+            Subcommand::Clean => "ship clean [OPTIONS]",
+            Subcommand::Update => "ship update [OPTIONS] [SPEC]...",
         }
     }
 }
@@ -303,6 +336,88 @@ pub struct TestArgs {
     pub no_run: bool,
     /// `--no-fail-fast`: run every test binary whatever fails.
     pub no_fail_fast: bool,
+}
+
+/// `ship clippy`: `ship check` with clippy's lints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClippyArgs {
+    /// What `check` takes.
+    pub build: BuildArgs,
+    /// `--no-deps`: lint the selected packages only, not the other
+    /// workspace members they depend on.
+    pub no_deps: bool,
+    /// The lint arguments after `--` (`-D warnings`, `-W clippy::pedantic`).
+    pub args: Vec<OsString>,
+}
+
+/// `ship fmt`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FmtArgs {
+    /// `-p`: the packages to format.
+    pub packages: Vec<String>,
+    /// `--all`: every member, and their local path dependencies.
+    pub all: bool,
+    /// `--check`: change nothing, fail when something would change.
+    pub check: bool,
+    /// `--version`: print rustfmt's version.
+    pub version: bool,
+    /// `--manifest-path`.
+    pub manifest_path: Option<PathBuf>,
+    /// The arguments after `--`, for rustfmt.
+    pub args: Vec<OsString>,
+}
+
+/// `ship clean`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanArgs {
+    /// `-p`: the packages whose artifacts go.
+    pub packages: Vec<String>,
+    /// `--workspace`: the artifacts of the workspace members.
+    pub workspace: bool,
+    /// `--release`.
+    pub release: bool,
+    /// `--profile`.
+    pub profile: Option<String>,
+    /// `--target`, each once.
+    pub targets: Vec<String>,
+    /// `--target-dir`.
+    pub target_dir: Option<PathBuf>,
+    /// `--doc`: the documentation directory only.
+    pub doc: bool,
+    /// `-n`: say what would go and remove nothing.
+    pub dry_run: bool,
+    /// `--manifest-path`.
+    pub manifest_path: Option<PathBuf>,
+}
+
+impl CleanArgs {
+    /// The profile `--release` or `--profile` names.
+    pub fn profile_name(&self) -> Option<&str> {
+        match &self.profile {
+            Some(name) => Some(name),
+            None if self.release => Some("release"),
+            None => None,
+        }
+    }
+}
+
+/// `ship update`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateArgs {
+    /// The packages to update; none is all of them.
+    pub specs: Vec<String>,
+    /// `--recursive`: their dependencies too.
+    pub recursive: bool,
+    /// `--precise`: the version, or the git revision, to set.
+    pub precise: Option<String>,
+    /// `-n`: do not write the lock file.
+    pub dry_run: bool,
+    /// `-w`: only bring the workspace's own entries up to date.
+    pub workspace: bool,
+    /// `--manifest-path`.
+    pub manifest_path: Option<PathBuf>,
+    /// `--ignore-rust-version`.
+    pub ignore_rust_version: bool,
 }
 
 /// Why a command line was refused. `Display` gives cargo's message without
@@ -536,9 +651,11 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
         }
         CommandKind::Build(sub) => {
             let mode = match sub {
-                Subcommand::Build | Subcommand::Check => Mode::NoPositional,
+                Subcommand::Build | Subcommand::Check | Subcommand::Clean => Mode::NoPositional,
                 Subcommand::Run => Mode::Run,
-                Subcommand::Test => Mode::Test,
+                Subcommand::Test | Subcommand::Bench => Mode::Test,
+                Subcommand::Clippy | Subcommand::Fmt => Mode::DashDash,
+                Subcommand::Update => Mode::Specs,
             };
             let usage = sub.usage();
             let parsed = parse_options(&options(sub), rest, mode, usage)?;
@@ -546,15 +663,38 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
             if parsed.help {
                 return Ok(cli(global, Command::Help(HelpTopic::Command(sub))));
             }
+            match sub {
+                Subcommand::Fmt => return finish(global, unstable, fmt_args(&parsed, usage)?, cli),
+                Subcommand::Clean => {
+                    return finish(global, unstable, clean_args(&parsed, usage)?, cli);
+                }
+                Subcommand::Update => {
+                    return finish(global, unstable, update_args(&parsed, usage)?, cli);
+                }
+                _ => {}
+            }
             let build = build_args(&parsed, usage)?;
             match sub {
+                Subcommand::Fmt | Subcommand::Clean | Subcommand::Update => {
+                    unreachable!("handled above")
+                }
+                Subcommand::Clippy => {
+                    if parsed.has(Id::Fix) {
+                        return Err(CliError::Unsupported("clippy --fix".into()));
+                    }
+                    Command::Clippy(ClippyArgs {
+                        build,
+                        no_deps: parsed.has(Id::NoDeps),
+                        args: parsed.trailing,
+                    })
+                }
                 Subcommand::Build => Command::Build(build),
                 Subcommand::Check => Command::Check(build),
                 Subcommand::Run => Command::Run(RunArgs {
                     build,
                     args: parsed.trailing,
                 }),
-                Subcommand::Test => {
+                Subcommand::Test | Subcommand::Bench => {
                     if parsed.has(Id::Doc) {
                         return Err(CliError::Unsupported("--doc".into()));
                     }
@@ -562,17 +702,32 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                         None => None,
                         Some(name) => Some(utf8(name, usage)?),
                     };
-                    Command::Test(TestArgs {
+                    let args = TestArgs {
                         build,
                         name,
                         no_run: parsed.has(Id::NoRun),
                         no_fail_fast: parsed.has(Id::NoFailFast),
                         args: parsed.trailing,
-                    })
+                    };
+                    if sub == Subcommand::Bench {
+                        Command::Bench(args)
+                    } else {
+                        Command::Test(args)
+                    }
                 }
             }
         }
     };
+    finish(global, unstable, command, cli)
+}
+
+/// The last checks, common to every command.
+fn finish(
+    global: Global,
+    unstable: bool,
+    command: Command,
+    cli: impl Fn(Global, Command) -> Cli,
+) -> Result<Cli, CliError> {
     if global.verbose > 0 && global.quiet {
         return Err(CliError::Invalid(
             "cannot set both --verbose and --quiet".into(),
@@ -620,7 +775,7 @@ pub fn config_inline(arg: &str) -> Result<toml::Table, String> {
 /// What a command name stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommandKind {
-    /// A build command.
+    /// A command with an option table.
     Build(Subcommand),
     /// `ship`'s own `gc`.
     Gc,
@@ -665,18 +820,19 @@ const COMMANDS: &[CommandInfo] = {
         command("check", Some("c"), Build(S::Check), "Check a local package and all of its dependencies for errors"),
         command("run", Some("r"), Build(S::Run), "Run a binary or example of the local package"),
         command("test", Some("t"), Build(S::Test), "Execute all unit and integration tests and build examples of a local package"),
+        command("bench", None, Build(S::Bench), "Execute all benchmarks of a local package"),
+        command("clean", None, Build(S::Clean), "Remove artifacts that ship has generated in the past"),
+        command("clippy", None, Build(S::Clippy), "Checks a package to catch common mistakes and improve your Rust code"),
+        command("fmt", None, Build(S::Fmt), "Formats all bin and lib files of the current crate using rustfmt"),
+        command("update", None, Build(S::Update), "Update dependencies as recorded in the local lock file"),
         command("gc", None, Gc, "Remove old build artifacts"),
         command("help", None, Help, "Displays help for a ship command"),
         command("version", None, Version, "Show version information"),
         command("add", None, NotYet, "Add dependencies to a Cargo.toml manifest file"),
-        command("bench", None, NotYet, "Execute all benchmarks of a local package"),
-        command("clean", None, NotYet, "Remove artifacts that were generated in the past"),
-        command("clippy", None, NotYet, "Check a package to catch common mistakes"),
         command("config", None, NotYet, "Inspect configuration values"),
         command("doc", Some("d"), NotYet, "Build a package's documentation"),
         command("fetch", None, NotYet, "Fetch dependencies of a package from the network"),
         command("fix", None, NotYet, "Automatically fix lint warnings reported by rustc"),
-        command("fmt", None, NotYet, "Format all bin and lib files of the current crate"),
         command("generate-lockfile", None, NotYet, "Generate the lockfile for a package"),
         command("info", None, NotYet, "Display information about a package"),
         command("init", None, NotYet, "Create a new package in an existing directory"),
@@ -699,7 +855,6 @@ const COMMANDS: &[CommandInfo] = {
         command("search", None, NotYet, "Search packages in the registry"),
         command("tree", None, NotYet, "Display a tree visualization of a dependency graph"),
         command("uninstall", None, NotYet, "Remove a Rust binary"),
-        command("update", None, NotYet, "Update dependencies as recorded in the local lock file"),
         command("vendor", None, NotYet, "Vendor all dependencies for a project locally"),
         command("verify-project", None, NotYet, "Check correctness of crate manifest"),
         command("yank", None, NotYet, "Remove a pushed crate from the index"),
@@ -737,7 +892,7 @@ fn closest_command(name: &str) -> Option<&'static str> {
 
 /// The number of insertions, deletions, substitutions and swaps of two
 /// neighbours that turn `a` into `b`; `None` when more than `limit`.
-fn edit_distance(a: &str, b: &str, limit: usize) -> Option<usize> {
+pub(crate) fn edit_distance(a: &str, b: &str, limit: usize) -> Option<usize> {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     if a.len().abs_diff(b.len()) > limit {
@@ -816,6 +971,15 @@ enum Id {
     FutureIncompatReport,
     NoRun,
     NoFailFast,
+    DryRun,
+    Recursive,
+    Precise,
+    Breaking,
+    Fix,
+    NoDeps,
+    FmtCheck,
+    FmtAll,
+    FmtVersion,
 }
 
 /// What follows an option.
@@ -1069,28 +1233,65 @@ fn global_options() -> Vec<Opt> {
 /// The options of a build command, in the order of cargo's help: the one
 /// table the parser reads and the help is printed from.
 fn options(sub: Subcommand) -> Vec<Opt> {
-    use Subcommand::{Build, Check, Run, Test};
+    use Subcommand::{Bench, Build, Check, Clean, Clippy, Fmt, Run, Test, Update};
+    match sub {
+        Fmt => return fmt_options(),
+        Clean => return clean_options(),
+        Update => return update_options(),
+        _ => {}
+    }
+    // `clippy` has the options of `check`, and two of its own.
+    let clippy = sub == Clippy;
+    let bench = sub == Bench;
+    let sub = match sub {
+        Clippy => Check,
+        Bench => Test,
+        other => other,
+    };
     // The word cargo's help uses for what the command does to a target.
     let verb = match sub {
         Build | Run => "Build",
         Check => "Check",
-        Test => "Test",
+        _ if bench => "Benchmark",
+        _ => "Test",
     };
-    let noun = sub.name();
+    let noun = if bench { "bench" } else { sub.name() };
     let mut opts = Vec::new();
 
+    if clippy {
+        opts.push(Opt::new(
+            Id::NoDeps,
+            None,
+            "no-deps",
+            "Run Clippy only on the given crate, without linting the dependencies",
+        ));
+        opts.push(Opt::new(
+            Id::Fix,
+            None,
+            "fix",
+            format!("Automatically apply lint suggestions{NOT_YET}"),
+        ));
+    }
     if sub == Test {
         opts.push(Opt::new(
             Id::NoRun,
             None,
             "no-run",
-            "Compile, but don't run tests",
+            if bench {
+                "Compile, but don't run benchmarks"
+            } else {
+                "Compile, but don't run tests"
+            },
         ));
         opts.push(Opt::new(
             Id::NoFailFast,
             None,
             "no-fail-fast",
-            "Run all tests regardless of failure",
+            if bench {
+                "Run all benchmarks regardless of failure"
+            } else {
+                "Run all tests regardless of failure"
+            },
         ));
     }
     if sub != Run {
@@ -1112,12 +1313,12 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         .value("FMT")
         .multiple(),
     );
-    let mut common = common_options(if sub == Test {
+    let mut common = common_options(if sub == Test && !bench {
         "Display one character per test instead of one line"
     } else {
         "Do not print ship log messages"
     });
-    if sub == Test {
+    if sub == Test && !bench {
         common.swap(0, 1);
     }
     opts.extend(common);
@@ -1126,7 +1327,8 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         Build => "Package to build",
         Check => "Package(s) to check",
         Run => "Package with the target to run",
-        Test => "Package to run tests for",
+        _ if bench => "Package to run benchmarks for",
+        _ => "Package to run tests for",
     };
     opts.push(
         Opt::new(
@@ -1229,13 +1431,13 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         opts.push(all(
             Id::AllTargets,
             "all-targets",
-            if sub == Test {
+            if sub == Test && !bench {
                 "Test all targets (does not include doctests)".into()
             } else {
                 format!("{verb} all targets")
             },
         ));
-        if sub == Test {
+        if sub == Test && !bench {
             opts.push(all(
                 Id::Doc,
                 "doc",
@@ -1395,6 +1597,188 @@ fn options(sub: Subcommand) -> Vec<Opt> {
     opts
 }
 
+/// `-p`, as the commands that do not build have it.
+fn package_option(help: &'static str) -> Opt {
+    Opt::new(Id::Package, Some('p'), "package", help)
+        .optional("SPEC")
+        .multiple()
+        .under(Heading::Package)
+}
+
+/// `--manifest-path`.
+fn manifest_path_option(heading: Heading) -> Opt {
+    Opt::new(
+        Id::ManifestPath,
+        Some('m'),
+        "manifest-path",
+        "Path to Cargo.toml",
+    )
+    .value("PATH")
+    .under(heading)
+}
+
+/// The options of `ship clean`.
+fn clean_options() -> Vec<Opt> {
+    let mut opts = vec![
+        Opt::new(
+            Id::Doc,
+            None,
+            "doc",
+            "Clean only the documentation directory",
+        ),
+        Opt::new(
+            Id::DryRun,
+            Some('n'),
+            "dry-run",
+            "Display what would be deleted without deleting anything",
+        ),
+    ];
+    opts.extend(common_options("Do not print ship log messages"));
+    opts.push(package_option("Package to clean artifacts for"));
+    opts.push(
+        Opt::new(
+            Id::Workspace,
+            None,
+            "workspace",
+            "Clean artifacts of the workspace members",
+        )
+        .under(Heading::Package),
+    );
+    let compilation = [
+        Opt::new(
+            Id::Release,
+            Some('r'),
+            "release",
+            "Clean only release artifacts",
+        ),
+        Opt::new(
+            Id::Profile,
+            None,
+            "profile",
+            "Clean only artifacts of the specified profile",
+        )
+        .value("PROFILE-NAME"),
+        Opt::new(
+            Id::Target,
+            None,
+            "target",
+            "Target tuple to clean output for",
+        )
+        .optional("TUPLE")
+        .multiple(),
+        Opt::new(
+            Id::TargetDir,
+            None,
+            "target-dir",
+            "Directory for all generated artifacts",
+        )
+        .value("DIRECTORY"),
+    ];
+    opts.extend(
+        compilation
+            .into_iter()
+            .map(|o| o.under(Heading::Compilation)),
+    );
+    opts.push(manifest_path_option(Heading::Manifest));
+    opts.extend(lock_options(Heading::Manifest));
+    opts
+}
+
+/// The options of `ship update`.
+fn update_options() -> Vec<Opt> {
+    let mut opts = vec![
+        Opt::new(
+            Id::DryRun,
+            Some('n'),
+            "dry-run",
+            "Don't actually write the lockfile",
+        ),
+        Opt::new(
+            Id::Recursive,
+            None,
+            "recursive",
+            "Force updating all dependencies of [SPEC]... as well",
+        ),
+        Opt::new(
+            Id::Precise,
+            None,
+            "precise",
+            "Update [SPEC] to exactly PRECISE",
+        )
+        .value("PRECISE"),
+        Opt::new(Id::Breaking, Some('b'), "breaking", "").hidden(),
+    ];
+    opts.extend(common_options("Do not print ship log messages"));
+    opts.push(
+        Opt::new(
+            Id::Workspace,
+            Some('w'),
+            "workspace",
+            "Only update the workspace packages",
+        )
+        .under(Heading::Package),
+    );
+    // cargo's older spelling of `[SPEC]...`.
+    opts.push(package_option("").hidden());
+    opts.push(manifest_path_option(Heading::Manifest));
+    opts.push(
+        Opt::new(
+            Id::IgnoreRustVersion,
+            None,
+            "ignore-rust-version",
+            "Ignore `rust-version` specification in packages",
+        )
+        .under(Heading::Manifest),
+    );
+    opts.extend(lock_options(Heading::Manifest));
+    opts
+}
+
+/// The options of `ship fmt`.
+fn fmt_options() -> Vec<Opt> {
+    let mut common = common_options("No output printed to stdout");
+    let mut opts: Vec<Opt> = common.drain(..2).collect();
+    opts.extend([
+        Opt::new(
+            Id::FmtVersion,
+            None,
+            "version",
+            "Print rustfmt version and exit",
+        ),
+        Opt::new(
+            Id::Package,
+            Some('p'),
+            "package",
+            "Specify package to format",
+        )
+        .value("SPEC")
+        .multiple(),
+        Opt::new(
+            Id::ManifestPath,
+            Some('m'),
+            "manifest-path",
+            "Specify path to Cargo.toml",
+        )
+        .value("PATH"),
+        Opt::new(
+            Id::MessageFormat,
+            None,
+            "message-format",
+            format!("Specify message-format: short|human{NOT_YET}"),
+        )
+        .value("FMT"),
+        Opt::new(
+            Id::FmtAll,
+            None,
+            "all",
+            "Format all packages, and also their local path-based dependencies",
+        ),
+        Opt::new(Id::FmtCheck, None, "check", "Run rustfmt in check mode"),
+    ]);
+    opts.extend(common);
+    opts
+}
+
 // ---------------------------------------------------------------------------
 // The parser.
 
@@ -1409,6 +1793,10 @@ enum Mode {
     Run,
     /// `test`: one test name; `--` starts the test binaries' arguments.
     Test,
+    /// `clippy`, `fmt`: none; `--` starts the arguments to hand on.
+    DashDash,
+    /// `update`: any number of package specifications.
+    Specs,
 }
 
 /// What [`parse_options`] found.
@@ -1420,6 +1808,8 @@ struct Parsed {
     help: bool,
     /// The test name.
     positional: Option<OsString>,
+    /// The package specifications of `update`.
+    positionals: Vec<OsString>,
     /// The arguments to hand on.
     trailing: Vec<OsString>,
     /// In [`Mode::Global`], the index of the command.
@@ -1511,7 +1901,11 @@ fn parse_options(
                     Some(extra) => return Err(unexpected(extra.to_string_lossy().into_owned())),
                     None => break,
                 },
-                Mode::Run | Mode::Test => {
+                Mode::Specs => {
+                    parsed.positionals.extend(args[next..].iter().cloned());
+                    break;
+                }
+                Mode::Run | Mode::Test | Mode::DashDash => {
                     parsed.trailing = args[next..].to_vec();
                     break;
                 }
@@ -1558,9 +1952,10 @@ fn parse_options(
                     parsed.rest = next - 1;
                     break;
                 }
-                Mode::NoPositional => {
+                Mode::NoPositional | Mode::DashDash => {
                     return Err(unexpected(arg.to_string_lossy().into_owned()));
                 }
+                Mode::Specs => parsed.positionals.push(arg.clone()),
                 Mode::Run => {
                     parsed.trailing = args[next - 1..].to_vec();
                     break;
@@ -1659,7 +2054,7 @@ fn tips(opts: &[Opt], arg: &str, mode: Mode) -> Vec<String> {
     if let Some((_, long)) = similar {
         tips.push(format!("a similar argument exists: '--{long}'"));
     }
-    if matches!(mode, Mode::Run | Mode::Test) {
+    if matches!(mode, Mode::Run | Mode::Test | Mode::DashDash) {
         tips.push(format!("to pass '{arg}' as a value, use '-- {arg}'"));
     }
     tips
@@ -1843,6 +2238,93 @@ fn build_args(parsed: &Parsed, usage: &'static str) -> Result<BuildArgs, CliErro
     })
 }
 
+/// `-p` values, each of which must be there.
+fn package_specs(parsed: &Parsed, usage: &'static str) -> Result<Vec<String>, CliError> {
+    if parsed.values(Id::Package).any(|value| value.is_none()) {
+        return Err(CliError::Invalid(
+            "\"--package <SPEC>\" requires a SPEC format value, which can be any package ID \
+             specifier in the dependency graph."
+                .into(),
+        ));
+    }
+    parsed.strings(Id::Package, usage)
+}
+
+/// What `ship clean` was given.
+fn clean_args(parsed: &Parsed, usage: &'static str) -> Result<Command, CliError> {
+    if parsed.has(Id::Release) && parsed.has(Id::Profile) {
+        return Err(CliError::Conflict {
+            option: "--release".into(),
+            other: "--profile <PROFILE-NAME>".into(),
+            usage,
+        });
+    }
+    if parsed.values(Id::Target).any(|value| value.is_none()) {
+        return Err(CliError::Invalid(
+            "\"--target\" takes a target architecture as an argument.".into(),
+        ));
+    }
+    let mut targets = parsed.strings(Id::Target, usage)?;
+    if targets.iter().any(String::is_empty) {
+        return Err(CliError::Invalid("target was empty".into()));
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    Ok(Command::Clean(CleanArgs {
+        packages: package_specs(parsed, usage)?,
+        workspace: parsed.has(Id::Workspace),
+        release: parsed.has(Id::Release),
+        profile: parsed.string(Id::Profile, usage)?,
+        targets,
+        target_dir: parsed.os(Id::TargetDir).map(PathBuf::from),
+        doc: parsed.has(Id::Doc),
+        dry_run: parsed.has(Id::DryRun),
+        manifest_path: parsed.os(Id::ManifestPath).map(PathBuf::from),
+    }))
+}
+
+/// What `ship update` was given.
+fn update_args(parsed: &Parsed, usage: &'static str) -> Result<Command, CliError> {
+    if parsed.has(Id::Breaking) {
+        return Err(CliError::Unsupported("update --breaking".into()));
+    }
+    if parsed.has(Id::Recursive) && parsed.has(Id::Precise) {
+        return Err(CliError::Conflict {
+            option: "--recursive".into(),
+            other: "--precise <PRECISE>".into(),
+            usage,
+        });
+    }
+    let mut specs = package_specs(parsed, usage)?;
+    for spec in &parsed.positionals {
+        specs.push(utf8(spec, usage)?);
+    }
+    Ok(Command::Update(UpdateArgs {
+        specs,
+        recursive: parsed.has(Id::Recursive),
+        precise: parsed.string(Id::Precise, usage)?,
+        dry_run: parsed.has(Id::DryRun),
+        workspace: parsed.has(Id::Workspace),
+        manifest_path: parsed.os(Id::ManifestPath).map(PathBuf::from),
+        ignore_rust_version: parsed.has(Id::IgnoreRustVersion),
+    }))
+}
+
+/// What `ship fmt` was given.
+fn fmt_args(parsed: &Parsed, usage: &'static str) -> Result<Command, CliError> {
+    if parsed.has(Id::MessageFormat) {
+        return Err(CliError::Unsupported("fmt --message-format".into()));
+    }
+    Ok(Command::Fmt(FmtArgs {
+        packages: parsed.strings(Id::Package, usage)?,
+        all: parsed.has(Id::FmtAll),
+        check: parsed.has(Id::FmtCheck),
+        version: parsed.has(Id::FmtVersion),
+        manifest_path: parsed.os(Id::ManifestPath).map(PathBuf::from),
+        args: parsed.trailing.clone(),
+    }))
+}
+
 /// Reads the `--message-format` values as cargo does: each may be a comma
 /// separated list, in any case; one kind at most (`human`, `short` or
 /// JSON), the `json-...` ones adding to JSON.
@@ -1968,7 +2450,7 @@ fn command_help(sub: Subcommand) -> String {
         .expect("every build command is in the table");
     let mut text = format!("{}\n\nUsage: {}\n", info.about, sub.usage());
     match sub {
-        Subcommand::Build | Subcommand::Check => {}
+        Subcommand::Build | Subcommand::Check | Subcommand::Clean => {}
         Subcommand::Run => {
             text.push_str("\nArguments:\n  [ARGS]...  Arguments for the binary or example to run\n")
         }
@@ -1976,6 +2458,18 @@ fn command_help(sub: Subcommand) -> String {
             "\nArguments:\n  [TESTNAME]  If specified, only run tests containing this string in \
              their names\n  [ARGS]...   Arguments for the test binary\n",
         ),
+        Subcommand::Bench => text.push_str(
+            "\nArguments:\n  [BENCHNAME]  If specified, only run benches containing this string \
+             in their names\n  [ARGS]...    Arguments for the bench binary\n",
+        ),
+        Subcommand::Clippy => text.push_str(
+            "\nArguments:\n  [ARGS]...  Lint arguments for clippy (`-W clippy::pedantic`, `-D \
+             warnings`)\n",
+        ),
+        Subcommand::Fmt => {
+            text.push_str("\nArguments:\n  [rustfmt_options]...  Options passed to rustfmt\n")
+        }
+        Subcommand::Update => text.push_str("\nArguments:\n  [SPEC]...  Package to update\n"),
     }
     let opts = options(sub);
     for heading in Heading::ALL {
@@ -1985,13 +2479,16 @@ fn command_help(sub: Subcommand) -> String {
         }
     }
     match sub {
-        Subcommand::Build | Subcommand::Check => {}
         Subcommand::Run => {
             text.push_str("\nTo pass `--help` to the specified binary, use `-- --help`.\n");
         }
         Subcommand::Test => {
             text.push_str("\nRun `ship test -- --help` for test binary options.\n");
         }
+        Subcommand::Bench => {
+            text.push_str("\nRun `ship bench -- --help` for bench binary options.\n");
+        }
+        _ => {}
     }
     text
 }
@@ -2876,19 +3373,14 @@ mod tests {
         for (given, name) in [
             ("doc", "doc"),
             ("d", "doc"),
-            ("clean", "clean"),
-            ("update", "update"),
             ("add", "add"),
             ("install", "install"),
             ("publish", "publish"),
-            ("fmt", "fmt"),
-            ("clippy", "clippy"),
             ("tree", "tree"),
             ("metadata", "metadata"),
             ("new", "new"),
             ("init", "init"),
             ("rm", "remove"),
-            ("bench", "bench"),
         ] {
             assert_eq!(
                 cli(&[given, "--whatever", "x"]).command,
@@ -3183,7 +3675,7 @@ Manifest Options:
     fn help_of_ship() {
         let text = help(HelpTopic::Ship);
         assert!(text.starts_with(
-            "A replacement for cargo, with improvements\n\nUsage: ship [+toolchain] [OPTIONS] [COMMAND]\n\nOptions:\n  -V, --version                  Print version info and exit\n      --list                     List commands\n      --explain <CODE>           Provide a detailed explanation of a rustc error message\n  -v, --verbose...               Use verbose output (-vv very verbose/build.rs output)\n  -q, --quiet                    Do not print ship log messages\n      --color <WHEN>             Coloring [possible values: auto, always, never]\n  -C <DIRECTORY>                 Change to DIRECTORY before doing anything\n      --locked                   Assert that `Cargo.lock` will remain unchanged\n      --offline                  Run without accessing the network\n      --frozen                   Equivalent to specifying both --locked and --offline\n      --config <KEY=VALUE|PATH>  Override a configuration value\n  -Z <FLAG>                      Unstable flags of cargo: ship has none and refuses them\n  -h, --help                     Print help\n\nCommands:\n    build, b    Compile a local package and all of its dependencies\n    check, c    Check a local package and all of its dependencies for errors\n    run, r      Run a binary or example of the local package\n    test, t     Execute all unit and integration tests and build examples of a local package\n    gc          Remove old build artifacts\n\nNot supported yet:\n    add, bench, clean, clippy, config, doc, fetch, fix, fmt, generate-lockfile, info, init, install,\n    locate-project,"
+            "A replacement for cargo, with improvements\n\nUsage: ship [+toolchain] [OPTIONS] [COMMAND]\n\nOptions:\n  -V, --version                  Print version info and exit\n      --list                     List commands\n      --explain <CODE>           Provide a detailed explanation of a rustc error message\n  -v, --verbose...               Use verbose output (-vv very verbose/build.rs output)\n  -q, --quiet                    Do not print ship log messages\n      --color <WHEN>             Coloring [possible values: auto, always, never]\n  -C <DIRECTORY>                 Change to DIRECTORY before doing anything\n      --locked                   Assert that `Cargo.lock` will remain unchanged\n      --offline                  Run without accessing the network\n      --frozen                   Equivalent to specifying both --locked and --offline\n      --config <KEY=VALUE|PATH>  Override a configuration value\n  -Z <FLAG>                      Unstable flags of cargo: ship has none and refuses them\n  -h, --help                     Print help\n\nCommands:\n    build, b    Compile a local package and all of its dependencies\n    check, c    Check a local package and all of its dependencies for errors\n    run, r      Run a binary or example of the local package\n    test, t     Execute all unit and integration tests and build examples of a local package\n    bench       Execute all benchmarks of a local package\n    clean       Remove artifacts that ship has generated in the past\n    clippy      Checks a package to catch common mistakes and improve your Rust code\n    fmt         Formats all bin and lib files of the current crate using rustfmt\n    update      Update dependencies as recorded in the local lock file\n    gc          Remove old build artifacts\n\nNot supported yet:\n    add, config, doc, fetch, fix, generate-lockfile, info, init, install, locate-project, login,\n    logout,"
         ), "{text}");
         assert!(text.ends_with(
             "\nSee 'ship help <command>' for more information on a specific command.\n"
@@ -3195,7 +3687,7 @@ Manifest Options:
     #[test]
     fn list_names_every_command() {
         let text = list();
-        assert!(text.starts_with("Commands:\n    add                  Add dependencies to a Cargo.toml manifest file (not supported yet)\n    b                    alias: build\n    bench "));
+        assert!(text.starts_with("Commands:\n    add                  Add dependencies to a Cargo.toml manifest file (not supported yet)\n    b                    alias: build\n    bench                Execute all benchmarks of a local package\n"));
         assert!(text.contains(
             "\n    build                Compile a local package and all of its dependencies\n"
         ));
@@ -3204,5 +3696,156 @@ Manifest Options:
         for info in COMMANDS {
             assert!(text.contains(&format!("\n    {:<20} ", info.name)));
         }
+    }
+
+    #[test]
+    fn clean_arguments() {
+        let Command::Clean(args) = cli(&[
+            "clean",
+            "-p",
+            "a",
+            "-p",
+            "b@1",
+            "-r",
+            "--target",
+            "t",
+            "-n",
+            "--target-dir",
+            "d",
+        ])
+        .command
+        else {
+            panic!("not clean");
+        };
+        assert_eq!(args.packages, ["a", "b@1"]);
+        assert!(args.release && args.dry_run && !args.doc && !args.workspace);
+        assert_eq!(args.profile_name(), Some("release"));
+        assert_eq!(args.targets, ["t"]);
+        assert_eq!(args.target_dir.as_deref(), Some(std::path::Path::new("d")));
+        assert!(matches!(
+            cli(&["clean", "--doc"]).command,
+            Command::Clean(CleanArgs { doc: true, .. })
+        ));
+        assert!(matches!(
+            err(&["clean", "extra"]),
+            CliError::UnexpectedArgument { .. }
+        ));
+        assert!(matches!(
+            err(&["clean", "-r", "--profile", "x"]),
+            CliError::Conflict { .. }
+        ));
+        assert!(matches!(
+            cli(&["clean", "--help"]).command,
+            Command::Help(HelpTopic::Command(Subcommand::Clean))
+        ));
+        let text = help(HelpTopic::Command(Subcommand::Clean));
+        assert!(text.contains("  -n, --dry-run "), "{text}");
+        assert!(text.contains("  -p, --package [<SPEC>]  Package to clean artifacts for\n"));
+    }
+
+    #[test]
+    fn update_arguments() {
+        let Command::Update(args) =
+            cli(&["update", "a", "-p", "b", "--precise", "1.2.3", "-n", "c@2"]).command
+        else {
+            panic!("not update");
+        };
+        assert_eq!(args.specs, ["b", "a", "c@2"]);
+        assert_eq!(args.precise.as_deref(), Some("1.2.3"));
+        assert!(args.dry_run && !args.recursive && !args.workspace);
+        assert!(matches!(
+            cli(&["update", "-w", "--recursive"]).command,
+            Command::Update(UpdateArgs {
+                workspace: true,
+                recursive: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            err(&["update", "--recursive", "--precise", "1"]),
+            CliError::Conflict { .. }
+        ));
+        assert_eq!(
+            err(&["update", "--breaking"]),
+            CliError::Unsupported("update --breaking".into())
+        );
+        let text = help(HelpTopic::Command(Subcommand::Update));
+        assert!(
+            text.contains("Usage: ship update [OPTIONS] [SPEC]...\n"),
+            "{text}"
+        );
+        assert!(!text.contains("--breaking") && !text.contains("--package"));
+    }
+
+    #[test]
+    fn bench_clippy_and_fmt_arguments() {
+        let Command::Bench(args) =
+            cli(&["bench", "--no-run", "--bench", "b", "name", "--", "--exact"]).command
+        else {
+            panic!("not bench");
+        };
+        assert!(args.no_run && !args.no_fail_fast);
+        assert_eq!(args.name.as_deref(), Some("name"));
+        assert_eq!(args.build.targets.bench, ["b"]);
+        assert_eq!(args.args, os(&["--exact"]));
+        let text = help(HelpTopic::Command(Subcommand::Bench));
+        assert!(text.contains("      --no-run "), "{text}");
+        assert!(text.contains("Package to run benchmarks for"), "{text}");
+        assert!(!text.contains("--doc"), "{text}");
+
+        let Command::Clippy(args) = cli(&[
+            "clippy",
+            "--all-targets",
+            "--no-deps",
+            "-p",
+            "a",
+            "--",
+            "-D",
+            "warnings",
+        ])
+        .command
+        else {
+            panic!("not clippy");
+        };
+        assert!(args.no_deps && args.build.targets.all_targets);
+        assert_eq!(args.build.packages, ["a"]);
+        assert_eq!(args.args, os(&["-D", "warnings"]));
+        assert_eq!(
+            err(&["clippy", "--fix"]),
+            CliError::Unsupported("clippy --fix".into())
+        );
+        assert!(matches!(
+            err(&["clippy", "extra"]),
+            CliError::UnexpectedArgument { .. }
+        ));
+
+        let Command::Fmt(args) = cli(&[
+            "fmt",
+            "--check",
+            "-p",
+            "a",
+            "-p",
+            "b",
+            "--",
+            "--edition",
+            "2018",
+        ])
+        .command
+        else {
+            panic!("not fmt");
+        };
+        assert!(args.check && !args.all && !args.version);
+        assert_eq!(args.packages, ["a", "b"]);
+        assert_eq!(args.args, os(&["--edition", "2018"]));
+        assert!(matches!(
+            cli(&["fmt", "--all"]).command,
+            Command::Fmt(FmtArgs { all: true, .. })
+        ));
+        assert_eq!(
+            err(&["fmt", "--message-format", "short"]),
+            CliError::Unsupported("fmt --message-format".into())
+        );
+        let text = help(HelpTopic::Command(Subcommand::Fmt));
+        assert!(text.contains("      --check "), "{text}");
     }
 }
