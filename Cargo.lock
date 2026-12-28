@@ -22,6 +22,12 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "compcol"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbe9a1760292869e621e78fe025e3588acfbf29b2947758aacd2eb31cc179dd3"
+
+[[package]]
+name = "compcol"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbbf6bd3532a52d89b1247fce23780714c161dbd6adbaca6760517e1d61bafc"
@@ -133,7 +139,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b731129add2ff5c383543ad98bbd081c58c71df3debb0bfa3ca8e27b7ffa5102"
 dependencies = [
  "cacrt",
- "compcol",
+ "compcol 0.8.3",
+]
+
+[[package]]
+name = "puregit"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b014b6cb43d6068af94b1a0f546253d8aa3a96f0ad18d014b4957700156756"
+dependencies = [
+ "compcol 0.7.9",
+ "purecrypto",
 ]
 
 [[package]]
@@ -151,7 +167,7 @@ version = "0.1.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9bb8fb2397d85057c97342596efe80e9fd98394677eb9e6067c3a09769e4bc76"
 dependencies = [
- "compcol",
+ "compcol 0.8.3",
  "futures-channel",
  "futures-util",
  "js-sys",
@@ -202,10 +218,11 @@ dependencies = [
 name = "shiprust"
 version = "0.0.0"
 dependencies = [
- "compcol",
+ "compcol 0.8.3",
  "libc",
  "oscall",
  "purecrypto",
+ "puregit",
  "rsurl",
  "toctou",
  "toml",
