@@ -8,6 +8,7 @@
 //!
 //! ```text
 //! ship gc [--all | --cache] [--max-age <duration>] [--max-size <size>]
+//!         [--cache-max-age <duration>] [--cache-max-size <size>]
 //!         [--target-dir <dir>] [--dry-run] [-q]
 //! ```
 //!
@@ -17,11 +18,18 @@
 //!   nearest `Cargo.toml` that has one.
 //! - `--all` cleans every project directory under the target root instead,
 //!   and removes those whose project no longer exists; then the caches of
-//!   what `ship` downloaded, as `--cache` does, with the configured limits.
+//!   what `ship` downloaded, as `--cache` does. There `--max-age` and
+//!   `--max-size` are for the projects only: the caches keep the
+//!   configured limits unless `--cache-max-age` or `--cache-max-size`
+//!   says otherwise.
 //! - `--cache` cleans only those caches (`$CARGO_HOME/ship`: registry
 //!   index, crate files and unpacked sources, git repositories and
 //!   checkouts): see the `cache` module. `--max-age` and `--max-size` are
 //!   then limits for the caches.
+//! - `--cache-max-age <duration>` and `--cache-max-size <size>`, with
+//!   `--all` or `--cache`, are the limits for the caches: the age for
+//!   unpacked sources and downloads alike. Defaults:
+//!   `[ship] gc-cache-src-max-age`, `gc-cache-max-age`, `gc-cache-max-size`.
 //! - `--max-age <duration>` removes what was not used for that long
 //!   (`12h`, `7d`, `2w`; a bare number is days). Default: `[ship] gc-max-age`.
 //! - `--max-size <size>` then removes the least recently used artifacts until
@@ -149,15 +157,27 @@ Usage: ship gc [OPTIONS]
 
 Options:
       --all                Clean every project under the target root, and
-                           the caches of what ship downloaded
+                           the caches of what ship downloaded. --max-age and
+                           --max-size are then for the projects only: the
+                           caches keep their own limits (--cache-max-age,
+                           --cache-max-size)
       --cache              Clean only the caches of what ship downloaded
-                           (registry and git) [default ages: 30d for unpacked
-                           sources, 90d for downloads]
+                           (registry and git). --max-age and --max-size are
+                           then for the caches
       --max-age <DURATION> Remove what was not used for this long, such as
                            12h, 7d or 2w [default: 7d, or `[ship] gc-max-age`]
       --max-size <SIZE>    Then remove the least recently used artifacts until
                            under this size, such as 500M or 20G
                            [default: none, or `[ship] gc-max-size`]
+      --cache-max-age <DURATION>
+                           With --all or --cache: remove from the caches what
+                           was not used for this long [default: 30d for
+                           unpacked sources, 90d for downloads, or `[ship]
+                           gc-cache-src-max-age` and `gc-cache-max-age`]
+      --cache-max-size <SIZE>
+                           With --all or --cache: then remove the least
+                           recently used of the caches until under this size
+                           [default: none, or `[ship] gc-cache-max-size`]
       --target-dir <DIR>   Clean this target directory
   -n, --dry-run            Only report what would be removed
   -q, --quiet              Print nothing but errors
@@ -1041,6 +1061,8 @@ struct Args {
     cache: bool,
     max_age: Option<Duration>,
     max_size: Option<u64>,
+    cache_max_age: Option<Duration>,
+    cache_max_size: Option<u64>,
     target_dir: Option<PathBuf>,
     dry_run: bool,
     quiet: bool,
@@ -1058,7 +1080,10 @@ fn parse_args(args: &[OsString]) -> Result<Args, String> {
             Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
             _ => (&*text, None),
         };
-        let takes_value = matches!(name, "--max-age" | "--max-size" | "--target-dir");
+        let takes_value = matches!(
+            name,
+            "--max-age" | "--max-size" | "--cache-max-age" | "--cache-max-size" | "--target-dir"
+        );
         if inline.is_some() && !takes_value {
             return Err(format!("unexpected value for `{name}`"));
         }
@@ -1076,17 +1101,23 @@ fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--quiet" | "-q" => out.quiet = true,
             "--background" => out.background = true,
             "--help" | "-h" => out.help = true,
-            "--max-age" => {
+            "--max-age" | "--cache-max-age" => {
                 let value = value()?;
-                let age = parse_duration(&value.to_string_lossy());
-                out.max_age =
-                    Some(age.ok_or_else(|| format!("invalid duration `{}`", value.display()))?);
+                let age = parse_duration(&value.to_string_lossy())
+                    .ok_or_else(|| format!("invalid duration `{}`", value.display()))?;
+                match name {
+                    "--max-age" => out.max_age = Some(age),
+                    _ => out.cache_max_age = Some(age),
+                }
             }
-            "--max-size" => {
+            "--max-size" | "--cache-max-size" => {
                 let value = value()?;
-                let size = parse_size(&value.to_string_lossy());
-                out.max_size =
-                    Some(size.ok_or_else(|| format!("invalid size `{}`", value.display()))?);
+                let size = parse_size(&value.to_string_lossy())
+                    .ok_or_else(|| format!("invalid size `{}`", value.display()))?;
+                match name {
+                    "--max-size" => out.max_size = Some(size),
+                    _ => out.cache_max_size = Some(size),
+                }
             }
             "--target-dir" => out.target_dir = Some(value()?.into()),
             _ => {
@@ -1101,6 +1132,9 @@ fn parse_args(args: &[OsString]) -> Result<Args, String> {
     }
     if out.cache && (out.all || out.target_dir.is_some()) {
         return Err("`--cache` cannot be used with `--all` or `--target-dir`".into());
+    }
+    if !(out.all || out.cache) && (out.cache_max_age.is_some() || out.cache_max_size.is_some()) {
+        return Err("`--cache-max-age` and `--cache-max-size` need `--all` or `--cache`".into());
     }
     Ok(out)
 }
@@ -1195,15 +1229,15 @@ pub fn main(ctx: &Ctx, args: &[OsString]) -> Result<ExitCode, String> {
     let cfg = &ctx.cfg;
     let age = |key: &str| setting(cfg, key, parse_duration);
     let cache_opts = cache::Options {
-        src_max_age: match args.max_age.filter(|_| args.cache) {
+        src_max_age: match args.cache_max_age.or(args.max_age.filter(|_| args.cache)) {
             Some(age) => age,
             None => age("gc-cache-src-max-age")?.unwrap_or(cache::DEFAULT_SRC_MAX_AGE),
         },
-        max_age: match args.max_age.filter(|_| args.cache) {
+        max_age: match args.cache_max_age.or(args.max_age.filter(|_| args.cache)) {
             Some(age) => age,
             None => age("gc-cache-max-age")?.unwrap_or(cache::DEFAULT_MAX_AGE),
         },
-        max_size: match args.max_size.filter(|_| args.cache) {
+        max_size: match args.cache_max_size.or(args.max_size.filter(|_| args.cache)) {
             Some(size) => Some(size),
             None => setting(cfg, "gc-cache-max-size", parse_size)?,
         },
@@ -2152,6 +2186,24 @@ mod tests {
         assert!(parse_args(&os(&["--max-age"])).is_err());
         assert!(parse_args(&os(&["--max-age", "soon"])).is_err());
         assert!(parse_args(&os(&["--max-size", "big"])).is_err());
+        assert_eq!(
+            parse_args(&os(&[
+                "--all",
+                "--cache-max-age=1d",
+                "--cache-max-size",
+                "1G"
+            ])),
+            Ok(Args {
+                all: true,
+                cache_max_age: Some(Duration::from_secs(86400)),
+                cache_max_size: Some(1 << 30),
+                ..Args::default()
+            })
+        );
+        assert!(parse_args(&os(&["--cache", "--cache-max-age", "1d"])).is_ok());
+        // They are for the caches, which the plain command leaves alone.
+        assert!(parse_args(&os(&["--cache-max-age", "1d"])).is_err());
+        assert!(parse_args(&os(&["--cache-max-size", "big", "--all"])).is_err());
         assert!(parse_args(&os(&["--all=yes"])).is_err());
         assert!(parse_args(&os(&["--all", "--target-dir", "x"])).is_err());
         assert!(parse_args(&os(&["extra"])).is_err());

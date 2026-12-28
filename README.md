@@ -256,8 +256,15 @@ Only directories under the root are cleaned automatically. To clean by hand:
 
 ```
 ship gc [--all | --cache] [--max-age <duration>] [--max-size <size>]
+        [--cache-max-age <duration>] [--cache-max-size <size>]
         [--target-dir <dir>] [-n|--dry-run] [-q|--quiet]
 ```
+
+| Command | `--max-age`, `--max-size` | `--cache-max-age`, `--cache-max-size` |
+|---|---|---|
+| `ship gc` | The project's target directory. | Refused. |
+| `ship gc --all` | Every project under the root. The caches are cleaned too, with the `gc-cache-*` settings. | The caches, in place of the `gc-cache-*` settings. |
+| `ship gc --cache` | The caches. | The caches; these win over `--max-age` and `--max-size`. |
 
 Without `--all`, `ship gc` cleans the current project's target directory,
 wherever it is.

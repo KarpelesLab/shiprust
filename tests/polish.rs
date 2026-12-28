@@ -245,3 +245,37 @@ fn new_takes_the_branch_of_the_git_configuration() {
     at_home("four", "empty", false);
     assert_eq!(head("four"), "ref: refs/heads/master\n");
 }
+
+/// With `ship gc --all`, `--max-age` is for the projects: the caches keep
+/// their own limits, which `--cache-max-age` sets.
+#[test]
+fn gc_all_has_limits_of_its_own_for_the_caches() {
+    use std::time::{Duration, SystemTime};
+    let sandbox = Sandbox::new("polish-gc");
+    let download = "cargo-home/ship/registry/crates.io/crates/old-1.0.0.crate";
+    sandbox.write(download, "x");
+    let file = sandbox.path(download);
+    let then = SystemTime::now() - Duration::from_secs(10 * 86400);
+    let times = std::fs::FileTimes::new()
+        .set_accessed(then)
+        .set_modified(then);
+    let open = std::fs::File::options().write(true).open(&file).unwrap();
+    open.set_times(times).unwrap();
+    drop(open);
+
+    ok(&mut sandbox.ship("", &["gc", "--all", "-q", "--max-age", "1d"]));
+    assert!(file.exists());
+    common::fails(
+        &mut sandbox.ship("", &["gc", "--cache-max-age", "1d"]),
+        101,
+        "`--cache-max-age` and `--cache-max-size` need `--all` or `--cache`",
+    );
+    ok(&mut sandbox.ship("", &["gc", "--all", "-q", "--cache-max-age", "1d"]));
+    assert!(!file.exists());
+    let said = ok(&mut sandbox.ship("", &["gc", "--help"]));
+    assert!(
+        said.stdout.contains("--cache-max-size <SIZE>"),
+        "{}",
+        said.stdout
+    );
+}
