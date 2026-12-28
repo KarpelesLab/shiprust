@@ -604,7 +604,7 @@ impl VersionReq {
             return if rest.is_empty() {
                 Ok(VersionReq::STAR)
             } else if rest.starts_with(',') {
-                Err(wildcard_not_alone())
+                Err(wildcard_not_alone(text))
             } else {
                 Err(Error::new(
                     "unexpected character after wildcard in version req",
@@ -620,7 +620,7 @@ impl VersionReq {
                     if let Some(rest) = wildcard(text) {
                         let rest = rest.trim_start_matches(' ');
                         if rest.is_empty() || rest.starts_with(',') {
-                            return Err(wildcard_not_alone());
+                            return Err(wildcard_not_alone(text));
                         }
                     }
                     return Err(error);
@@ -696,8 +696,11 @@ impl FromStr for VersionReq {
     }
 }
 
-fn wildcard_not_alone() -> Error {
-    Error::new("wildcard req (*) must be the only comparator in the version req")
+fn wildcard_not_alone(input: &str) -> Error {
+    let wildcard = input.chars().next().unwrap_or('*');
+    Error::new(format!(
+        "wildcard req ({wildcard}) must be the only comparator in the version req"
+    ))
 }
 
 fn empty_segment(pos: Pos) -> Error {
@@ -1383,6 +1386,10 @@ mod tests {
         assert_eq!(
             req_err("1, *"),
             "wildcard req (*) must be the only comparator in the version req"
+        );
+        assert_eq!(
+            req_err("1, x"),
+            "wildcard req (x) must be the only comparator in the version req"
         );
         assert_eq!(
             req_err(">=*"),
