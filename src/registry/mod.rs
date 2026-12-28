@@ -27,6 +27,7 @@
 //! crates/serde-1.0.0.crate     downloaded crate files, checksum verified
 //! src/serde-1.0.0/             unpacked sources; usable once they hold .ship-ok
 //! locks/serde-1.0.0.lock       held while a crate is downloaded and unpacked
+//! summaries/se/rd/serde/1.0.0.json   the resolver's: one version's index line
 //! ```
 //!
 //! Index files are kept with the `ETag` and `Last-Modified` the server sent
@@ -37,6 +38,15 @@
 //!
 //! [`Options::offline`] answers from the cache alone; what is not there is
 //! an [`Error::Offline`] that names it.
+//!
+//! `summaries/` is not this module's: the resolver ([`crate::resolve`])
+//! keeps there, at `summaries/<index path>/<version>.json`, the index line
+//! of each version a resolution selected (one line of JSON, as in the index
+//! file, written once and never changed: a published version does not
+//! change, but for `yanked`). A resolution whose lock file still holds
+//! reads those few hundred small files instead of whole index files, and
+//! asks the registry nothing. Nothing here reads or removes them; they can
+//! be deleted at any time, at the cost of the requests they saved.
 //!
 //! # Downloads
 //!
@@ -54,10 +64,26 @@
 //!
 //! [`Registry::query_many`] and [`Registry::download_many`] run on up to
 //! [`Options::connections`] threads and report progress to a callback, on
-//! the calling thread. Connections are [`rsurl`]'s pooled ones: over HTTPS
-//! all the threads share one HTTP/2 connection per host; over HTTP/1.1 each
-//! thread keeps its connection alive between requests. Failed requests are
-//! tried three times.
+//! the calling thread: for every item that is ready, as bytes arrive, and
+//! several times a second when nothing happens, so that what shows the
+//! progress is not frozen while a request waits or is made again.
+//!
+//! Connections are [`rsurl`]'s ([`http`] says what was measured). Without a
+//! proxy, all the threads share one HTTP/2 connection per host. Through a
+//! proxy every request is a new tunnel, and fewer run at once by default.
+//!
+//! # A network that does not answer
+//!
+//! No request waits long for nothing ([`http`] has the details): an attempt
+//! is given up when the connection does not open, or the other side stays
+//! silent, for 3 seconds (up to 12 when the network proves slow), and made
+//! again on a new connection; a request fails after 28 seconds of that, or
+//! four refusals. After a silence fewer requests run at once, and none for
+//! a moment. When nothing answers at all the rest fail at once: a registry
+//! that cannot be reached costs about half a minute, whatever the number
+//! of crates. One that did answer, then stops, is waited for three times
+//! as long: some proxies only take so many connections a minute.
+//! [`Stats::retries`] counts the attempts made again.
 //!
 //! # Not supported yet
 //!
@@ -73,7 +99,8 @@
 //!
 //! - `net.offline` (cargo's key, or `CARGO_NET_OFFLINE`): do not use the
 //!   network.
-//! - `[ship] registry-connections` (16): how many requests run at once.
+//! - `[ship] registry-connections` (16; 8 through a proxy): how many
+//!   requests run at once.
 //! - The proxy environment variables (`https_proxy`, `no_proxy`, ...) are
 //!   honoured.
 
@@ -90,7 +117,7 @@ mod tests;
 pub use index::{CrateRef, Dep, DepKind, IndexEntry, IndexFile, RegistryConfig};
 
 use crate::config::Config;
-use crate::install::{download, unpack};
+use crate::install::unpack;
 use http::Reply;
 use std::collections::HashMap;
 use std::fmt;
@@ -99,7 +126,7 @@ use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// The sparse index of crates.io.
 pub const CRATES_IO_INDEX: &str = "https://index.crates.io";
@@ -111,8 +138,12 @@ const MAX_CONFIG: u64 = 1 << 20;
 /// The most a crate file may weigh (crates.io accepts 10 MiB by default,
 /// more for some crates).
 const MAX_CRATE_FILE: u64 = 2 << 30;
-/// How many requests run at once by default.
+/// How many requests run at once by default (without a proxy: see
+/// [`http::PROXY_CONNECTIONS`]).
 const DEFAULT_CONNECTIONS: usize = 16;
+/// How long a batch call stays silent at most: when nothing happened for
+/// this long, its progress callback is called all the same.
+const HEARTBEAT: Duration = Duration::from_millis(200);
 
 /// Why the registry could not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +205,8 @@ pub struct Options {
     pub offline: bool,
     /// How many requests the batch calls run at once.
     pub connections: usize,
+    /// When a request is given up, and how many times it is made.
+    pub timeouts: http::Timeouts,
 }
 
 impl Options {
@@ -183,7 +216,8 @@ impl Options {
             root,
             index_url: CRATES_IO_INDEX.to_string(),
             offline: false,
-            connections: DEFAULT_CONNECTIONS,
+            connections: default_connections(CRATES_IO_INDEX),
+            timeouts: http::Timeouts::default(),
         }
     }
 
@@ -235,6 +269,16 @@ impl Options {
     }
 }
 
+/// How many requests run at once when the configuration does not say:
+/// fewer through a proxy, where each one is a new connection.
+fn default_connections(index_url: &str) -> usize {
+    if http::proxied(index_url) {
+        http::PROXY_CONNECTIONS
+    } else {
+        DEFAULT_CONNECTIONS
+    }
+}
+
 /// What the index says about a crate name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
@@ -265,7 +309,9 @@ pub struct Progress<'a> {
     /// downloaded. Nothing is counted for what the cache answered.
     pub bytes: u64,
     /// The item that just finished (a crate name, or `<name>-<version>`);
-    /// `None` when only `bytes` moved.
+    /// `None` when only `bytes` moved, or when nothing did: the callback
+    /// is called several times a second while requests are waited for
+    /// (or tried again), so that whatever shows the progress stays alive.
     pub finished: Option<&'a str>,
 }
 
@@ -282,6 +328,8 @@ pub struct Stats {
     pub crate_downloads: u64,
     /// Their bytes.
     pub crate_bytes: u64,
+    /// Requests made again after a failure of the network or the server.
+    pub retries: u64,
 }
 
 #[derive(Default)]
@@ -305,6 +353,7 @@ pub struct Registry {
     seen: Mutex<HashMap<String, Lookup>>,
     config: Mutex<Option<Arc<RegistryConfig>>>,
     counters: Counters,
+    client: http::Client,
 }
 
 impl Registry {
@@ -323,11 +372,13 @@ impl Registry {
             options.connections.max(4),
             (options.connections * 2).max(32),
         );
+        let client = http::Client::new(options.timeouts.clone(), options.connections);
         Registry {
             options,
             seen: Mutex::default(),
             config: Mutex::default(),
             counters: Counters::default(),
+            client,
         }
     }
 
@@ -345,6 +396,7 @@ impl Registry {
             index_bytes: get(&self.counters.index_bytes),
             crate_downloads: get(&self.counters.crate_downloads),
             crate_bytes: get(&self.counters.crate_bytes),
+            retries: self.client.retries(),
         }
     }
 
@@ -448,7 +500,9 @@ impl Registry {
             };
         }
         let url = format!("{}/{path}", self.options.index_url);
-        let reply = http::get(&url, cached.as_ref().map(|(v, _)| v), MAX_INDEX_FILE)?;
+        let reply = self
+            .client
+            .get(&url, cached.as_ref().map(|(v, _)| v), MAX_INDEX_FILE)?;
         self.counters.index_requests.fetch_add(1, Ordering::Relaxed);
         match reply {
             Reply::Body { data, validators } => {
@@ -621,22 +675,21 @@ impl Registry {
         let part = Scratch(part);
         let mut file = File::create(&part.0)
             .map_err(|e| format!("cannot create {}: {e}", part.0.display()))?;
-        let actual = download::fetch(
-            &url,
-            &mut file,
-            MAX_CRATE_FILE,
-            &mut |file| {
-                file.set_len(0)?;
-                file.rewind()
-            },
-            &mut |so_far, _| received(so_far),
-        )
-        .map_err(|e| match e {
-            download::Error::NotFound => {
+        let actual = self
+            .client
+            .download(
+                &url,
+                &mut file,
+                MAX_CRATE_FILE,
+                &mut |file| {
+                    file.set_len(0)?;
+                    file.rewind()
+                },
+                received,
+            )?
+            .ok_or_else(|| {
                 Error::Other(format!("{name} is not on the registry ({url}: not found)"))
-            }
-            other => Error::Other(other.message(&url)),
-        })?;
+            })?;
         if !actual.eq_ignore_ascii_case(&krate.checksum) {
             return Err(Error::Checksum {
                 krate: name,
@@ -663,11 +716,18 @@ impl Registry {
 
     /// Runs `job` on every item, on up to [`Options::connections`] threads.
     /// A job reports the bytes it received so far through its second
-    /// argument. `progress` is called on the calling thread.
+    /// argument. `progress` is called on the calling thread: for every
+    /// event, and every [`HEARTBEAT`] when there is none.
+    ///
+    /// Every item gets a result. The threads take the items from one
+    /// counter, so an item is run once, and none waits for a particular
+    /// thread; a job that panics is an error for its item, and its thread
+    /// goes on with the next. Threads that cannot be started are done
+    /// without: with none, the items are run on the calling thread.
     fn batch<I: Sync, T: Send>(
         &self,
         items: &[I],
-        label: impl Fn(&I) -> String,
+        label: impl Fn(&I) -> String + Sync,
         job: impl Fn(&I, &mut dyn FnMut(u64)) -> Result<T, Error> + Sync,
         progress: &mut dyn FnMut(Progress<'_>),
     ) -> Vec<Result<T, Error>> {
@@ -680,51 +740,72 @@ impl Registry {
         let workers = self.options.connections.min(total);
         let next = AtomicUsize::new(0);
         let (sender, receiver) = mpsc::channel::<Event<T>>();
+        let work = |sender: mpsc::Sender<Event<T>>| {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(item) = items.get(i) else { break };
+                let run = std::panic::AssertUnwindSafe(|| {
+                    job(item, &mut |bytes| {
+                        let _ = sender.send(Event::Bytes(i, bytes));
+                    })
+                });
+                let result = std::panic::catch_unwind(run).unwrap_or_else(|panic| {
+                    let why = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("unknown reason");
+                    Err(Error::Other(format!(
+                        "internal error while fetching {}: {why}",
+                        label(item)
+                    )))
+                });
+                let _ = sender.send(Event::Done(i, result));
+            }
+        };
         std::thread::scope(|scope| {
+            let mut started = 0;
             for _ in 0..workers {
                 let sender = sender.clone();
-                let (next, job) = (&next, &job);
-                scope.spawn(move || {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(item) = items.get(i) else { break };
-                        let result = job(item, &mut |bytes| {
-                            let _ = sender.send(Event::Bytes(i, bytes));
-                        });
-                        let _ = sender.send(Event::Done(i, result));
-                    }
-                });
+                let work = &work;
+                let thread = std::thread::Builder::new().name("ship-registry".into());
+                if thread.spawn_scoped(scope, move || work(sender)).is_ok() {
+                    started += 1;
+                }
             }
-            drop(sender);
+            if started == 0 {
+                // The events wait in the channel.
+                work(sender);
+            } else {
+                drop(sender);
+            }
 
             // Bytes per item, so that a download tried again is not
             // counted twice.
             let mut bytes = vec![0u64; total];
             let mut sum = 0u64;
             let mut done = 0;
-            for event in receiver {
-                match event {
-                    Event::Bytes(i, so_far) => {
+            loop {
+                let finished = match receiver.recv_timeout(HEARTBEAT) {
+                    Ok(Event::Bytes(i, so_far)) => {
                         sum = sum - bytes[i] + so_far;
                         bytes[i] = so_far;
-                        progress(Progress {
-                            done,
-                            total,
-                            bytes: sum,
-                            finished: None,
-                        });
+                        None
                     }
-                    Event::Done(i, result) => {
+                    Ok(Event::Done(i, result)) => {
                         done += 1;
                         results[i] = Some(result);
-                        progress(Progress {
-                            done,
-                            total,
-                            bytes: sum,
-                            finished: Some(&label(&items[i])),
-                        });
+                        Some(label(&items[i]))
                     }
-                }
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                progress(Progress {
+                    done,
+                    total,
+                    bytes: sum,
+                    finished: finished.as_deref(),
+                });
             }
         });
         results

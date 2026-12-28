@@ -4,6 +4,7 @@
 
 use super::index::{check_name, check_version, index_path, parse_file, parse_line, prefix};
 use super::*;
+use crate::install::download;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -121,6 +122,35 @@ struct State {
     gzip: bool,
     /// Wait this long before answering.
     delay: Duration,
+    /// Path → what goes wrong instead of an answer, this many times.
+    troubles: HashMap<String, (Trouble, usize)>,
+    /// No request that arrives between these two times is answered.
+    silent: Option<(Instant, Instant)>,
+}
+
+/// What a server in trouble does with a request.
+#[derive(Clone, Copy)]
+enum Trouble {
+    /// Reads the request and says nothing.
+    Silent,
+    /// Sends the head and half of the body, then says nothing more.
+    StallBody,
+    /// Sends the head and half of the body, then closes the connection.
+    CutBody,
+}
+
+/// How long a server in trouble keeps a connection open, saying nothing:
+/// far longer than any test waits.
+const HOLD: Duration = Duration::from_secs(30);
+
+/// Time limits for tests: short, so that a test of a stalled server takes a
+/// second or two, and far above what the loopback interface needs.
+fn quick() -> http::Timeouts {
+    http::Timeouts {
+        limits: [500, 500, 1000].map(Duration::from_millis).to_vec(),
+        pause: Duration::from_millis(10),
+        rest: Duration::from_millis(20),
+    }
 }
 
 /// An HTTP/1.1 server on the loopback interface, with keep-alive, entity
@@ -225,9 +255,21 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
                 .map(|(_, v)| v.trim().to_string())
         };
-        let (answer, delay) = {
+        let (answer, delay, trouble) = {
             let mut state = state.lock().unwrap();
             state.requests.push(head.clone());
+            let trouble = match state.troubles.get_mut(&path) {
+                Some((trouble, left)) if *left > 0 => {
+                    *left -= 1;
+                    Some(*trouble)
+                }
+                _ => match state.silent {
+                    Some((from, until)) if (from..until).contains(&Instant::now()) => {
+                        Some(Trouble::Silent)
+                    }
+                    _ => None,
+                },
+            };
             let failure = match state.failures.get_mut(&path) {
                 Some((status, left)) if *left > 0 => {
                     *left -= 1;
@@ -261,10 +303,30 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
                     }
                 }
             };
-            (answer, state.delay)
+            (answer, state.delay, trouble)
         };
         std::thread::sleep(delay);
         let (status, headers, body) = answer;
+        match trouble {
+            None => {}
+            Some(Trouble::Silent) => {
+                std::thread::sleep(HOLD);
+                return;
+            }
+            Some(trouble) => {
+                let head = format!(
+                    "HTTP/1.1 {status} Whatever\r\n{headers}Content-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body[..body.len() / 2]);
+                let _ = stream.flush();
+                if matches!(trouble, Trouble::StallBody) {
+                    std::thread::sleep(HOLD);
+                }
+                return;
+            }
+        }
         let length = if status == 304 {
             String::new()
         } else {
@@ -605,18 +667,20 @@ fn retries_transient_failures() {
     assert_eq!(registry.query("demo").unwrap().entries().len(), 1);
     assert_eq!(server.requests("/de/mo/demo").len(), 3);
 
-    // Three failures are one too many; a refusal is not tried again.
+    assert_eq!(registry.stats().retries, 2);
+
+    // Four failures are one too many; a refusal is not tried again.
     server
         .state()
         .failures
-        .insert("/ot/he/other".into(), (500, 3));
+        .insert("/ot/he/other".into(), (500, 4));
     server.state().statuses.insert("/de/ni/denied".into(), 403);
     let error = registry.query("other").unwrap_err().to_string();
     assert!(
         error.contains("/ot/he/other") && error.contains("500"),
         "{error}"
     );
-    assert_eq!(server.requests("/ot/he/other").len(), 3);
+    assert_eq!(server.requests("/ot/he/other").len(), 4);
     let error = registry.query("denied").unwrap_err().to_string();
     assert!(error.contains("403"), "{error}");
     assert_eq!(server.requests("/de/ni/denied").len(), 1);
@@ -765,6 +829,427 @@ fn queries_many_crates_at_once() {
     let results = registry.query_many(&asked, &mut no_progress());
     assert!(results[..41].iter().all(Result::is_ok));
     assert_eq!(registry.stats().index_not_modified, 40);
+}
+
+// ─── Servers and networks in trouble ────────────────────────────────────
+
+/// A registry with [`quick`] time limits.
+fn quick_registry(server: &Server, temp: &Temp) -> Registry {
+    Registry::with_options(Options {
+        timeouts: quick(),
+        ..server.options(temp)
+    })
+}
+
+fn trouble(server: &Server, path: &str, trouble: Trouble, times: usize) {
+    server
+        .state()
+        .troubles
+        .insert(path.to_string(), (trouble, times));
+}
+
+#[test]
+fn gives_up_on_a_silent_server_and_asks_again() {
+    let temp = Temp::new("silent");
+    let server = Server::start();
+    server.put(
+        "/de/mo/demo",
+        line("demo", "0.1.0", &"ab".repeat(32), "").as_bytes(),
+    );
+    // Twice, the server takes the request and never answers.
+    trouble(&server, "/de/mo/demo", Trouble::Silent, 2);
+    let registry = quick_registry(&server, &temp);
+    let start = Instant::now();
+    assert_eq!(registry.query("demo").unwrap().entries().len(), 1);
+    let elapsed = start.elapsed();
+    assert_eq!(server.requests("/de/mo/demo").len(), 3);
+    assert_eq!(registry.stats().retries, 2);
+    // Two limits of half a second, not rsurl's minute.
+    assert!(elapsed >= Duration::from_millis(900), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+}
+
+#[test]
+fn a_server_that_never_answers_costs_seconds() {
+    let temp = Temp::new("dead");
+    let server = Server::start();
+    let names: Vec<String> = (0..40).map(|i| format!("dead{i:02}")).collect();
+    for name in &names {
+        let path = format!("/{}", index_path(name));
+        server.put(&path, line(name, "0.1.0", &"ab".repeat(32), "").as_bytes());
+        trouble(&server, &path, Trouble::Silent, usize::MAX);
+    }
+    // One at a time; a request waits for 0.3 + 0.3 + 0.6 s in all.
+    let registry = Registry::with_options(Options {
+        connections: 1,
+        timeouts: http::Timeouts {
+            limits: [300, 300, 600].map(Duration::from_millis).to_vec(),
+            pause: Duration::from_millis(10),
+            rest: Duration::ZERO,
+        },
+        ..server.options(&temp)
+    });
+    let asked: Vec<&str> = names.iter().map(String::as_str).collect();
+    let start = Instant::now();
+    let results = registry.query_many(&asked, &mut no_progress());
+    let elapsed = start.elapsed();
+    let errors: Vec<String> = results
+        .iter()
+        .map(|r| r.as_ref().unwrap_err().to_string())
+        .collect();
+    // The first request waits 0.3, 0.3 then 0.6 s, the next ones 0.6 s
+    // twice: their patience. The eighth attempt in a row without an answer
+    // (the first of the fourth request) is the last: nothing was heard for
+    // longer than a request tries, the other 36 are not made.
+    assert!(
+        errors[0].contains("no answer for 600ms (3 tries)"),
+        "{errors:#?}"
+    );
+    assert!(errors[1].contains("(2 tries)"), "{errors:#?}");
+    assert!(errors[2].contains("(2 tries)"), "{errors:#?}");
+    assert!(
+        errors[3].contains("(1 try; nothing answers any more)"),
+        "{errors:#?}"
+    );
+    for error in &errors[4..] {
+        assert!(error.contains("not tried"), "{error}");
+    }
+    assert_eq!(server.request_count(), 8);
+    assert!(elapsed >= Duration::from_millis(4100), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(12), "took {elapsed:?}");
+    // For the rest of the command.
+    let start = Instant::now();
+    assert!(registry.query("demo").is_err());
+    assert!(start.elapsed() < Duration::from_millis(300));
+    assert_eq!(server.request_count(), 8);
+}
+
+#[test]
+fn a_dead_server_is_given_up_with_many_requests_at_once() {
+    let temp = Temp::new("dead-many");
+    let server = Server::start();
+    let names: Vec<String> = (0..60).map(|i| format!("dead{i:02}")).collect();
+    for name in &names {
+        let path = format!("/{}", index_path(name));
+        server.put(&path, line(name, "0.1.0", &"ab".repeat(32), "").as_bytes());
+        trouble(&server, &path, Trouble::Silent, usize::MAX);
+    }
+    let registry = Registry::with_options(Options {
+        connections: 16,
+        timeouts: quick(),
+        ..server.options(&temp)
+    });
+    let asked: Vec<&str> = names.iter().map(String::as_str).collect();
+    let start = Instant::now();
+    let results = registry.query_many(&asked, &mut no_progress());
+    let elapsed = start.elapsed();
+    assert!(results.iter().all(Result::is_err));
+    // Not 60 requests of 2 s each, 16 at a time (8 s), let alone one at a
+    // time: what one request tries for (2 s), and the attempts under way.
+    assert!(elapsed >= Duration::from_millis(1900), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(6), "took {elapsed:?}");
+    assert!(server.request_count() < 60, "{}", server.request_count());
+}
+
+#[test]
+fn fewer_requests_run_at_once_after_a_silence() {
+    let temp = Temp::new("pace");
+    let server = Server::start();
+    server.state().delay = Duration::from_millis(30);
+    let names: Vec<String> = (0..48).map(|i| format!("crate{i:02}")).collect();
+    for name in &names {
+        let path = format!("/{}", index_path(name));
+        server.put(&path, line(name, "1.0.0", &"ab".repeat(32), "").as_bytes());
+    }
+    // The first eight requests get no answer the first time.
+    for name in &names[..8] {
+        trouble(
+            &server,
+            &format!("/{}", index_path(name)),
+            Trouble::Silent,
+            1,
+        );
+    }
+    let mut registry = Registry::with_options(Options {
+        connections: 8,
+        timeouts: quick(),
+        ..server.options(&temp)
+    });
+    // How many attempts run at once, at most, after the first silence.
+    let seen = Arc::new(Mutex::new(Vec::<(Instant, Instant, bool)>::new()));
+    let sink = seen.clone();
+    registry.client.observer = Some(Arc::new(move |r: &http::Report| {
+        let entry = (r.started, r.started + r.total, r.error.is_some());
+        sink.lock().unwrap().push(entry);
+    }));
+    let asked: Vec<&str> = names.iter().map(String::as_str).collect();
+    let results = registry.query_many(&asked, &mut no_progress());
+    assert!(results.iter().all(Result::is_ok));
+    assert_eq!(registry.stats().retries, 8);
+
+    let seen = seen.lock().unwrap();
+    let silence = seen.iter().filter(|a| a.2).map(|a| a.1).min().unwrap();
+    let after: Vec<_> = seen.iter().filter(|a| a.0 >= silence).collect();
+    let at_once = |at: Instant| after.iter().filter(|a| a.0 <= at && at < a.1).count();
+    // Half as many right after (the eight that failed together count
+    // once), and more again as answers come.
+    assert!(at_once(after.iter().map(|a| a.0).min().unwrap()) <= 4);
+    let most = after.iter().map(|a| at_once(a.0)).max().unwrap();
+    assert!((5..=8).contains(&most), "{most} at once");
+}
+
+#[test]
+fn waits_for_a_registry_that_stops_answering_for_a_while() {
+    let temp = Temp::new("outage");
+    let server = Server::start();
+    server.state().delay = Duration::from_millis(25);
+    let names: Vec<String> = (0..60).map(|i| format!("crate{i:02}")).collect();
+    for name in &names {
+        let path = format!("/{}", index_path(name));
+        server.put(&path, line(name, "1.0.0", &"ab".repeat(32), "").as_bytes());
+    }
+    // Answers for 0.2 s, then nothing for 3 s: longer than the patience of
+    // a request (2 s), as a proxy that has had enough for now.
+    let start = Instant::now();
+    let outage = (
+        start + Duration::from_millis(200),
+        start + Duration::from_millis(3200),
+    );
+    server.state().silent = Some(outage);
+    let mut registry = Registry::with_options(Options {
+        connections: 4,
+        timeouts: http::Timeouts {
+            rest: Duration::from_millis(100),
+            ..quick()
+        },
+        ..server.options(&temp)
+    });
+    let attempts = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let sink = attempts.clone();
+    registry.client.observer = Some(Arc::new(move |r: &http::Report| {
+        sink.lock().unwrap().push(r.started);
+    }));
+    let asked: Vec<&str> = names.iter().map(String::as_str).collect();
+    let results = registry.query_many(&asked, &mut no_progress());
+    let elapsed = start.elapsed();
+    // Everything arrived, soon after the server came back.
+    for result in &results {
+        assert_eq!(result.as_ref().map(|l| l.entries().len()), Ok(1));
+    }
+    assert!(elapsed >= Duration::from_millis(3200), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(12), "took {elapsed:?}");
+    // Meanwhile it was asked less and less often: 4 at once, then 2, then
+    // 1 at a time, with rests of 0.1, 0.2, 0.4, then 0.8 s.
+    let attempts = attempts.lock().unwrap();
+    let during = attempts
+        .iter()
+        .filter(|at| (outage.0..outage.1).contains(at))
+        .count();
+    assert!(
+        (3..=14).contains(&during),
+        "{during} attempts in the outage"
+    );
+    assert!(registry.stats().retries >= 3);
+}
+
+#[test]
+fn an_answer_resets_the_count_of_unanswered_attempts() {
+    let temp = Temp::new("reset");
+    let server = Server::start();
+    for name in ["dead", "alive"] {
+        let path = format!("/{}", index_path(name));
+        server.put(&path, line(name, "0.1.0", &"ab".repeat(32), "").as_bytes());
+    }
+    trouble(&server, "/de/ad/dead", Trouble::Silent, usize::MAX);
+    let registry = Registry::with_options(Options {
+        timeouts: http::Timeouts {
+            limits: vec![Duration::from_millis(250)],
+            pause: Duration::ZERO,
+            rest: Duration::ZERO,
+        },
+        ..server.options(&temp)
+    });
+    let dead = || registry.query("dead").unwrap_err().to_string();
+    for _ in 0..5 {
+        let error = dead();
+        assert!(error.contains("no answer for 250ms (1 try)"), "{error}");
+    }
+    // An answer in between: the server is there, the count starts again,
+    // and there is three times the patience, for a request (three tries)
+    // and for the registry (eight attempts all the same).
+    assert!(registry.query("alive").is_ok());
+    for _ in 0..2 {
+        let error = dead();
+        assert!(error.contains("(3 tries)"), "{error}");
+    }
+    let error = dead();
+    assert!(
+        error.contains("(2 tries; nothing answers any more)"),
+        "{error}"
+    );
+    assert!(dead().contains("not tried"));
+    assert_eq!(server.requests("/de/ad/dead").len(), 13);
+}
+
+#[test]
+fn recovers_from_a_body_that_stalls_or_ends_early() {
+    let temp = Temp::new("body");
+    let server = Server::start();
+    // Large enough not to fit in the head's packet.
+    let lines: String = (0..400)
+        .map(|i| line("demo", &format!("0.{i}.0"), &"ab".repeat(32), "") + "\n")
+        .collect();
+    server.put("/de/mo/demo", lines.as_bytes());
+    server.put("/ot/he/other", lines.replace("demo", "other").as_bytes());
+    trouble(&server, "/de/mo/demo", Trouble::StallBody, 1);
+    trouble(&server, "/ot/he/other", Trouble::CutBody, 2);
+    let registry = quick_registry(&server, &temp);
+
+    let start = Instant::now();
+    assert_eq!(registry.query("demo").unwrap().entries().len(), 400);
+    let elapsed = start.elapsed();
+    assert_eq!(server.requests("/de/mo/demo").len(), 2);
+    assert!(elapsed >= Duration::from_millis(450), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
+
+    let start = Instant::now();
+    assert_eq!(registry.query("other").unwrap().entries().len(), 400);
+    assert_eq!(server.requests("/ot/he/other").len(), 3);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(registry.stats().retries, 3);
+
+    // The same for a crate file: nothing of the failed transfers is kept.
+    let krate = server.publish_one("stalled", "1.0.0");
+    let path = "/crates/stalled/1.0.0/download";
+    trouble(&server, path, Trouble::StallBody, 1);
+    let mut sizes = Vec::new();
+    let start = Instant::now();
+    let dirs = registry.download_many(std::slice::from_ref(&krate), &mut |p| sizes.push(p.bytes));
+    let elapsed = start.elapsed();
+    let dir = dirs[0].as_ref().unwrap();
+    assert!(dir.join("src/lib.rs").is_file());
+    assert_eq!(server.requests(path).len(), 2);
+    assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
+    // The bytes of the first transfer are not counted twice.
+    let size = crate_file("stalled", "1.0.0").len() as u64;
+    assert_eq!(sizes.iter().max(), Some(&size));
+    assert_eq!(sizes.last(), Some(&size));
+    trouble(&server, "/crates/cut/1.0.0/download", Trouble::CutBody, 1);
+    let krate = server.publish_one("cut", "1.0.0");
+    assert!(registry.download(&krate).is_ok());
+    assert_eq!(server.requests("/crates/cut/1.0.0/download").len(), 2);
+}
+
+#[test]
+fn gives_up_on_a_proxy_that_does_not_answer() {
+    let temp = Temp::new("proxy");
+    // Accepts connections, reads nothing, says nothing.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming().flatten() {
+            count.fetch_add(1, Ordering::SeqCst);
+            held.push(stream);
+        }
+    });
+    let mut registry = Registry::with_options(Options {
+        timeouts: quick(),
+        index_url: "https://registry.invalid".into(),
+        ..Options::new(temp.0.join("registry"))
+    });
+    registry.client.proxy = Some(proxy);
+    let start = Instant::now();
+    let error = registry.query("demo").unwrap_err().to_string();
+    let elapsed = start.elapsed();
+    assert!(error.contains("(3 tries)"), "{error}");
+    // A tunnel was asked for each time, and given up: 0.5 + 0.5 + 1 s.
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
+    assert!(elapsed >= Duration::from_millis(1900), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(8), "took {elapsed:?}");
+}
+
+#[test]
+fn fails_fast_when_nothing_listens() {
+    let temp = Temp::new("refused");
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let registry = Registry::with_options(Options {
+        timeouts: quick(),
+        index_url: format!("http://127.0.0.1:{port}"),
+        ..Options::new(temp.0.join("registry"))
+    });
+    let start = Instant::now();
+    let error = registry.query("demo").unwrap_err().to_string();
+    assert!(error.contains("(3 tries)"), "{error}");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn progress_goes_on_while_a_request_is_tried_again() {
+    let temp = Temp::new("heartbeat");
+    let server = Server::start();
+    for name in ["slow", "fast"] {
+        let path = format!("/{}", index_path(name));
+        server.put(&path, line(name, "0.1.0", &"ab".repeat(32), "").as_bytes());
+    }
+    trouble(&server, "/sl/ow/slow", Trouble::Silent, 2);
+    let registry = quick_registry(&server, &temp);
+    let mut calls: Vec<(Instant, usize)> = Vec::new();
+    let results = registry.query_many(&["slow", "fast"], &mut |p| {
+        calls.push((Instant::now(), p.done));
+        assert_eq!(p.total, 2);
+    });
+    assert!(results.iter().all(Result::is_ok));
+    // About a second passed with nothing to report: the callback was
+    // called all along, never silent for long.
+    assert!(calls.len() >= 5, "{} calls", calls.len());
+    let gap = calls.windows(2).map(|w| w[1].0 - w[0].0).max().unwrap();
+    assert!(gap < Duration::from_millis(900), "silent for {gap:?}");
+    assert_eq!(calls.last().unwrap().1, 2);
+    assert!(calls.windows(2).all(|w| w[0].1 <= w[1].1));
+}
+
+#[test]
+fn a_batch_survives_a_job_that_panics() {
+    let temp = Temp::new("panic");
+    let registry = Registry::with_options(Options {
+        connections: 2,
+        ..Options::new(temp.0.join("registry"))
+    });
+    let items: Vec<u32> = (0..20).collect();
+    let mut done = 0;
+    let results = registry.batch(
+        &items,
+        |i| format!("item {i}"),
+        |i, _| {
+            assert!(*i != 3 && *i != 4 && *i != 11, "boom {i}");
+            Ok(*i * 2)
+        },
+        &mut |p| {
+            if p.finished.is_some() {
+                done += 1;
+            }
+        },
+    );
+    // Every item has its result, in order; the threads went on.
+    assert_eq!(done, 20);
+    for (i, result) in items.iter().zip(&results) {
+        match i {
+            3 | 4 | 11 => {
+                let error = result.as_ref().unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("item {i}")) && error.contains("boom"),
+                    "{error}"
+                );
+            }
+            _ => assert_eq!(result, &Ok(i * 2)),
+        }
+    }
 }
 
 // ─── Crates ─────────────────────────────────────────────────────────────
@@ -1174,7 +1659,12 @@ fn says_what_is_not_supported() {
     let defaults = options("[registries.crates-io]\nprotocol = \"sparse\"\n").unwrap();
     assert_eq!(defaults.index_url, CRATES_IO_INDEX);
     assert!(defaults.root.ends_with("ship/registry/crates.io"));
-    assert_eq!(defaults.connections, 16);
+    let expected = if http::proxied(CRATES_IO_INDEX) {
+        http::PROXY_CONNECTIONS
+    } else {
+        16
+    };
+    assert_eq!(defaults.connections, expected);
     let tuned = options("[net]\noffline = true\n[ship]\nregistry-connections = 4\n").unwrap();
     assert!(tuned.offline);
     assert_eq!(tuned.connections, 4);
@@ -1383,4 +1873,218 @@ fn real_registry() {
         registry.download(&wrong),
         Err(Error::Checksum { .. })
     ));
+}
+
+// ─── Where the time goes, on the real network ───────────────────────────
+
+/// Crates many projects depend on (and one that does not exist): what a
+/// cold resolution of a large project asks the index for.
+const POPULAR: &str = "\
+    serde serde_derive serde_json syn quote proc-macro2 unicode-ident libc cfg-if rand rand_core \
+    rand_chacha getrandom bitflags log itoa ryu memchr regex regex-syntax regex-automata \
+    aho-corasick once_cell lazy_static autocfg version_check cc pkg-config tokio bytes futures \
+    futures-core futures-util pin-project-lite mio socket2 hashbrown indexmap smallvec \
+    parking_lot scopeguard lock_api clap anyhow thiserror tracing time chrono url \
+    percent-encoding idna base64 futures-channel futures-sink futures-task futures-io \
+    futures-macro futures-executor pin-utils slab tokio-util tokio-macros tokio-stream \
+    tokio-rustls tokio-native-tls hyper hyper-util hyper-rustls hyper-tls http http-body \
+    http-body-util httparse httpdate h2 tower tower-service tower-layer tower-http axum \
+    axum-core reqwest rustls rustls-pemfile rustls-webpki rustls-pki-types rustls-native-certs \
+    webpki-roots ring untrusted spin subtle zeroize sha2 sha1 md-5 digest block-buffer \
+    crypto-common generic-array typenum cpufeatures hmac aes cipher ctr ghash polyval \
+    universal-hash aead chacha20 poly1305 chacha20poly1305 curve25519-dalek ed25519-dalek \
+    x25519-dalek signature rsa num-bigint num-integer num-traits num-rational num-complex \
+    num-iter num_cpus byteorder either itertools crossbeam-utils crossbeam-channel \
+    crossbeam-epoch crossbeam-deque crossbeam-queue rayon rayon-core parking_lot_core \
+    thread_local dashmap ahash fnv rustc-hash siphasher foldhash equivalent allocator-api2 \
+    zerocopy zerocopy-derive ppv-lite86 static_assertions heck unicode-segmentation \
+    unicode-width unicode-normalization unicode-bidi unicode-xid tinyvec tinyvec_macros strsim \
+    clap_builder clap_derive clap_lex anstyle anstream anstyle-parse anstyle-query colorchoice \
+    utf8parse is_terminal_polyfill termcolor atty textwrap os_str_bytes thiserror-impl \
+    tracing-core tracing-attributes tracing-subscriber tracing-log sharded-slab matchers \
+    nu-ansi-term overload valuable toml toml_edit toml_datetime serde_spanned winnow serde_yaml \
+    serde_urlencoded serde_with serde_repr form_urlencoded mime mime_guess encoding_rs ipnet \
+    iana-time-zone num_threads time-core time-macros deranged powerfmt uuid semver rustc_version \
+    rustversion paste proc-macro-error proc-macro-crate darling darling_core darling_macro \
+    ident_case derive_more strum strum_macros async-trait async-stream async-stream-impl \
+    pin-project pin-project-internal tempfile fastrand rustix linux-raw-sys errno nix memoffset \
+    walkdir same-file glob globset ignore bstr filetime dirs dirs-sys home which shlex jobserver \
+    flate2 miniz_oxide adler adler2 crc32fast zstd zstd-safe zstd-sys tar zip bzip2 xz2 lzma-sys \
+    libz-sys openssl openssl-sys openssl-probe native-tls foreign-types foreign-types-shared \
+    vcpkg cmake bindgen cexpr clang-sys nom minimal-lexical lazycell peeking_take_while \
+    libloading prettyplease petgraph fixedbitset bytemuck arrayvec arrayref constant_time_eq \
+    blake3 hex data-encoding base64ct const-oid der spki pkcs8 pkcs1 pem-rfc7468 sec1 \
+    elliptic-curve p256 ecdsa ff group crypto-bigint rand_xorshift rand_distr wasi wasm-bindgen \
+    wasm-bindgen-macro js-sys web-sys windows-sys windows-targets winapi hermit-abi \
+    redox_syscall bumpalo cfg_aliases document-features no-such-crate-ship-test-zzz";
+
+/// Fifty of them whose crate files are small.
+const SMALL: &str = "\
+    cfg-if itoa scopeguard autocfg lazy_static once_cell fnv either byteorder bitflags log ryu \
+    memoffset pin-utils slab static_assertions version_check unicode-ident unicode-xid \
+    equivalent adler2 hex heck strsim tinyvec_macros percent-encoding form_urlencoded \
+    pin-project-lite futures-core futures-sink futures-task futures-io lock_api shlex home \
+    same-file utf8parse anstyle colorchoice is_terminal_polyfill foreign-types-shared \
+    openssl-probe untrusted subtle zeroize constant_time_eq arrayref base64ct const-oid \
+    cpufeatures";
+
+/// Measures the requests of a cold run against crates.io: the index files
+/// of [`POPULAR`], then the crate files of [`SMALL`]. Prints one line per
+/// attempt that failed or took more than a second (every attempt with
+/// `SHIP_TEST_VERBOSE`), and a summary: whether connections were reused,
+/// how long the requests took, how many were made again.
+///
+/// ```text
+/// CARGO_HOME=/somewhere/to/throw/away SHIP_TEST_CONNECTIONS=8 \
+///     cargo test -- --ignored --nocapture real_network_timings
+/// ```
+///
+/// `SHIP_TEST_CONNECTIONS` defaults to the registry's default. Run it with
+/// and without the proxy variables to compare. Be considerate: this is
+/// some 360 requests to crates.io.
+#[test]
+#[ignore = "needs the network"]
+fn real_network_timings() {
+    let temp;
+    let root = match std::env::var_os("CARGO_HOME") {
+        Some(home) => PathBuf::from(home).join("ship/registry/crates.io"),
+        None => {
+            temp = Temp::new("timings");
+            temp.0.join("registry")
+        }
+    };
+    let _ = fs::remove_dir_all(&root);
+    let mut options = Options::new(root);
+    if let Some(n) = std::env::var("SHIP_TEST_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        options.connections = n;
+    }
+    let verbose = std::env::var_os("SHIP_TEST_VERBOSE").is_some();
+    let connections = options.connections;
+    let mut registry = Registry::with_options(options);
+    let reports = Arc::new(Mutex::new(Vec::<http::Report>::new()));
+    let sink = reports.clone();
+    registry.client.observer = Some(Arc::new(move |report| {
+        sink.lock().unwrap().push(report.clone());
+    }));
+    println!(
+        "{connections} at a time, {}",
+        if http::proxied(CRATES_IO_INDEX) {
+            "through a proxy"
+        } else {
+            "no proxy"
+        }
+    );
+
+    // Says how a batch went.
+    let origin = Instant::now();
+    let summarize = |what: &str, wall: Duration, silence: Duration| {
+        let mut reports = std::mem::take(&mut *reports.lock().unwrap());
+        reports.sort_by_key(|r| r.started);
+        let at = |trace: &[(Duration, String)], what: &str| {
+            let line = trace.iter().find(|(_, line)| line.contains(what));
+            line.map(|(at, _)| format!("{at:.0?}"))
+                .unwrap_or_else(|| "-".into())
+        };
+        let (mut new, mut reused, mut failed) = (0, 0, 0);
+        let mut times = Vec::new();
+        for r in &reports {
+            let connection = if r.trace.iter().any(|(_, l)| l.contains("Trying ")) {
+                new += 1;
+                "new"
+            } else if r.trace.iter().any(|(_, l)| l.contains("Reusing")) {
+                reused += 1;
+                "reused"
+            } else {
+                "?"
+            };
+            match &r.error {
+                Some(_) => failed += 1,
+                None => times.push(r.total),
+            }
+            if verbose || r.error.is_some() || r.total > Duration::from_secs(1) {
+                println!(
+                    "  +{:.3?} {} try {}: {connection} connection (tcp {}, tunnel {}, tls {}), \
+                     head {}, total {:.0?}, {} bytes, {}",
+                    r.started - origin,
+                    r.url.rsplit_once(".io/").map_or("", |(_, path)| path),
+                    r.attempt,
+                    at(&r.trace, "Connected to"),
+                    at(&r.trace, "CONNECT tunnel established"),
+                    at(&r.trace, "SSL connection using"),
+                    r.head.map_or("-".into(), |d| format!("{d:.0?}")),
+                    r.total,
+                    r.bytes,
+                    match (&r.error, r.status) {
+                        (Some(error), _) => error.clone(),
+                        (None, status) => format!("status {}", status.unwrap_or(0)),
+                    }
+                );
+            }
+        }
+        times.sort_unstable();
+        let quantile = |q: usize| {
+            times
+                .get(times.len() * q / 100)
+                .copied()
+                .unwrap_or_default()
+        };
+        println!(
+            "{what}: {wall:.2?}; {} attempts ({failed} failed), {new} new connections, \
+             {reused} reused; an answered attempt took {:.0?} (median), {:.0?} (9 in 10), \
+             {:.0?} (longest); longest silence of the progress callback {silence:.0?}",
+            reports.len(),
+            quantile(50),
+            quantile(90),
+            times.last().copied().unwrap_or_default(),
+        );
+    };
+
+    let names: Vec<&str> = POPULAR.split_whitespace().collect();
+    let (mut last, mut silence) = (Instant::now(), Duration::ZERO);
+    let start = Instant::now();
+    let results = registry.query_many(&names, &mut |_| {
+        silence = silence.max(last.elapsed());
+        last = Instant::now();
+    });
+    let wall = start.elapsed();
+    summarize(&format!("{} index files", names.len()), wall, silence);
+    let errors: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.as_ref().err().map(Error::to_string))
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+
+    let crates: Vec<CrateRef> = SMALL
+        .split_whitespace()
+        .map(|name| {
+            let lookup = registry.query(name).unwrap();
+            let newest = lookup.entries().iter().rev().find(|e| !e.yanked);
+            newest.unwrap_or_else(|| panic!("{name}")).crate_ref()
+        })
+        .collect();
+    let (mut last, mut silence) = (Instant::now(), Duration::ZERO);
+    let start = Instant::now();
+    let dirs = registry.download_many(&crates, &mut |_| {
+        silence = silence.max(last.elapsed());
+        last = Instant::now();
+    });
+    let wall = start.elapsed();
+    let stats = registry.stats();
+    summarize(
+        &format!(
+            "{} crate files ({} KiB) and config.json",
+            crates.len(),
+            stats.crate_bytes >> 10
+        ),
+        wall,
+        silence,
+    );
+    for (krate, dir) in crates.iter().zip(dirs) {
+        let dir = dir.unwrap_or_else(|e| panic!("{}: {e}", krate.dir_name()));
+        assert!(dir.join("Cargo.toml").is_file());
+    }
+    println!("{} requests were made again", stats.retries);
 }
