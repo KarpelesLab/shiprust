@@ -52,6 +52,11 @@ pub enum UnitMode {
     Test,
     /// Running the package's build script.
     RunBuildScript,
+    /// A `rustdoc` run writing the target's documentation.
+    Doc,
+    /// The documentation tests of a library: not run by the build, which
+    /// only builds what they need and says how to run them.
+    Doctest,
 }
 
 impl UnitMode {
@@ -63,6 +68,12 @@ impl UnitMode {
     /// Whether the unit only type-checks.
     pub fn is_check(self) -> bool {
         matches!(self, UnitMode::Check { .. })
+    }
+
+    /// Whether the build starts a process for the unit: all but the
+    /// documentation tests, which are run after it.
+    pub fn runs(self) -> bool {
+        self != UnitMode::Doctest
     }
 }
 
@@ -99,6 +110,9 @@ pub enum DepRole {
     /// For an integration test or benchmark: a binary of the package,
     /// given as `CARGO_BIN_EXE_<name>`.
     Bin,
+    /// For a documentation run: the documentation of a library it depends
+    /// on, written first so that links to it can be made.
+    Doc,
 }
 
 /// An edge of the unit graph.
@@ -183,6 +197,17 @@ impl Layout {
         }
     }
 
+    /// Where the documentation of a side's crates is written: `doc` beside
+    /// the side's profile directory (`<target-dir>/doc`, or
+    /// `<target-dir>/<triple>/doc` for the target's crates of a build with
+    /// `--target`).
+    pub fn doc(&self, side: Side) -> PathBuf {
+        match self.base(side).parent() {
+            Some(parent) => parent.join("doc"),
+            None => self.root.join("doc"),
+        }
+    }
+
     /// `CARGO_TARGET_TMPDIR`: a directory integration tests may write to.
     pub fn tmp(&self) -> PathBuf {
         self.root.join("tmp")
@@ -203,6 +228,10 @@ impl Layout {
 ///   has one;
 /// - every profile setting, the LTO role, the features;
 /// - the hashes of the units it depends on, with their roles;
+/// - for a workspace member, the workspace wrapper (`ship clippy`'s
+///   driver, `RUSTC_WORKSPACE_WRAPPER`): what a wrapper made of a member
+///   is kept apart from what the compiler made of it, while the
+///   dependencies, which the wrapper does not touch, are shared;
 /// - the extra compiler flags and the linker that apply to it (these two
 ///   are left out of [`Unit::metadata`]).
 ///
@@ -487,8 +516,10 @@ impl<'a> Builder<'a> {
         }
 
         let is_script = target.kind == TargetKind::CustomBuild;
+        let doc = key.mode == UnitMode::Doc;
         let with_dev = !is_script
             && (key.mode.is_test()
+                || key.mode == UnitMode::Doctest
                 || matches!(
                     target.kind,
                     TargetKind::Test | TargetKind::Bench | TargetKind::Example
@@ -519,11 +550,14 @@ impl<'a> Builder<'a> {
             // macro: built for the host with the host's settings, also
             // when the macro itself was asked for and has the profile's.
             let host_profile = key.host_profile || proc_macro || is_script || target.proc_macro;
+            // Documenting, like checking, reads metadata only.
             let mode = match key.mode {
-                UnitMode::Check { .. } if !proc_macro => UnitMode::Check { test: false },
+                UnitMode::Check { .. } | UnitMode::Doc if !proc_macro => {
+                    UnitMode::Check { test: false }
+                }
                 _ => UnitMode::Build,
             };
-            let unit = self.unit(RawKey {
+            let dep_key = RawKey {
                 pkg: dep_pkg,
                 target: lib,
                 mode,
@@ -531,25 +565,37 @@ impl<'a> Builder<'a> {
                 act: side,
                 host_profile,
                 unwind: key.unwind && !host_profile,
-            })?;
+            };
+            let unit = self.unit(dep_key)?;
             let role = DepRole::Extern(dep.extern_name.clone());
             if !deps.contains(&(unit, role.clone())) {
                 deps.push((unit, role));
+            }
+            // The documentation of what is depended on, unless `--no-deps`.
+            if doc && !self.req.doc.no_deps && manifest.targets[lib].doc {
+                let unit = self.unit(RawKey {
+                    mode: UnitMode::Doc,
+                    ..dep_key
+                })?;
+                if !deps.contains(&(unit, DepRole::Doc)) {
+                    deps.push((unit, DepRole::Doc));
+                }
             }
         }
         if is_script {
             return Ok(deps);
         }
 
-        // The package's own library, for everything else in it.
-        if target.kind != TargetKind::Lib
+        // The package's own library, for everything else in it, and for
+        // the documentation tests of the library itself.
+        if (target.kind != TargetKind::Lib || key.mode == UnitMode::Doctest)
             && let Some(lib) = package
                 .manifest
                 .targets
                 .iter()
                 .position(Target::is_linkable)
         {
-            let mode = if key.mode.is_check() {
+            let mode = if key.mode.is_check() || doc {
                 UnitMode::Check { test: false }
             } else {
                 UnitMode::Build
@@ -561,6 +607,14 @@ impl<'a> Builder<'a> {
             })?;
             let name = package.manifest.targets[lib].crate_name();
             deps.push((unit, DepRole::Extern(name)));
+            // Its documentation too, for the links to it.
+            if doc && package.manifest.targets[lib].doc {
+                let unit = self.unit(RawKey {
+                    target: lib,
+                    ..*key
+                })?;
+                deps.push((unit, DepRole::Doc));
+            }
         }
 
         // The binaries an integration test or benchmark may run.
@@ -646,6 +700,8 @@ impl<'a> Builder<'a> {
             Mode::Check => UnitMode::Check { test: false },
             Mode::Test => UnitMode::Test,
             Mode::CheckTest => UnitMode::Check { test: true },
+            Mode::Doc => UnitMode::Doc,
+            Mode::Doctest => UnitMode::Doctest,
         };
         let index = self.unit(RawKey {
             pkg,
@@ -654,7 +710,7 @@ impl<'a> Builder<'a> {
             side,
             act: side,
             host_profile: false,
-            unwind: mode.is_test(),
+            unwind: mode.is_test() || mode == UnitMode::Doctest,
         })?;
         let raw = &mut self.raw[index];
         raw.requested = true;
@@ -887,7 +943,8 @@ impl Plan {
         ) {
             let unit = &units[at];
             let target = &req.packages[unit.pkg].manifest.targets[unit.target];
-            let types = if unit.mode == UnitMode::Test {
+            // Documentation tests are executables too.
+            let types = if matches!(unit.mode, UnitMode::Test | UnitMode::Doctest) {
                 vec![CrateType::Bin]
             } else {
                 crate_types(target)
@@ -1039,6 +1096,12 @@ impl Plan {
             for dep in &unit.deps {
                 h.str(&format!("{:?}", dep.role));
             }
+            if package.kind == PackageKind::Member
+                && unit.mode != UnitMode::RunBuildScript
+                && let Some(wrapper) = &req.toolchain.workspace_wrapper
+            {
+                h.str("workspace-wrapper").path(wrapper);
+            }
             let mut meta = h.clone();
             for dep in &unit.deps {
                 h.str(&self.units[dep.unit].hash);
@@ -1095,10 +1158,28 @@ impl Plan {
         let of = &self.units[unit];
         let target = &req.packages[of.pkg].manifest.targets[of.target];
         let test = if of.mode.is_test() { " test" } else { "" };
+        match of.mode {
+            UnitMode::Doc => return format!("{} doc", self.describe_target(target)),
+            UnitMode::Doctest => return "lib doctest".to_string(),
+            _ => {}
+        }
         match target.kind {
             TargetKind::Lib => format!("lib{test}"),
             TargetKind::Bin => format!("bin \"{}\"{test}", target.name),
             TargetKind::Example => format!("example \"{}\"{test}", target.name),
+            TargetKind::Test => format!("test \"{}\"", target.name),
+            TargetKind::Bench => format!("bench \"{}\"", target.name),
+            TargetKind::CustomBuild => "build script".to_string(),
+        }
+    }
+
+    /// A target as [`Plan::describe`] names it when nothing is said of the
+    /// mode.
+    fn describe_target(&self, target: &Target) -> String {
+        match target.kind {
+            TargetKind::Lib => "lib".to_string(),
+            TargetKind::Bin => format!("bin \"{}\"", target.name),
+            TargetKind::Example => format!("example \"{}\"", target.name),
             TargetKind::Test => format!("test \"{}\"", target.name),
             TargetKind::Bench => format!("bench \"{}\"", target.name),
             TargetKind::CustomBuild => "build script".to_string(),
@@ -1116,6 +1197,8 @@ impl Plan {
             (TargetKind::CustomBuild, UnitMode::RunBuildScript) => "(build)",
             (TargetKind::CustomBuild, _) => "(build.rs)",
             (_, mode) if mode.is_test() => "(test)",
+            (_, UnitMode::Doc) => "(doc)",
+            (_, UnitMode::Doctest) => "(doctest)",
             (TargetKind::Lib, _) => "",
             (TargetKind::Bin, _) => "(bin)",
             (TargetKind::Example, _) => "(example)",

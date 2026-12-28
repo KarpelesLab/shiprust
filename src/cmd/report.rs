@@ -34,6 +34,15 @@ impl Reporter for ShellReporter<'_> {
                 package,
                 check: true,
             } => shell.checking(package),
+            Event::Documenting { package } => shell.status("Documenting", package),
+            Event::Json { line } => {
+                // Standard output is the tool's that asked for JSON; the
+                // shell's lines are on standard error.
+                use std::io::Write;
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            }
             Event::Running { command } => {
                 shell.verbose_status("Running", format_args!("`{command}`"))
             }

@@ -139,10 +139,13 @@ impl fmt::Display for Dirty {
 /// they do not change what is produced: the arguments choosing the format
 /// of diagnostics (`--error-format`, `--json`), and the variables `CARGO`,
 /// `NUM_JOBS` and the dynamic library search path, which follow where
-/// `ship` is installed, `-j` and the user's environment.
+/// `ship` is installed, `-j` and the user's environment, and
+/// `CARGO_PRIMARY_PACKAGE`, which follows the packages the command line
+/// selects (as in cargo, selecting others does not build a unit again).
 pub fn invocation_hash(invocation: &Invocation, compiler: &str) -> String {
-    const UNHASHED_ENV: [&str; 5] = [
+    const UNHASHED_ENV: [&str; 6] = [
         "CARGO",
+        "CARGO_PRIMARY_PACKAGE",
         "NUM_JOBS",
         "PATH",
         "LD_LIBRARY_PATH",

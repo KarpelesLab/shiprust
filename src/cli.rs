@@ -23,12 +23,12 @@
 //!   cargo's sometimes shows the options that were given.
 //! - What `ship` does not do yet is refused when asked for
 //!   ([`CliError::Unsupported`]) and never silently ignored: `--timings`,
-//!   `--unit-graph`, `--build-plan`, `--lockfile-path`, `--doc`, the JSON
-//!   message formats and more than one `--target`.
+//!   `--unit-graph`, `--build-plan`, `--lockfile-path` and more than one
+//!   `--target`.
 //! - Messages that cargo completes from the workspace (the packages a bare
 //!   `-p` could name, the binaries a bare `--bin` could name) stop before
 //!   that list: the workspace is not known here.
-//! - The other cargo commands (`doc`, `fix`, `tree`, ...) are known by
+//! - The other cargo commands (`fix`, `tree`, `publish`, ...) are known by
 //!   name only ([`Command::Unsupported`]).
 //! - `clippy` and `fmt` are commands of `ship` itself (in cargo they are
 //!   `cargo-clippy` and `cargo-fmt`, with parsers of their own): `ship fmt
@@ -103,6 +103,8 @@ pub enum Command {
     Bench(TestArgs),
     /// `ship clippy`.
     Clippy(ClippyArgs),
+    /// `ship doc` (`d`).
+    Doc(DocArgs),
     /// `ship fmt`.
     Fmt(FmtArgs),
     /// `ship clean`.
@@ -143,6 +145,8 @@ pub enum Subcommand {
     Bench,
     /// `clippy`.
     Clippy,
+    /// `doc`.
+    Doc,
     /// `fmt`.
     Fmt,
     /// `clean`.
@@ -161,6 +165,7 @@ impl Subcommand {
             Subcommand::Test => "test",
             Subcommand::Bench => "bench",
             Subcommand::Clippy => "clippy",
+            Subcommand::Doc => "doc",
             Subcommand::Fmt => "fmt",
             Subcommand::Clean => "clean",
             Subcommand::Update => "update",
@@ -176,6 +181,7 @@ impl Subcommand {
             Subcommand::Test => "ship test [OPTIONS] [TESTNAME] [-- [ARGS]...]",
             Subcommand::Bench => "ship bench [OPTIONS] [BENCHNAME] [-- [ARGS]...]",
             Subcommand::Clippy => "ship clippy [OPTIONS] [-- [ARGS]...]",
+            Subcommand::Doc => "ship doc [OPTIONS]",
             Subcommand::Fmt => "ship fmt [OPTIONS] [-- <rustfmt_options>...]",
             Subcommand::Clean => "ship clean [OPTIONS]",
             Subcommand::Update => "ship update [OPTIONS] [SPEC]...",
@@ -218,7 +224,7 @@ impl Jobs {
     }
 }
 
-/// `--message-format`, of which `ship` has the two for people so far.
+/// `--message-format`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MessageFormat {
     /// The compiler's full rendering.
@@ -226,6 +232,18 @@ pub enum MessageFormat {
     Human,
     /// One line per diagnostic.
     Short,
+    /// Cargo's JSON messages on standard output (`json`), as the
+    /// `json-...` values change them.
+    Json {
+        /// `json-render-diagnostics`: diagnostics are shown as for people
+        /// and left out of the JSON.
+        render_diagnostics: bool,
+        /// `json-diagnostic-short`: the `rendered` text is the short one.
+        short: bool,
+        /// `json-diagnostic-rendered-ansi`: the `rendered` text keeps its
+        /// colours.
+        ansi: bool,
+    },
 }
 
 /// Target selection: which targets of the selected packages.
@@ -336,6 +354,21 @@ pub struct TestArgs {
     pub no_run: bool,
     /// `--no-fail-fast`: run every test binary whatever fails.
     pub no_fail_fast: bool,
+    /// `--doc`: only the documentation tests of the library.
+    pub doc: bool,
+}
+
+/// `ship doc`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DocArgs {
+    /// The build options.
+    pub build: BuildArgs,
+    /// `--no-deps`: do not document the dependencies.
+    pub no_deps: bool,
+    /// `--document-private-items`.
+    pub private_items: bool,
+    /// `--open`: show the documentation in a browser afterwards.
+    pub open: bool,
 }
 
 /// `ship clippy`: `ship check` with clippy's lints.
@@ -651,7 +684,9 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
         }
         CommandKind::Build(sub) => {
             let mode = match sub {
-                Subcommand::Build | Subcommand::Check | Subcommand::Clean => Mode::NoPositional,
+                Subcommand::Build | Subcommand::Check | Subcommand::Clean | Subcommand::Doc => {
+                    Mode::NoPositional
+                }
                 Subcommand::Run => Mode::Run,
                 Subcommand::Test | Subcommand::Bench => Mode::Test,
                 Subcommand::Clippy | Subcommand::Fmt => Mode::DashDash,
@@ -690,14 +725,17 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                 }
                 Subcommand::Build => Command::Build(build),
                 Subcommand::Check => Command::Check(build),
+                Subcommand::Doc => Command::Doc(DocArgs {
+                    build,
+                    no_deps: parsed.has(Id::NoDeps),
+                    private_items: parsed.has(Id::DocumentPrivateItems),
+                    open: parsed.has(Id::Open),
+                }),
                 Subcommand::Run => Command::Run(RunArgs {
                     build,
                     args: parsed.trailing,
                 }),
                 Subcommand::Test | Subcommand::Bench => {
-                    if parsed.has(Id::Doc) {
-                        return Err(CliError::Unsupported("--doc".into()));
-                    }
                     let name = match &parsed.positional {
                         None => None,
                         Some(name) => Some(utf8(name, usage)?),
@@ -707,6 +745,7 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                         name,
                         no_run: parsed.has(Id::NoRun),
                         no_fail_fast: parsed.has(Id::NoFailFast),
+                        doc: parsed.has(Id::Doc),
                         args: parsed.trailing,
                     };
                     if sub == Subcommand::Bench {
@@ -814,6 +853,7 @@ const fn command(
 #[rustfmt::skip]
 const COMMANDS: &[CommandInfo] = {
     use CommandKind::{Build, Gc, Help, NotYet, Version};
+    // `doc` is with the commands that work, after `clippy`.
     use Subcommand as S;
     &[
         command("build", Some("b"), Build(S::Build), "Compile a local package and all of its dependencies"),
@@ -823,6 +863,7 @@ const COMMANDS: &[CommandInfo] = {
         command("bench", None, Build(S::Bench), "Execute all benchmarks of a local package"),
         command("clean", None, Build(S::Clean), "Remove artifacts that ship has generated in the past"),
         command("clippy", None, Build(S::Clippy), "Checks a package to catch common mistakes and improve your Rust code"),
+        command("doc", Some("d"), Build(S::Doc), "Build a package's documentation"),
         command("fmt", None, Build(S::Fmt), "Formats all bin and lib files of the current crate using rustfmt"),
         command("update", None, Build(S::Update), "Update dependencies as recorded in the local lock file"),
         command("gc", None, Gc, "Remove old build artifacts"),
@@ -830,7 +871,6 @@ const COMMANDS: &[CommandInfo] = {
         command("version", None, Version, "Show version information"),
         command("add", None, NotYet, "Add dependencies to a Cargo.toml manifest file"),
         command("config", None, NotYet, "Inspect configuration values"),
-        command("doc", Some("d"), NotYet, "Build a package's documentation"),
         command("fetch", None, NotYet, "Fetch dependencies of a package from the network"),
         command("fix", None, NotYet, "Automatically fix lint warnings reported by rustc"),
         command("generate-lockfile", None, NotYet, "Generate the lockfile for a package"),
@@ -977,6 +1017,8 @@ enum Id {
     Breaking,
     Fix,
     NoDeps,
+    Open,
+    DocumentPrivateItems,
     FmtCheck,
     FmtAll,
     FmtVersion,
@@ -1233,7 +1275,7 @@ fn global_options() -> Vec<Opt> {
 /// The options of a build command, in the order of cargo's help: the one
 /// table the parser reads and the help is printed from.
 fn options(sub: Subcommand) -> Vec<Opt> {
-    use Subcommand::{Bench, Build, Check, Clean, Clippy, Fmt, Run, Test, Update};
+    use Subcommand::{Bench, Build, Check, Clean, Clippy, Doc, Fmt, Run, Test, Update};
     match sub {
         Fmt => return fmt_options(),
         Clean => return clean_options(),
@@ -1249,13 +1291,19 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         other => other,
     };
     // The word cargo's help uses for what the command does to a target.
+    let doc = sub == Doc;
     let verb = match sub {
         Build | Run => "Build",
+        Doc => "Document",
         Check => "Check",
         _ if bench => "Benchmark",
         _ => "Test",
     };
-    let noun = if bench { "bench" } else { sub.name() };
+    let noun = match sub {
+        _ if bench => "bench",
+        Doc => "build",
+        other => other.name(),
+    };
     let mut opts = Vec::new();
 
     if clippy {
@@ -1270,6 +1318,26 @@ fn options(sub: Subcommand) -> Vec<Opt> {
             None,
             "fix",
             format!("Automatically apply lint suggestions{NOT_YET}"),
+        ));
+    }
+    if doc {
+        opts.push(Opt::new(
+            Id::Open,
+            None,
+            "open",
+            "Opens the docs in a browser after the operation",
+        ));
+        opts.push(Opt::new(
+            Id::NoDeps,
+            None,
+            "no-deps",
+            "Don't build documentation for dependencies",
+        ));
+        opts.push(Opt::new(
+            Id::DocumentPrivateItems,
+            None,
+            "document-private-items",
+            "Document private items",
         ));
     }
     if sub == Test {
@@ -1294,7 +1362,7 @@ fn options(sub: Subcommand) -> Vec<Opt> {
             },
         ));
     }
-    if sub != Run {
+    if sub != Run && !doc {
         opts.push(Opt::new(
             Id::FutureIncompatReport,
             None,
@@ -1308,7 +1376,7 @@ fn options(sub: Subcommand) -> Vec<Opt> {
             None,
             "message-format",
             "Error format [possible values: human, short, json, json-diagnostic-short, \
-             json-diagnostic-rendered-ansi, json-render-diagnostics] (json: not supported yet)",
+             json-diagnostic-rendered-ansi, json-render-diagnostics]",
         )
         .value("FMT")
         .multiple(),
@@ -1327,6 +1395,7 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         Build => "Package to build",
         Check => "Package(s) to check",
         Run => "Package with the target to run",
+        Doc => "Package to document",
         _ if bench => "Package to run benchmarks for",
         _ => "Package to run tests for",
     };
@@ -1408,6 +1477,8 @@ fn options(sub: Subcommand) -> Vec<Opt> {
             "example",
             format!("{verb} only the specified example"),
         ));
+    }
+    if sub != Run && !doc {
         opts.push(all(
             Id::Tests,
             "tests",
@@ -1441,7 +1512,7 @@ fn options(sub: Subcommand) -> Vec<Opt> {
             opts.push(all(
                 Id::Doc,
                 "doc",
-                format!("Test only this library's documentation{NOT_YET}"),
+                "Test only this library's documentation".to_string(),
             ));
         }
     }
@@ -2338,6 +2409,7 @@ fn message_format(values: &[String]) -> Result<MessageFormat, CliError> {
         "json-render-diagnostics",
     ];
     let mut kind = None;
+    let (mut render_diagnostics, mut short, mut ansi) = (false, false, false);
     let mut json = false;
     for value in values {
         for word in value.split(',') {
@@ -2346,8 +2418,16 @@ fn message_format(values: &[String]) -> Result<MessageFormat, CliError> {
                 "human" => Some(MessageFormat::Human),
                 "short" => Some(MessageFormat::Short),
                 "json" => None,
-                _ if POSSIBLE.contains(&word.as_str()) => {
-                    json = true;
+                "json-render-diagnostics" => {
+                    (json, render_diagnostics) = (true, true);
+                    continue;
+                }
+                "json-diagnostic-short" => {
+                    (json, short) = (true, true);
+                    continue;
+                }
+                "json-diagnostic-rendered-ansi" => {
+                    (json, ansi) = (true, true);
                     continue;
                 }
                 _ => {
@@ -2371,8 +2451,16 @@ fn message_format(values: &[String]) -> Result<MessageFormat, CliError> {
             "cannot specify two kinds of `message-format` arguments".into(),
         )),
         Some(Some(format)) => Ok(format),
-        Some(None) => Err(CliError::Unsupported("--message-format json".into())),
-        None if json => Err(CliError::Unsupported("--message-format json".into())),
+        Some(None) => Ok(MessageFormat::Json {
+            render_diagnostics,
+            short,
+            ansi,
+        }),
+        None if json => Ok(MessageFormat::Json {
+            render_diagnostics,
+            short,
+            ansi,
+        }),
         None => Ok(MessageFormat::Human),
     }
 }
@@ -2450,7 +2538,7 @@ fn command_help(sub: Subcommand) -> String {
         .expect("every build command is in the table");
     let mut text = format!("{}\n\nUsage: {}\n", info.about, sub.usage());
     match sub {
-        Subcommand::Build | Subcommand::Check | Subcommand::Clean => {}
+        Subcommand::Build | Subcommand::Check | Subcommand::Clean | Subcommand::Doc => {}
         Subcommand::Run => {
             text.push_str("\nArguments:\n  [ARGS]...  Arguments for the binary or example to run\n")
         }
@@ -2609,7 +2697,11 @@ mod tests {
         assert_eq!(cli(&["help", "gc"]).command, Command::Help(HelpTopic::Gc));
         assert_eq!(
             cli(&["help", "d"]).command,
-            Command::Unsupported("doc".into())
+            Command::Help(HelpTopic::Command(Subcommand::Doc))
+        );
+        assert_eq!(
+            cli(&["help", "fix"]).command,
+            Command::Unsupported("fix".into())
         );
         assert!(matches!(
             err(&["help", "zzz"]),
@@ -3211,15 +3303,6 @@ mod tests {
             (&["check", "--unit-graph"], "--unit-graph"),
             (&["build", "--build-plan"], "--build-plan"),
             (&["build", "--lockfile-path", "x"], "--lockfile-path"),
-            (&["test", "--doc"], "--doc"),
-            (
-                &["build", "--message-format", "json"],
-                "--message-format json",
-            ),
-            (
-                &["build", "--message-format=json-render-diagnostics"],
-                "--message-format json",
-            ),
         ] {
             let e = err(args);
             assert_eq!(e, CliError::Unsupported(what.into()), "{args:?}");
@@ -3252,6 +3335,58 @@ mod tests {
             build(&["build", "--message-format=Human"]).message_format,
             MessageFormat::Human
         );
+        // JSON, and what adds to it.
+        assert_eq!(
+            build(&["check", "--message-format", "json"]).message_format,
+            MessageFormat::Json {
+                render_diagnostics: false,
+                short: false,
+                ansi: false
+            }
+        );
+        assert_eq!(
+            build(&[
+                "check",
+                "--message-format=json-render-diagnostics,json-diagnostic-short",
+                "--message-format",
+                "JSON-diagnostic-rendered-ansi",
+            ])
+            .message_format,
+            MessageFormat::Json {
+                render_diagnostics: true,
+                short: true,
+                ansi: true
+            }
+        );
+        // `ship doc` and `ship test --doc`.
+        match cli(&[
+            "d",
+            "--no-deps",
+            "--document-private-items",
+            "--open",
+            "-p",
+            "a",
+        ])
+        .command
+        {
+            Command::Doc(args) => {
+                assert!(args.no_deps && args.private_items && args.open);
+                assert_eq!(args.build.packages, ["a"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            cli(&["test", "--doc"]).command,
+            Command::Test(TestArgs { doc: true, .. })
+        ));
+        assert!(matches!(
+            err(&["bench", "--doc"]),
+            CliError::UnexpectedArgument { .. }
+        ));
+        assert!(matches!(
+            err(&["doc", "--tests"]),
+            CliError::UnexpectedArgument { .. }
+        ));
         let e = err(&["build", "--message-format", "foo"]);
         assert_eq!(
             e.to_string(),
@@ -3371,8 +3506,8 @@ mod tests {
     #[test]
     fn cargo_commands_not_written_yet() {
         for (given, name) in [
-            ("doc", "doc"),
-            ("d", "doc"),
+            ("fix", "fix"),
+            ("rm", "remove"),
             ("add", "add"),
             ("install", "install"),
             ("publish", "publish"),
@@ -3575,7 +3710,7 @@ Options:
       --future-incompat-report   Outputs a future incompatibility report at the end of the build
       --message-format <FMT>     Error format [possible values: human, short, json,
                                  json-diagnostic-short, json-diagnostic-rendered-ansi,
-                                 json-render-diagnostics] (json: not supported yet)
+                                 json-render-diagnostics]
   -v, --verbose...               Use verbose output (-vv very verbose/build.rs output)
   -q, --quiet                    Do not print ship log messages
       --color <WHEN>             Coloring [possible values: auto, always, never]
@@ -3661,7 +3796,7 @@ Manifest Options:
         assert!(test.contains(
             "  -q, --quiet                    Display one character per test instead of one line\n  -v, --verbose...  "
         ));
-        assert!(test.contains("      --all-targets       Test all targets (does not include doctests)\n      --doc               Test only this library's documentation (not supported yet)\n"));
+        assert!(test.contains("      --all-targets       Test all targets (does not include doctests)\n      --doc               Test only this library's documentation\n"));
         assert!(!test.contains("--keep-going"));
         assert!(test.ends_with("\nRun `ship test -- --help` for test binary options.\n"));
 
@@ -3675,7 +3810,7 @@ Manifest Options:
     fn help_of_ship() {
         let text = help(HelpTopic::Ship);
         assert!(text.starts_with(
-            "A replacement for cargo, with improvements\n\nUsage: ship [+toolchain] [OPTIONS] [COMMAND]\n\nOptions:\n  -V, --version                  Print version info and exit\n      --list                     List commands\n      --explain <CODE>           Provide a detailed explanation of a rustc error message\n  -v, --verbose...               Use verbose output (-vv very verbose/build.rs output)\n  -q, --quiet                    Do not print ship log messages\n      --color <WHEN>             Coloring [possible values: auto, always, never]\n  -C <DIRECTORY>                 Change to DIRECTORY before doing anything\n      --locked                   Assert that `Cargo.lock` will remain unchanged\n      --offline                  Run without accessing the network\n      --frozen                   Equivalent to specifying both --locked and --offline\n      --config <KEY=VALUE|PATH>  Override a configuration value\n  -Z <FLAG>                      Unstable flags of cargo: ship has none and refuses them\n  -h, --help                     Print help\n\nCommands:\n    build, b    Compile a local package and all of its dependencies\n    check, c    Check a local package and all of its dependencies for errors\n    run, r      Run a binary or example of the local package\n    test, t     Execute all unit and integration tests and build examples of a local package\n    bench       Execute all benchmarks of a local package\n    clean       Remove artifacts that ship has generated in the past\n    clippy      Checks a package to catch common mistakes and improve your Rust code\n    fmt         Formats all bin and lib files of the current crate using rustfmt\n    update      Update dependencies as recorded in the local lock file\n    gc          Remove old build artifacts\n\nNot supported yet:\n    add, config, doc, fetch, fix, generate-lockfile, info, init, install, locate-project, login,\n    logout,"
+            "A replacement for cargo, with improvements\n\nUsage: ship [+toolchain] [OPTIONS] [COMMAND]\n\nOptions:\n  -V, --version                  Print version info and exit\n      --list                     List commands\n      --explain <CODE>           Provide a detailed explanation of a rustc error message\n  -v, --verbose...               Use verbose output (-vv very verbose/build.rs output)\n  -q, --quiet                    Do not print ship log messages\n      --color <WHEN>             Coloring [possible values: auto, always, never]\n  -C <DIRECTORY>                 Change to DIRECTORY before doing anything\n      --locked                   Assert that `Cargo.lock` will remain unchanged\n      --offline                  Run without accessing the network\n      --frozen                   Equivalent to specifying both --locked and --offline\n      --config <KEY=VALUE|PATH>  Override a configuration value\n  -Z <FLAG>                      Unstable flags of cargo: ship has none and refuses them\n  -h, --help                     Print help\n\nCommands:\n    build, b    Compile a local package and all of its dependencies\n    check, c    Check a local package and all of its dependencies for errors\n    run, r      Run a binary or example of the local package\n    test, t     Execute all unit and integration tests and build examples of a local package\n    bench       Execute all benchmarks of a local package\n    clean       Remove artifacts that ship has generated in the past\n    clippy      Checks a package to catch common mistakes and improve your Rust code\n    doc, d      Build a package's documentation\n    fmt         Formats all bin and lib files of the current crate using rustfmt\n    update      Update dependencies as recorded in the local lock file\n    gc          Remove old build artifacts\n\nNot supported yet:\n    add, config, fetch, fix, generate-lockfile, info, init, install, locate-project, login, logout,\n    metadata,"
         ), "{text}");
         assert!(text.ends_with(
             "\nSee 'ship help <command>' for more information on a specific command.\n"

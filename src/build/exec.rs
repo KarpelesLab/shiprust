@@ -4,6 +4,7 @@
 use super::fingerprint::{self, Dirty, Record, SystemProbe};
 use super::input::{PackageId, Request, Verbosity};
 use super::invoke::{Invocation, Invoker};
+use super::message::{self, ArtifactInfo};
 use super::report::{Event, Reporter};
 use super::script::BuildOutput;
 use super::unit::{Compiler, DepRole, Plan, UnitMode, package_label};
@@ -81,6 +82,12 @@ pub struct Artifact {
     pub env: Vec<(String, std::ffi::OsString)>,
     /// Whether the unit was up to date.
     pub fresh: bool,
+    /// For the documentation tests of a library ([`super::Mode::Doctest`]):
+    /// the `rustdoc --test` that runs them, the build being done.
+    pub doctest: Option<Invocation>,
+    /// Whether the files are documentation ([`super::Mode::Doc`]): the
+    /// `index.html` of the crate.
+    pub doc: bool,
 }
 
 /// The result of a build.
@@ -184,10 +191,83 @@ impl State<'_> {
 
     fn invocation(&self, unit: usize) -> Result<Invocation> {
         let outputs = |run: usize| self.script_output(run);
-        if self.plan.units[unit].mode == UnitMode::RunBuildScript {
-            self.invoker.run_script(unit, &outputs)
-        } else {
-            self.invoker.compile(unit, &outputs)
+        match self.plan.units[unit].mode {
+            UnitMode::RunBuildScript => self.invoker.run_script(unit, &outputs),
+            UnitMode::Doc => self.invoker.doc(unit, &outputs),
+            UnitMode::Doctest => self.invoker.doctest(unit, &outputs),
+            _ => self.invoker.compile(unit, &outputs),
+        }
+    }
+
+    /// Hands out a line of `--message-format json`, when that is asked.
+    fn json(&self, ctx: Option<&JobCtx<'_>>, line: impl FnOnce() -> String) {
+        if self.req.json.is_some() {
+            self.send(ctx, Event::Json { line: line() });
+        }
+    }
+
+    /// Whether diagnostics go out as JSON and are not shown.
+    fn json_diagnostics(&self) -> bool {
+        self.req.json.is_some_and(|json| !json.render_diagnostics)
+    }
+
+    /// The `compiler-message` of a line the compiler wrote, if it is a
+    /// diagnostic.
+    fn json_message(&self, unit: usize, line: &str, ctx: Option<&JobCtx<'_>>) {
+        let Some(json) = self.req.json.filter(|json| !json.render_diagnostics) else {
+            return;
+        };
+        let of = &self.plan.units[unit];
+        let package = &self.req.packages[of.pkg];
+        let target = &package.manifest.targets[of.target];
+        if let Some(line) = message::compiler_message(package, target, line, json.ansi) {
+            self.send(ctx, Event::Json { line });
+        }
+    }
+
+    /// The `compiler-artifact` or `build-script-executed` line of a unit
+    /// that is built or was up to date.
+    fn json_artifact(&self, unit: usize, fresh: bool, ctx: Option<&JobCtx<'_>>) {
+        let of = &self.plan.units[unit];
+        let package = &self.req.packages[of.pkg];
+        let target = &package.manifest.targets[of.target];
+        match of.mode {
+            UnitMode::Doctest => {}
+            UnitMode::RunBuildScript => {
+                if let Some(output) = self.script_output(unit) {
+                    let out_dir = self.invoker.out_dir(unit);
+                    self.json(ctx, || {
+                        message::build_script_executed(package, &output, &out_dir)
+                    });
+                }
+            }
+            _ => self.json(ctx, || {
+                let dir = self.invoker.uplift_dir(unit);
+                let place = |file: &super::invoke::Output| match &file.uplift {
+                    Some(name) if of.uplift => dir.join(name),
+                    _ => file.path.clone(),
+                };
+                let outputs = self.invoker.outputs(unit).unwrap_or_default();
+                let executable = match target.kind {
+                    TargetKind::CustomBuild => None,
+                    _ => self.invoker.executable(unit).ok().flatten(),
+                }
+                .and_then(|exe| outputs.iter().find(|f| f.path == exe).map(place));
+                let filenames = outputs
+                    .iter()
+                    .filter(|file| file.required || file.path.exists())
+                    .map(place)
+                    .collect();
+                let info = ArtifactInfo {
+                    profile: &of.profile,
+                    test: of.mode.is_test(),
+                    features: &of.features,
+                    filenames,
+                    executable,
+                    fresh,
+                };
+                message::compiler_artifact(package, target, &info)
+            }),
         }
     }
 
@@ -291,7 +371,11 @@ impl State<'_> {
                 .filter(|f| f.required)
                 .map(|f| f.path)
                 .collect();
-            files.push(self.invoker.dep_info(unit));
+            // `rustdoc` writes no dep-info: the package's files are what
+            // its record watches.
+            if of.mode != UnitMode::Doc {
+                files.push(self.invoker.dep_info(unit));
+            }
             if let Some(missing) = files.into_iter().find(|file| !file.exists()) {
                 return Err(Dirty::MissingOutput(missing));
             }
@@ -315,6 +399,12 @@ impl State<'_> {
         let Ok(recorded) = fs::read_to_string(self.fingerprint_dir(unit).join("output")) else {
             return;
         };
+        if self.json_diagnostics() {
+            for line in recorded.lines() {
+                self.json_message(unit, line, None);
+            }
+            return;
+        }
         let output = UnitOutput::replay(
             &recorded,
             &mut lock(&self.dedupe),
@@ -330,6 +420,10 @@ impl State<'_> {
 
     fn unit_warnings(&self, unit: usize, output: &UnitOutput, ctx: Option<&JobCtx<'_>>) {
         self.warnings.fetch_add(output.warnings, Ordering::Relaxed);
+        // As cargo: no count where the warnings themselves are not shown.
+        if self.json_diagnostics() {
+            return;
+        }
         if let Some(text) = output.warning_summary(&self.summary_name(unit)) {
             self.send(ctx, Event::Warning { text });
         }
@@ -387,6 +481,20 @@ impl State<'_> {
         // metadata record it while the unit is still being built.
         let stamp = fingerprint::new_stamp(&self.plan.units[unit].hash);
         let pipelines = self.invoker.pipelines(unit);
+        let doc = self.plan.units[unit].mode == UnitMode::Doc;
+        if doc {
+            // What an earlier run wrote for the crate goes first, so that
+            // the pages of items that are gone do not stay.
+            for file in self.invoker.outputs(unit).map_err(|e| e.to_string())? {
+                if let Some(dir) = file.path.parent()
+                    && dir.is_dir()
+                {
+                    fs::remove_dir_all(dir)
+                        .map_err(|e| format!("cannot remove `{}`: {e}", dir.display()))?;
+                }
+            }
+        }
+        let json_diagnostics = self.json_diagnostics();
 
         let mut cmd = invocation.command();
         cmd.stdin(Stdio::null()).stderr(Stdio::piped());
@@ -404,7 +512,16 @@ impl State<'_> {
         let mut output = UnitOutput::new();
         let mut lines = LineSplitter::new();
         let mut on_line = |line: &str| {
-            match output.line(line, &mut lock(&self.dedupe), self.req.color) {
+            // As JSON every diagnostic goes out, the repeated ones too.
+            let event = if json_diagnostics {
+                output.line(line, &mut Dedupe::new(), self.req.color)
+            } else {
+                output.line(line, &mut lock(&self.dedupe), self.req.color)
+            };
+            match event {
+                diag::Event::Print(_) if json_diagnostics && line.starts_with('{') => {
+                    self.json_message(unit, line, Some(ctx));
+                }
                 diag::Event::Print(text) => self.send(Some(ctx), Event::Diagnostic { text }),
                 // The metadata of a library is written: the libraries that
                 // depend on it may be compiled from here on, against this
@@ -440,6 +557,9 @@ impl State<'_> {
                 return Err(String::new());
             }
             let mut message = output.error_summary(&self.summary_name(unit));
+            if doc {
+                message = message.replacen("could not compile", "could not document", 1);
+            }
             if output.errors == 0 {
                 // Not a compile error: say how the compiler ended.
                 message.push_str(&format!(
@@ -463,6 +583,19 @@ impl State<'_> {
             invocation: fingerprint::invocation_hash(&invocation, &self.compiler.version.verbose),
             ..Record::default()
         };
+        if doc {
+            // `rustdoc` does not say what it read: every file of a local
+            // package counts, as for cargo.
+            if self.is_local(unit) {
+                let dir = &self.req.packages[self.plan.units[unit].pkg].manifest.dir;
+                record.package = Some(fingerprint::package_state(dir, Some(built_at)));
+            }
+            self.finish(unit, record, stamp)?;
+            if !self.plan.units[unit].uplift {
+                self.json_artifact(unit, false, Some(ctx));
+            }
+            return Ok(());
+        }
         let dep_info = self.invoker.dep_info(unit);
         let info = DepInfo::read(&dep_info)
             .map_err(|e| format!("cannot read `{}`: {e}", dep_info.display()))?;
@@ -479,7 +612,12 @@ impl State<'_> {
                 record.files.push((path, state));
             }
         }
-        self.finish(unit, record, stamp)
+        self.finish(unit, record, stamp)?;
+        // A unit that is copied into place is announced once it is there.
+        if !self.plan.units[unit].uplift {
+            self.json_artifact(unit, false, Some(ctx));
+        }
+        Ok(())
     }
 
     fn run_script(&self, unit: usize, ctx: &JobCtx<'_>) -> JobResult {
@@ -617,12 +755,15 @@ impl State<'_> {
         }
         lock(&self.outputs)[unit] = Some(Arc::new(output));
         let stamp = fingerprint::new_stamp(&of.hash);
-        self.finish(unit, record, stamp)
+        self.finish(unit, record, stamp)?;
+        self.json_artifact(unit, false, Some(ctx));
+        Ok(())
     }
 
     /// Puts the files of a unit in the profile directory under their plain
-    /// names.
-    fn uplift(&self, unit: usize) -> JobResult {
+    /// names; `fresh` says whether the unit was up to date, for the JSON
+    /// line that follows.
+    fn uplift(&self, unit: usize, fresh: bool, ctx: &JobCtx<'_>) -> JobResult {
         let dir = self.invoker.uplift_dir(unit);
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
         for file in self.invoker.outputs(unit).map_err(|e| e.to_string())? {
@@ -639,6 +780,7 @@ impl State<'_> {
             }
             link_or_copy(&file.path, &dir.join(name))?;
         }
+        self.json_artifact(unit, fresh, Some(ctx));
         Ok(())
     }
 
@@ -651,6 +793,10 @@ impl State<'_> {
         let place = |path: PathBuf, uplift: Option<String>| match uplift {
             Some(name) if of.uplift => dir.join(name),
             _ => path,
+        };
+        let doctest = match of.mode {
+            UnitMode::Doctest => Some(self.invocation(unit)?),
+            _ => None,
         };
         let outputs = self.invoker.outputs(unit)?;
         let executable = self.invoker.executable(unit)?.and_then(|exe| {
@@ -673,6 +819,8 @@ impl State<'_> {
             src_path: target.path.clone(),
             env: self.invoker.run_env(unit),
             fresh,
+            doctest,
+            doc: of.mode == UnitMode::Doc,
         })
     }
 }
@@ -804,10 +952,15 @@ pub fn run(
                 };
                 Some(Dirty::Dependency(name))
             }
+            // Nothing is made for documentation tests during the build.
+            None if !of.mode.runs() => None,
             None => state.check_fresh(unit).err(),
         };
-        if verdict.is_none() {
+        if verdict.is_none() && of.mode.runs() {
             state.replay(unit);
+            if !of.uplift {
+                state.json_artifact(unit, true, None);
+            }
         }
         dirty.push(verdict);
     }
@@ -823,7 +976,9 @@ pub fn run(
                 if seen.insert(pkg) {
                     reporter.report(Event::Fresh { package });
                 }
-            } else if let Some(why) = &dirty[unit] {
+            } else if let Some(why) = &dirty[unit]
+                && plan.units[unit].mode.runs()
+            {
                 reporter.report(Event::Dirty {
                     package,
                     unit: plan.describe(req, unit),
@@ -841,7 +996,7 @@ pub fn run(
     let mut uplift_job: Vec<Option<JobId>> = vec![None; count];
     for unit in 0..count {
         let of = &plan.units[unit];
-        if dirty[unit].is_some() {
+        if dirty[unit].is_some() && of.mode.runs() {
             let mut deps = Vec::new();
             // The jobs whose metadata is all this one waits for.
             let mut metadata = Vec::new();
@@ -890,13 +1045,18 @@ pub fn run(
             let deps: Vec<JobId> = unit_job[unit].into_iter().collect();
             let state = &state;
             let name = format!("{} (copy)", state.label(unit));
-            let job = graph.add(name, Weight::Light, &deps, move |_| state.uplift(unit));
+            let fresh = dirty[unit].is_none();
+            let job = graph.add(name, Weight::Light, &deps, move |ctx| {
+                state.uplift(unit, fresh, ctx)
+            });
             uplift_job[unit] = Some(job);
             jobs.push(Job::Uplift);
         }
     }
 
-    let mut announced: HashSet<usize> = HashSet::new();
+    // The packages said to be compiled, checked or documented: each once
+    // for each of the three.
+    let mut announced: HashSet<(usize, u8)> = HashSet::new();
     // The units running, as the progress bar names them.
     let mut active: Vec<(JobId, String)> = Vec::new();
     let mut on_event = |event: sched::Event<'_>, progress: &sched::Progress| {
@@ -905,9 +1065,14 @@ pub fn run(
             sched::Event::Started { job, .. } => {
                 if let Job::Unit(unit) = jobs[job.index()] {
                     let of = &plan.units[unit];
-                    if announced.insert(of.pkg) {
+                    let package = plan.package_label(req, unit);
+                    if of.mode == UnitMode::Doc {
+                        if announced.insert((of.pkg, 1)) {
+                            reporter.report(Event::Documenting { package });
+                        }
+                    } else if announced.insert((of.pkg, 0)) {
                         reporter.report(Event::Compiling {
-                            package: plan.package_label(req, unit),
+                            package,
                             check: of.mode.is_check(),
                         });
                     }
@@ -969,6 +1134,11 @@ pub fn run(
         {
             rebuilt.push(state.label(unit));
         }
+    }
+    if req.json.is_some() {
+        reporter.report(Event::Json {
+            line: message::build_finished(status == Status::Success),
+        });
     }
     let mut artifacts = Vec::new();
     if status == Status::Success {

@@ -138,6 +138,13 @@ pub enum Mode {
     Test,
     /// Type-check it as a test: `ship check --tests`.
     CheckTest,
+    /// Document it with `rustdoc`: `ship doc`.
+    Doc,
+    /// Prepare what the documentation tests of a library need: the
+    /// library itself and its dependencies, the dev-dependencies included.
+    /// Nothing is run by the build: [`crate::build::Artifact::doctest`] is
+    /// the `rustdoc --test` to run afterwards.
+    Doctest,
 }
 
 /// One target a package is asked to build.
@@ -239,12 +246,48 @@ pub enum Verbosity {
     VeryVerbose,
 }
 
+/// What `ship doc` asks of the documentation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocOptions {
+    /// `--no-deps`: only the requested targets are documented, not what
+    /// they depend on.
+    pub no_deps: bool,
+    /// `--document-private-items`.
+    pub private_items: bool,
+}
+
+/// What the `rustdoc --test` of a documentation test is given beyond what
+/// the build decides, each where cargo puts it on the command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DoctestOptions {
+    /// The value of `--color`: `auto`, `always` or `never`.
+    pub color: String,
+    /// The program that runs the tests, and its first arguments
+    /// (`--test-runtool`, `--test-runtool-arg`): the target's `runner`.
+    pub runner: Option<(PathBuf, Vec<String>)>,
+    /// The arguments of the tests, each given as `--test-args`.
+    pub test_args: Vec<std::ffi::OsString>,
+}
+
+/// `--message-format json`: the build writes cargo's JSON messages
+/// ([`crate::build::message`]) as [`crate::build::Event::Json`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JsonOptions {
+    /// `json-render-diagnostics`: the diagnostics are shown as for people
+    /// and left out of the JSON.
+    pub render_diagnostics: bool,
+    /// `json-diagnostic-rendered-ansi`: the `rendered` text of a
+    /// diagnostic keeps the compiler's colours.
+    pub ansi: bool,
+}
+
 /// The programs a build runs.
 #[derive(Debug, Clone)]
 pub struct Toolchain {
     /// The compiler, a path or a name to find on `PATH`.
     pub rustc: PathBuf,
-    /// The documentation tool, given to build scripts as `RUSTDOC`.
+    /// The documentation tool: what documents and runs documentation
+    /// tests, and what build scripts are given as `RUSTDOC`.
     pub rustdoc: PathBuf,
     /// `RUSTC_WRAPPER` / `build.rustc-wrapper`: a program run in place of
     /// the compiler, with the compiler as its first argument (sccache).
@@ -297,12 +340,22 @@ pub struct Request {
     /// Whether diagnostics keep the compiler's colours
     /// ([`crate::rustc::color::use_color`]).
     pub color: bool,
-    /// `--message-format short`: one line per diagnostic.
+    /// `--message-format short` (or `json-diagnostic-short`): one line
+    /// per diagnostic.
     pub short_messages: bool,
+    /// `--message-format json`, and how.
+    pub json: Option<JsonOptions>,
     /// The extra compiler flags (`RUSTFLAGS`, or the configuration's). As
     /// cargo: for every crate without `--target`, for the target's crates
     /// only with it.
     pub rustflags: Vec<String>,
+    /// The extra arguments of `rustdoc` (`RUSTDOCFLAGS`, or the
+    /// configuration's), for documenting and for documentation tests.
+    pub rustdocflags: Vec<String>,
+    /// What [`Mode::Doc`] units are documented with.
+    pub doc: DocOptions,
+    /// What [`Mode::Doctest`] units are run with.
+    pub doctest: DoctestOptions,
     /// The linker for the target's crates (`target.<triple>.linker`,
     /// `CARGO_TARGET_<TRIPLE>_LINKER`); without `--target`, for every crate.
     pub linker: Option<PathBuf>,

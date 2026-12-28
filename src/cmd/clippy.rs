@@ -7,13 +7,14 @@
 //! followed by `__CLIPPY_HACKERY__`. `--no-deps` goes the same way: the
 //! driver then lints only the packages the command selects.
 //!
+//! As in cargo, what the driver makes of a workspace member is kept under
+//! another name than what `ship check` makes of it (the wrapper is part
+//! of the unit's hash: see [`crate::build::Plan`]), so that neither takes
+//! the other's results for its own, and the dependencies, which the
+//! driver does not compile, are checked once for both.
+//!
 //! # What differs from cargo
 //!
-//! - What clippy builds is kept in a `clippy` directory of the target
-//!   directory, apart from what `ship check` builds, so that neither takes
-//!   the other's results for its own. Cargo keeps them in the same
-//!   directory under different names, and shares the dependencies; here
-//!   the dependencies are checked once more for clippy.
 //! - `--fix` is not supported yet.
 //! - A configured `RUSTC_WORKSPACE_WRAPPER` is replaced by the driver, as
 //!   cargo-clippy replaces it.

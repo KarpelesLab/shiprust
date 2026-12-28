@@ -3,7 +3,7 @@
 //! run.
 
 use super::fingerprint;
-use super::invoke::Invoker;
+use super::invoke::{Invocation, Invoker};
 use super::script::BuildOutput;
 use super::unit::LtoMode;
 use super::*;
@@ -109,7 +109,11 @@ impl Scratch {
             verbosity: Verbosity::Verbose,
             color: false,
             short_messages: false,
+            json: None,
             rustflags: Vec::new(),
+            rustdocflags: Vec::new(),
+            doc: DocOptions::default(),
+            doctest: DoctestOptions::default(),
             linker: None,
             host_linker: None,
             incremental: Some(false),
@@ -2077,6 +2081,149 @@ fn registry_packages_and_wrappers() {
     assert_eq!(
         fingerprint::invocation_hash(&short_util, "v"),
         fingerprint::invocation_hash(&util, "v")
+    );
+}
+
+#[test]
+fn doc_and_doctest_units() {
+    let s = workspace("plan-doc");
+    let mut packages = workspace_packages(&s, &["default", "fast"]);
+    // A path dependency outside the workspace: no wrapper for it.
+    let deep = packages.iter_mut().find(|p| p.id.name == "deep").unwrap();
+    deep.kind = PackageKind::Path;
+    let roots = vec![s.root(
+        "app",
+        &[
+            (TargetKind::Lib, "app", Mode::Doc),
+            (TargetKind::Bin, "app", Mode::Doc),
+            (TargetKind::Lib, "app", Mode::Doctest),
+        ],
+    )];
+    let mut req = s.request(packages, roots);
+    req.incremental = None;
+    req.rustdocflags = vec!["--cfg".to_string(), "zed".to_string()];
+    req.doctest = DoctestOptions {
+        color: "auto".to_string(),
+        runner: Some((PathBuf::from("qemu"), vec!["-L".to_string()])),
+        test_args: vec!["name".into(), "--nocapture".into()],
+    };
+    let compiler = linux();
+    let plan = Plan::new(&req, &compiler).unwrap();
+    let invoker = Invoker::new(&req, &plan, &compiler);
+    let none = |_: usize| Some(Arc::new(BuildOutput::default()));
+    let line = |invocation: Invocation| normalize(&s, &plan, &invocation.args_lossy().join(" "));
+
+    // The documentation of the library: its dependencies are checked (a
+    // procedural macro is built) and documented.
+    for package in ["deep", "util", "mac", "sys"] {
+        one(&plan, &req, package, "lib doc");
+    }
+    let lib_doc = one(&plan, &req, "app", "lib doc");
+    assert_eq!(plan.short_name(&req, lib_doc), "app(doc)");
+    let doc = invoker.doc(lib_doc, &none).unwrap();
+    assert_eq!(doc.program, PathBuf::from("rustdoc"));
+    assert_eq!(doc.cwd, s.root);
+    assert_eq!(doc.env_value("CARGO_CRATE_NAME").unwrap(), "app");
+    assert!(doc.env_value("OUT_DIR").is_some());
+    assert_eq!(
+        line(doc),
+        format!(
+            "--edition=2021 --crate-type lib --crate-name app app/src/lib.rs -o $T/doc \
+             {APP_CFG} {COMMON} -C metadata=$M -L dependency=$T/debug/build/deep/$H/out \
+             --extern mac=$T/debug/build/mac/$H/out/libmac-$H.so \
+             --extern sys=$T/debug/build/sys/$H/out/libsys-$H.rmeta \
+             --extern util=$T/debug/build/util/$H/out/libutil-$H.rmeta \
+             --cfg zed --crate-version 0.1.0"
+        )
+    );
+    // A program: its private items too, and the library by its metadata.
+    let bin_doc = one(&plan, &req, "app", "bin \"app\" doc");
+    let text = line(invoker.doc(bin_doc, &none).unwrap());
+    assert!(
+        text.starts_with("--edition=2021 --crate-type bin --crate-name app app/src/main.rs -o "),
+        "{text}"
+    );
+    assert!(
+        text.contains(" --extern app=$T/debug/build/app/$H/out/libapp-$H.rmeta "),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(
+            " --document-private-items -Arustdoc::private-intra-doc-links --cfg zed \
+             --crate-version 0.1.0"
+        ),
+        "{text}"
+    );
+    assert!(
+        plan.units[bin_doc]
+            .deps
+            .iter()
+            .any(|dep| dep.unit == lib_doc)
+    );
+    assert_eq!(
+        invoker.outputs(lib_doc).unwrap()[0].path,
+        s.target_dir.join("doc").join("app").join("index.html")
+    );
+
+    // The documentation tests: against the library as an rlib.
+    let doctest = one(&plan, &req, "app", "lib doctest");
+    let test = invoker.doctest(doctest, &none).unwrap();
+    assert_eq!(test.cwd, s.root);
+    assert_eq!(
+        line(test),
+        format!(
+            "--edition=2021 --crate-type lib --color auto --crate-name app --test app/src/lib.rs \
+             --test-run-directory $WS/app --test-runtool qemu --test-runtool-arg -L \
+             --test-args name --test-args --nocapture \
+             --extern app=$T/debug/build/app/$H/out/libapp-$H.rlib \
+             --extern mac=$T/debug/build/mac/$H/out/libmac-$H.so \
+             --extern sys=$T/debug/build/sys/$H/out/libsys-$H.rlib \
+             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib \
+             -L dependency=$T/debug/build/deep/$H/out \
+             -L dependency=$T/debug/build/mac/$H/out \
+             -L dependency=$T/debug/build/sys/$H/out \
+             -L dependency=$T/debug/build/util/$H/out -C embed-bitcode=no {APP_CFG} \
+             --cfg zed --error-format human"
+        )
+    );
+
+    // Without the dependencies' documentation.
+    let mut alone = req.clone();
+    alone.doc.no_deps = true;
+    alone.doc.private_items = true;
+    let alone_plan = Plan::new(&alone, &compiler).unwrap();
+    assert!(find(&alone_plan, &alone, "util", "lib doc").is_empty());
+    assert!(!find(&alone_plan, &alone, "util", "lib").is_empty());
+    let unit = one(&alone_plan, &alone, "app", "lib doc");
+    let text = Invoker::new(&alone, &alone_plan, &compiler)
+        .doc(unit, &none)
+        .unwrap()
+        .args_lossy()
+        .join(" ");
+    assert!(
+        text.contains(" --document-private-items --cfg zed "),
+        "{text}"
+    );
+
+    // A workspace wrapper is part of what a member's units are, and of
+    // nothing else's: what it does not compile is shared.
+    let mut wrapped = req.clone();
+    wrapped.toolchain.workspace_wrapper = Some(PathBuf::from("clippy-driver"));
+    let wrapped_plan = Plan::new(&wrapped, &compiler).unwrap();
+    let hash = |plan: &Plan, req: &Request, package: &str| {
+        let units = find(plan, req, package, "lib");
+        units
+            .iter()
+            .map(|&unit| plan.units[unit].hash.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        hash(&plan, &req, "deep"),
+        hash(&wrapped_plan, &wrapped, "deep")
+    );
+    assert_ne!(
+        hash(&plan, &req, "util"),
+        hash(&wrapped_plan, &wrapped, "util")
     );
 }
 

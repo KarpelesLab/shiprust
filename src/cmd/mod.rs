@@ -5,6 +5,7 @@
 //! - `build`, `check`, `run`, `test`, `bench` and `clippy` go through
 //!   [`compile`], the one pipeline from a command line to a finished
 //!   build, then [`run`] and [`test`] start what was built;
+//! - `doc` is [`doc`], which builds through [`compile`] too;
 //! - `clean`, `update` and `fmt` are [`clean`], [`update`] and [`fmt`];
 //! - `gc` is [`crate::gc`]'s;
 //! - `--version`, `--list`, `help` and `--explain` are answered here;
@@ -22,6 +23,7 @@
 mod clean;
 mod clippy;
 mod compile;
+mod doc;
 mod fmt;
 mod profile;
 mod report;
@@ -118,6 +120,7 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Update(args) => update::update(&mut session, &args),
         Command::Bench(args) => test::bench(&mut session, &args),
         Command::Clippy(args) => clippy::clippy(&mut session, &args),
+        Command::Doc(args) => doc::doc(&mut session, &args),
         Command::Fmt(args) => fmt::fmt(&mut session, &args),
         Command::Gc(args) => gc::main(&session.ctx, &args).map_err(Failure::from),
         Command::Unsupported(name) => {

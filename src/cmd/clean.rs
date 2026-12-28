@@ -313,12 +313,17 @@ pub fn clean(session: &mut Session, args: &CleanArgs) -> Outcome {
 
         let by_package = args.workspace || !args.packages.is_empty();
         let rels: Option<Vec<Vec<u8>>> = if args.doc {
-            Some(vec![b"doc".to_vec()])
+            // Where `ship doc` writes: `doc`, and `<triple>/doc` for the
+            // targets named.
+            let mut rels = vec![b"doc".to_vec()];
+            for triple in &args.targets {
+                rels.push(join(target_name(triple).as_bytes(), b"doc"));
+            }
+            Some(rels)
         } else if by_package {
             let targets = targets(&ws, args, session)?;
-            // The host's directories, and those of what clippy built.
-            let mut places: Vec<Vec<u8>> =
-                vec![Vec::new(), compile::CLIPPY_DIR.as_bytes().to_vec()];
+            // The host's directories.
+            let mut places: Vec<Vec<u8>> = vec![Vec::new()];
             places.extend(
                 args.targets
                     .iter()

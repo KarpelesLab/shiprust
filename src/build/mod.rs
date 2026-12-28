@@ -15,9 +15,10 @@
 //!
 //! # The model
 //!
-//! A **unit** ([`Unit`]) is one compiler run, or one run of a build
-//! script: a target of a package, in a mode (build, check, test), for a
-//! side (host or target platform), with a profile and a set of features.
+//! A **unit** ([`Unit`]) is one compiler run, one run of `rustdoc`, or one
+//! run of a build script: a target of a package, in a mode (build, check,
+//! test, doc), for a side (host or target platform), with a profile and a
+//! set of features.
 //! The units and what each needs first are the unit graph ([`Plan`]):
 //!
 //! - a library unit feeds the units of the packages that depend on it;
@@ -30,6 +31,15 @@
 //!   every other unit of the package depends on, and which itself depends
 //!   on the runs of the scripts of the dependencies that have `links`
 //!   (their metadata is its `DEP_*` environment);
+//! - a documentation unit ([`Mode::Doc`]) needs the metadata of what its
+//!   target depends on (check units, shared with `ship check`), the
+//!   documentation of those libraries unless [`DocOptions::no_deps`], and
+//!   for a binary or an example the package's library, checked and
+//!   documented;
+//! - the documentation tests of a library ([`Mode::Doctest`]) are a unit
+//!   that runs nothing: it depends on the library, built as for any
+//!   dependent, and on its dependencies and dev-dependencies, and the
+//!   build ends with the `rustdoc --test` to run ([`Artifact::doctest`]);
 //! - procedural macros, build scripts and everything below them are built
 //!   for the host, with the host rules of the profile (`build-override`,
 //!   no optimization by default, always `panic = "unwind"`);
@@ -49,6 +59,7 @@
 //! <target-dir>/
 //!   CACHEDIR.TAG  .ship-build-lock  .ship-rustc-info.json
 //!   tmp/                             CARGO_TARGET_TMPDIR
+//!   doc/<crate>/                     the documentation (`ship doc`)
 //!   <profile-dir>/                   debug, release, or the custom profile's name
 //!     build/<package>/<hash>/        one unit
 //!       out/                           the compiler's --out-dir, or OUT_DIR
@@ -60,6 +71,7 @@
 //!     <name>  lib<name>.rlib ...     the requested binaries and libraries
 //!     examples/<name>                the requested examples
 //!   <triple>/<profile-dir>/          the same, for target units, with --target
+//!   <triple>/doc/<crate>/            their documentation
 //! ```
 //!
 //! This is the layout of current cargo (`build/<package>/<hash>`), which
@@ -81,6 +93,21 @@
 //!
 //! See [`fingerprint`]. `-v` reports why a unit is built again
 //! ([`Event::Dirty`]).
+//!
+//! A documentation unit has its record in its unit directory like any
+//! other; its pages are in `doc/<crate>`, which is removed before they
+//! are written again. `rustdoc` writes no dep-info on stable: the record
+//! of a local package's documentation watches every file of the package,
+//! as cargo does.
+//!
+//! # Machine-readable output
+//!
+//! With [`Request::json`] the build hands out cargo's JSON messages
+//! ([`message`]) as [`Event::Json`], for standard output: one
+//! `compiler-artifact` per unit, built or fresh, one
+//! `build-script-executed` per build script, one `compiler-message` per
+//! diagnostic (shown instead with `json-render-diagnostics`), and
+//! `build-finished` last.
 //!
 //! # Pipelining
 //!
@@ -134,6 +161,8 @@
 //! - A build script's `DEP_*` come from the normal dependencies; cargo
 //!   adds those of the dev-dependencies when building tests.
 //! - No `.d` files beside the copies in the profile directory.
+//! - `rustdoc` is not given cargo's nightly-only arguments (`--emit`,
+//!   `-Zunstable-options`, scraped examples, `--extern-html-root-url`).
 //! - Inputs are compared for equality, not "newer than": see
 //!   [`fingerprint`].
 //!
@@ -141,12 +170,8 @@
 //!
 //! Each of these is absent rather than half there:
 //!
-//! - **Documentation tests and `rustdoc`**: there is no mode for them. A
-//!   later stage needs, per library, the `--extern` and `-L` flags of a
-//!   test of that library, which [`Invoker::compile`] produces.
-//! - `--message-format=json`, `-Z` flags, `build-std`, artifact
-//!   dependencies, per-package targets, the `[env]` configuration table,
-//!   runners for cross-compiled tests, `panic = "abort"` tests. A manifest
+//! - `-Z` flags, `build-std`, artifact dependencies, per-package targets,
+//!   the `[env]` configuration table, `panic = "abort"` tests. A manifest
 //!   that asks for something the manifest reader marks as unsupported is
 //!   refused ([`Plan::new`]).
 //! - Future-incompatibility reports are recorded with a unit's messages
@@ -157,6 +182,7 @@ pub mod fingerprint;
 pub mod hash;
 pub mod input;
 pub mod invoke;
+pub mod message;
 pub mod report;
 pub mod script;
 pub mod unit;
@@ -166,8 +192,8 @@ mod tests;
 
 pub use exec::{Artifact, LOCK_FILE, Outcome, Status, build};
 pub use input::{
-    Activation, Dep, DepKind, Intent, Mode, PackageId, PackageInput, PackageKind, Request, Root,
-    Selected, Toolchain, Verbosity,
+    Activation, Dep, DepKind, DocOptions, DoctestOptions, Intent, JsonOptions, Mode, PackageId,
+    PackageInput, PackageKind, Request, Root, Selected, Toolchain, Verbosity,
 };
 pub use report::{Event, Reporter};
 pub use unit::Compiler;

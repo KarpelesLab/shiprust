@@ -38,6 +38,18 @@ pub enum Event {
         /// Whether the unit only type-checks.
         check: bool,
     },
+    /// The documentation of a package starts being written:
+    /// `Documenting foo v1.0.0 (/dir)`.
+    Documenting {
+        /// The package.
+        package: String,
+    },
+    /// A line of `--message-format json` ([`super::message`]), for
+    /// standard output, without its newline.
+    Json {
+        /// The line.
+        line: String,
+    },
     /// A process is started (`-v`): ``Running `rustc --crate-name ...` ``.
     Running {
         /// The command line; with `-vv`, the variables set come first.
@@ -137,6 +149,8 @@ pub fn format_event(event: &Event) -> Option<String> {
         Event::Compiling { package, check } => {
             status(if *check { "Checking" } else { "Compiling" }, package)
         }
+        Event::Documenting { package } => status("Documenting", package),
+        Event::Json { line } => format!("{line}\n"),
         Event::Running { command } => status("Running", &format!("`{command}`")),
         Event::Diagnostic { text } => text.clone(),
         Event::ScriptOutput { package, line } => format!("[{package}] {line}\n"),

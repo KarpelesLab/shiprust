@@ -19,6 +19,8 @@
 //! | jobs | `-j`, `build.jobs` (`CARGO_BUILD_JOBS`), the number of processors |
 //! | target | `--target`, `build.target` (`CARGO_BUILD_TARGET`) |
 //! | extra compiler flags | `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, `target.<triple>.rustflags`, `target.<cfg>.rustflags`, `build.rustflags` |
+//! | extra `rustdoc` flags | `CARGO_ENCODED_RUSTDOCFLAGS`, `RUSTDOCFLAGS`, `target.<triple>.rustdocflags`, `target.<cfg>.rustdocflags`, `build.rustdocflags` |
+//! | runner ([`runner`]) | `target.<triple>.runner` (`CARGO_TARGET_<TRIPLE>_RUNNER`), `target.<cfg>.runner` |
 //! | linker | `target.<triple>.linker` (`CARGO_TARGET_<TRIPLE>_LINKER`), `target.<cfg>.linker` |
 //! | incremental | `CARGO_INCREMENTAL`, `build.incremental`, the profile |
 //! | compiler wrappers | `RUSTC_WRAPPER`, `build.rustc-wrapper`; `RUSTC_WORKSPACE_WRAPPER`, `build.rustc-workspace-wrapper` |
@@ -80,6 +82,12 @@ pub struct Prepared {
     target: Option<String>,
     /// The extra compiler flags.
     rustflags: Vec<String>,
+    /// The extra arguments of `rustdoc`.
+    rustdocflags: Vec<String>,
+    /// What `ship doc` asks of the documentation.
+    pub doc: build::DocOptions,
+    /// What the documentation tests of `ship test` are run with.
+    pub doctest: build::DoctestOptions,
     /// The program to compile the workspace members through, when the
     /// command brings its own (`ship clippy`).
     workspace_wrapper: Option<PathBuf>,
@@ -96,9 +104,6 @@ pub enum Lower {
     /// started with.
     BuildOnly,
 }
-
-/// The directory, in the target directory, of what `ship clippy` builds.
-pub const CLIPPY_DIR: &str = "clippy";
 
 /// A value of the cargo configuration as text, whatever its type.
 fn text(value: &Value) -> String {
@@ -135,13 +140,12 @@ fn target_setting(cfg: &Config, triple: &str, cfgs: Option<&CfgSet>, key: &str) 
 }
 
 impl Prepared {
-    /// Makes this a build for clippy: the members are compiled through
-    /// `driver`, and everything goes to a directory of its own in the
-    /// target directory, since the build does not tell apart what a
-    /// wrapper made from what the compiler made.
+    /// Makes this a build for clippy: the workspace members are compiled
+    /// through `driver`. The build keeps what a workspace wrapper made of
+    /// a member apart from what the compiler made of it (the wrapper is
+    /// part of the unit's identity), and shares everything else.
     pub fn for_clippy(&mut self, driver: PathBuf) {
         self.workspace_wrapper = Some(driver);
-        self.target_dir.push(CLIPPY_DIR);
     }
 
     /// Refuses to run what was built when the configuration names a
@@ -183,6 +187,28 @@ pub(crate) fn runner(
         Some(program) => Ok(Some((PathBuf::from(program), words.collect()))),
         None => Ok(None),
     }
+}
+
+/// The colour choice in force as `rustdoc --test` takes it (`auto`,
+/// `always` or `never`): `--color`, else the environment, else
+/// `term.color`. `auto` leaves it to `rustdoc`, whose output is its own.
+pub fn color_word(session: &Session) -> &'static str {
+    use crate::rustc::color::{COLOR_ENV, ColorChoice};
+    let named = |name: Option<String>| ColorChoice::from_name(name?.trim());
+    session
+        .global
+        .color
+        .or_else(|| {
+            COLOR_ENV
+                .iter()
+                .find_map(|name| named(std::env::var(name).ok()))
+        })
+        .or_else(|| {
+            let word = session.ctx.cfg.get("term.color")?.as_str()?;
+            named(Some(word.to_string()))
+        })
+        .unwrap_or(ColorChoice::Auto)
+        .as_str()
 }
 
 /// Whether the configuration has a `[target.'cfg(..)']` table at all.
@@ -382,6 +408,15 @@ pub fn prepare(
             .map(|value| arg_list(&value))
             .unwrap_or_default(),
     };
+    // `rustdoc`'s own: `CARGO_ENCODED_RUSTDOCFLAGS`, `RUSTDOCFLAGS`,
+    // `target.<triple>.rustdocflags`, `build.rustdocflags`.
+    let rustdocflags = match flags::env_flags(Tool::Rustdoc, |name| std::env::var(name).ok()) {
+        Some(flags) => flags,
+        None => target_setting(cfg, &triple, probed_cfg.as_ref(), "rustdocflags")
+            .or_else(|| cfg.cargo("build.rustdocflags"))
+            .map(|value| arg_list(&value))
+            .unwrap_or_default(),
+    };
     let compiler = if rustflags.is_empty() && target.is_none() {
         plain
     } else {
@@ -476,6 +511,9 @@ pub fn prepare(
         profile,
         target,
         rustflags,
+        rustdocflags,
+        doc: build::DocOptions::default(),
+        doctest: build::DoctestOptions::default(),
         workspace_wrapper: None,
     })
 }
@@ -534,7 +572,7 @@ fn build_dep_kind(kind: manifest::DepKind) -> build::DepKind {
 /// tests, examples and benchmarks do.
 fn needs_dev(roots: &Roots) -> bool {
     roots.iter().flat_map(|(_, targets)| targets).any(|target| {
-        matches!(target.mode, Mode::Test | Mode::CheckTest)
+        matches!(target.mode, Mode::Test | Mode::CheckTest | Mode::Doctest)
             || matches!(
                 target.kind,
                 TargetKind::Example | TargetKind::Test | TargetKind::Bench
@@ -726,8 +764,25 @@ pub fn build(
             Verbosity::VeryVerbose => build::Verbosity::VeryVerbose,
         },
         color: shell.color(),
-        short_messages: args.message_format == MessageFormat::Short,
+        short_messages: matches!(
+            args.message_format,
+            MessageFormat::Short | MessageFormat::Json { short: true, .. }
+        ),
+        json: match args.message_format {
+            MessageFormat::Json {
+                render_diagnostics,
+                ansi,
+                ..
+            } => Some(build::JsonOptions {
+                render_diagnostics,
+                ansi,
+            }),
+            _ => None,
+        },
         rustflags: prepared.rustflags.clone(),
+        rustdocflags: prepared.rustdocflags.clone(),
+        doc: prepared.doc.clone(),
+        doctest: prepared.doctest.clone(),
         linker: linker_for(target.triple, &target_cfg),
         host_linker: prepared
             .target

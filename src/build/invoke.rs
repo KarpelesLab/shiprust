@@ -224,7 +224,13 @@ impl<'a> Invoker<'a> {
             ))
         };
         match of.mode {
-            UnitMode::RunBuildScript => {}
+            UnitMode::RunBuildScript | UnitMode::Doctest => {}
+            UnitMode::Doc => files.push(Output {
+                path: self.doc_dir(unit).join(&crate_name).join("index.html"),
+                kind: FileKind::Primary,
+                required: true,
+                uplift: None,
+            }),
             UnitMode::Check { .. } => files.push(Output {
                 path: out_dir.join(rmeta_name(&crate_name, &extra)),
                 kind: FileKind::Metadata,
@@ -278,6 +284,12 @@ impl<'a> Invoker<'a> {
             }
         }
         Ok(files)
+    }
+
+    /// Where the documentation of a unit's crate goes: each crate has a
+    /// directory of its name in it.
+    pub fn doc_dir(&self, unit: usize) -> PathBuf {
+        self.plan.layout.doc(self.plan.placement(self.req, unit))
     }
 
     /// The dep-info file the compiler writes for a unit.
@@ -534,27 +546,8 @@ impl<'a> Invoker<'a> {
             arg("-C");
             arg("panic=abort");
         }
-        match of.lto {
-            LtoMode::Run(kind) => {
-                arg("-C");
-                arg(&format!("lto={kind}"));
-            }
-            LtoMode::Off => {
-                arg("-C");
-                arg("lto=off");
-                arg("-C");
-                arg("embed-bitcode=no");
-            }
-            LtoMode::OnlyBitcode => {
-                arg("-C");
-                arg("linker-plugin-lto");
-            }
-            LtoMode::ObjectAndBitcode => {}
-            LtoMode::OnlyObject => {
-                arg("-C");
-                arg("embed-bitcode=no");
-            }
-        }
+        args.extend(lto_args(of.lto).into_iter().map(OsString::from));
+        let mut arg = |value: &str| args.push(value.into());
         if let Some(units) = profile.codegen_units {
             arg("-C");
             arg(&format!("codegen-units={units}"));
@@ -601,20 +594,8 @@ impl<'a> Invoker<'a> {
             arg("--cfg");
             arg("test");
         }
-        for feature in &of.features {
-            arg("--cfg");
-            arg(&format!("feature=\"{feature}\""));
-        }
-        arg("--check-cfg");
-        arg("cfg(docsrs,test)");
-        arg("--check-cfg");
-        let declared: Vec<String> = package
-            .manifest
-            .features
-            .keys()
-            .map(|name| format!("\"{name}\""))
-            .collect();
-        arg(&format!("cfg(feature, values({}))", declared.join(", ")));
+        args.extend(cfg_args(of, package).into_iter().map(OsString::from));
+        let mut arg = |value: &str| args.push(value.into());
         arg("-C");
         arg(&format!("metadata={}", of.metadata));
         let extra = self.extra_filename(of);
@@ -649,22 +630,7 @@ impl<'a> Invoker<'a> {
             Strip::Debuginfo => args.extend(["-C".into(), "strip=debuginfo".into()]),
             Strip::Symbols => args.extend(["-C".into(), "strip=symbols".into()]),
         }
-        let mut dirs: Vec<PathBuf> = of.dep_dirs.iter().map(|&dep| self.out_dir(dep)).collect();
-        dirs.sort();
-        if self.req.target.is_some()
-            && of.side == Side::Target
-            && let Ok(inside) = of.dir.strip_prefix(&self.plan.layout.target)
-        {
-            // As cargo does: the place the unit would have on the host
-            // side, which nothing fills.
-            dirs.push(self.plan.layout.host.join(inside).join("out"));
-        }
-        for dir in dirs {
-            args.push("-L".into());
-            let mut value = OsString::from("dependency=");
-            value.push(dir);
-            args.push(value);
-        }
+        args.extend(self.dep_dir_args(unit));
         let mut env: Vec<(String, OsString)> = Vec::new();
         let mut plugin_dirs: Vec<PathBuf> = Vec::new();
         for dep in &of.deps {
@@ -703,7 +669,7 @@ impl<'a> Invoker<'a> {
                 DepRole::OwnScript => {
                     env.push(("OUT_DIR".to_string(), self.out_dir(dep.unit).into()));
                 }
-                DepRole::ScriptExe | DepRole::LinkedScript => {}
+                DepRole::ScriptExe | DepRole::LinkedScript | DepRole::Doc => {}
             }
         }
         if target.proc_macro {
@@ -788,15 +754,7 @@ impl<'a> Invoker<'a> {
                 self.plan.layout.tmp().into(),
             ));
         }
-        plugin_dirs.push(
-            self.compiler
-                .host
-                .sysroot_dylib_dir(&self.compiler.version.host),
-        );
-        env.push((
-            dylib_path_var(&self.compiler.version.host).to_string(),
-            self.dylib_path(plugin_dirs),
-        ));
+        env.push(self.plugin_path(plugin_dirs));
 
         // The wrappers come first, each given the next program as its
         // first argument.
@@ -820,6 +778,259 @@ impl<'a> Invoker<'a> {
                 "OUT_DIR",
                 "CARGO_TARGET_TMPDIR",
             ],
+            cwd,
+        })
+    }
+
+    /// The `-L dependency=` arguments of a unit: the `out` directories of
+    /// what its dependencies depend on, and, as cargo has it, the place
+    /// the unit would have on the host side of a build with `--target`,
+    /// which nothing fills.
+    fn dep_dir_args(&self, unit: usize) -> Vec<OsString> {
+        let of = &self.plan.units[unit];
+        let mut dirs: Vec<PathBuf> = of.dep_dirs.iter().map(|&dep| self.out_dir(dep)).collect();
+        dirs.sort();
+        if self.req.target.is_some()
+            && of.side == Side::Target
+            && let Ok(inside) = of.dir.strip_prefix(&self.plan.layout.target)
+        {
+            dirs.push(self.plan.layout.host.join(inside).join("out"));
+        }
+        let mut args = Vec::new();
+        for dir in dirs {
+            args.push("-L".into());
+            let mut value = OsString::from("dependency=");
+            value.push(dir);
+            args.push(value);
+        }
+        args
+    }
+
+    /// The dynamic library search path of a compiler or `rustdoc` run:
+    /// `first` (where the native libraries of procedural macros are), then
+    /// the toolchain's libraries, then what was inherited.
+    fn plugin_path(&self, mut first: Vec<PathBuf>) -> (String, OsString) {
+        let host = &self.compiler.version.host;
+        first.push(self.compiler.host.sysroot_dylib_dir(host));
+        (dylib_path_var(host).to_string(), self.dylib_path(first))
+    }
+
+    /// What `rustdoc` is given of a unit's dependencies and of its own
+    /// build script: the `--extern` arguments, the variables to set
+    /// (`OUT_DIR`, the script's `rustc-env`), the `--cfg` and
+    /// `--check-cfg` arguments the script asked for, and the dynamic
+    /// library directories of the procedural macros.
+    fn rustdoc_deps(&self, unit: usize, outputs: ScriptOutputs<'_>) -> Result<RustdocDeps> {
+        let of = &self.plan.units[unit];
+        let mut deps = RustdocDeps::default();
+        for dep in &of.deps {
+            match &dep.role {
+                DepRole::Extern(name) => {
+                    for file in self.extern_files(unit, dep.unit)? {
+                        deps.externs.push("--extern".into());
+                        let mut value = OsString::from(format!("{name}="));
+                        value.push(file);
+                        deps.externs.push(value);
+                    }
+                    let dep_unit = &self.plan.units[dep.unit];
+                    if self.target(dep_unit).proc_macro {
+                        for &run in &dep_unit.to_link {
+                            let output = self.script_output(run, outputs)?;
+                            deps.plugin_dirs.extend(self.search_dirs_in_target(&output));
+                        }
+                    }
+                }
+                DepRole::OwnScript => {
+                    deps.env
+                        .push(("OUT_DIR".to_string(), self.out_dir(dep.unit).into()));
+                    let output = self.script_output(dep.unit, outputs)?;
+                    for cfg in &output.cfgs {
+                        deps.cfgs.extend(["--cfg".into(), cfg.into()]);
+                    }
+                    for cfg in &output.check_cfgs {
+                        deps.cfgs.extend(["--check-cfg".into(), cfg.into()]);
+                    }
+                    for (name, value) in &output.env {
+                        deps.env.push((name.clone(), value.into()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.target(of).proc_macro {
+            deps.externs
+                .extend(["--extern".into(), "proc_macro".into()]);
+        }
+        Ok(deps)
+    }
+
+    /// The `rustdoc` run that documents a unit ([`UnitMode::Doc`]), with
+    /// cargo's arguments in cargo's order. `outputs` gives what the
+    /// package's build script said.
+    pub fn doc(&self, unit: usize, outputs: ScriptOutputs<'_>) -> Result<Invocation> {
+        let of = &self.plan.units[unit];
+        let package = self.package(of);
+        let target = self.target(of);
+        let (source, cwd) = self.path_args(package, target);
+        let deps = self.rustdoc_deps(unit, outputs)?;
+        let mut args: Vec<OsString> = Vec::new();
+        args.push(format!("--edition={}", target.edition.as_str()).into());
+        for ty in crate_types(target) {
+            args.extend(["--crate-type".into(), ty.as_str().into()]);
+        }
+        args.extend(["--crate-name".into(), target.crate_name().into()]);
+        args.push(source.into());
+        if !package.kind.is_local() {
+            args.extend(["--cap-lints".into(), "allow".into()]);
+        }
+        if let (Some(triple), Side::Target) = (&self.req.target, of.side) {
+            args.extend(["--target".into(), triple.into()]);
+        }
+        args.push("-o".into());
+        args.push(self.doc_dir(unit).into());
+        args.extend(cfg_args(of, package).into_iter().map(OsString::from));
+        args.extend(
+            compiler_args(self.req.short_messages)
+                .args
+                .into_iter()
+                .map(OsString::from),
+        );
+        args.extend(
+            package
+                .manifest
+                .lints
+                .rustflags()
+                .into_iter()
+                .map(OsString::from),
+        );
+        args.extend(["-C".into(), format!("metadata={}", of.metadata).into()]);
+        args.extend(self.dep_dir_args(unit));
+        args.extend(deps.externs);
+        // A program's items are all private: cargo always shows them.
+        let program = target.kind == TargetKind::Bin;
+        if self.req.doc.private_items || program {
+            args.push("--document-private-items".into());
+            if program {
+                args.push("-Arustdoc::private-intra-doc-links".into());
+            }
+        }
+        args.extend(self.req.rustdocflags.iter().map(OsString::from));
+        args.extend([
+            "--crate-version".into(),
+            package.manifest.version.clone().into(),
+        ]);
+        args.extend(deps.cfgs);
+
+        let mut env = deps.env;
+        self.package_env(package, &mut env);
+        env.push(("CARGO_CRATE_NAME".to_string(), target.crate_name().into()));
+        env.push(self.plugin_path(deps.plugin_dirs));
+        Ok(Invocation {
+            program: self.req.toolchain.rustdoc.clone(),
+            args,
+            env,
+            env_remove: vec!["CARGO_PRIMARY_PACKAGE", "CARGO_BIN_NAME", "OUT_DIR"],
+            cwd,
+        })
+    }
+
+    /// The `rustdoc --test` run of a library's documentation tests
+    /// ([`UnitMode::Doctest`]), with cargo's arguments in cargo's order.
+    /// `outputs` gives what the build scripts said.
+    pub fn doctest(&self, unit: usize, outputs: ScriptOutputs<'_>) -> Result<Invocation> {
+        let of = &self.plan.units[unit];
+        let package = self.package(of);
+        let target = self.target(of);
+        let options = &self.req.doctest;
+        let (source, cwd) = self.path_args(package, target);
+        let deps = self.rustdoc_deps(unit, outputs)?;
+        let mut args: Vec<OsString> = Vec::new();
+        args.push(format!("--edition={}", target.edition.as_str()).into());
+        for ty in crate_types(target) {
+            args.extend(["--crate-type".into(), ty.as_str().into()]);
+        }
+        args.extend(["--color".into(), options.color.clone().into()]);
+        args.extend(["--crate-name".into(), target.crate_name().into()]);
+        args.push("--test".into());
+        args.push(source.into());
+        args.push("--test-run-directory".into());
+        args.push(package.manifest.dir.clone().into());
+        if let (Some(triple), Side::Target) = (&self.req.target, of.side) {
+            args.extend(["--target".into(), triple.into()]);
+        }
+        if let Some((program, first)) = &options.runner {
+            args.extend(["--test-runtool".into(), program.into()]);
+            for arg in first {
+                args.extend(["--test-runtool-arg".into(), arg.into()]);
+            }
+        }
+        if let Some(linker) = self.plan.linker(self.req, unit) {
+            args.push("-C".into());
+            let mut value = OsString::from("linker=");
+            value.push(linker);
+            args.push(value);
+        }
+        if of.profile.panic == Panic::Abort {
+            args.extend(["-C".into(), "panic=abort".into()]);
+        }
+        // Where the build scripts put native libraries.
+        let own_script = of
+            .deps
+            .iter()
+            .find(|dep| dep.role == DepRole::OwnScript)
+            .map(|dep| dep.unit);
+        let mut link_args: Vec<OsString> = Vec::new();
+        for &run in &of.to_link {
+            let output = self.script_output(run, outputs)?;
+            for path in &output.library_paths {
+                args.extend(["-L".into(), path.into()]);
+            }
+            if Some(run) == own_script {
+                for (scope, link_arg) in &output.linker_args {
+                    if scope.applies_to(target) {
+                        link_args.extend(["-C".into(), format!("link-arg={link_arg}").into()]);
+                    }
+                }
+            }
+        }
+        for test_arg in &options.test_args {
+            args.push("--test-args".into());
+            args.push(test_arg.clone());
+        }
+        args.extend(
+            package
+                .manifest
+                .lints
+                .rustflags()
+                .into_iter()
+                .map(OsString::from),
+        );
+        args.extend(deps.externs);
+        args.extend(self.dep_dir_args(unit));
+        args.extend(lto_args(of.lto).into_iter().map(OsString::from));
+        args.extend(cfg_args(of, package).into_iter().map(OsString::from));
+        args.extend(deps.cfgs);
+        args.extend(link_args);
+        args.extend(self.req.rustdocflags.iter().map(OsString::from));
+        args.push("--error-format".into());
+        args.push(
+            match (self.req.json.is_some(), self.req.short_messages) {
+                (true, _) => "json",
+                (false, true) => "short",
+                (false, false) => "human",
+            }
+            .into(),
+        );
+
+        let mut env = deps.env;
+        self.package_env(package, &mut env);
+        env.push(("CARGO_CRATE_NAME".to_string(), target.crate_name().into()));
+        env.push(self.plugin_path(deps.plugin_dirs));
+        Ok(Invocation {
+            program: self.req.toolchain.rustdoc.clone(),
+            args,
+            env,
+            env_remove: vec!["CARGO_PRIMARY_PACKAGE", "CARGO_BIN_NAME", "OUT_DIR"],
             cwd,
         })
     }
@@ -941,6 +1152,50 @@ impl<'a> Invoker<'a> {
             cwd: manifest.dir.clone(),
         })
     }
+}
+
+/// What [`Invoker::rustdoc_deps`] gathers.
+#[derive(Debug, Default)]
+struct RustdocDeps {
+    externs: Vec<OsString>,
+    cfgs: Vec<OsString>,
+    env: Vec<(String, OsString)>,
+    plugin_dirs: Vec<PathBuf>,
+}
+
+/// The arguments that tell the compiler a unit's part in link-time
+/// optimization.
+fn lto_args(lto: LtoMode) -> Vec<String> {
+    let flags: &[&str] = match lto {
+        LtoMode::Run("thin") => &["-C", "lto=thin"],
+        LtoMode::Run(_) => &["-C", "lto=fat"],
+        LtoMode::Off => &["-C", "lto=off", "-C", "embed-bitcode=no"],
+        LtoMode::OnlyBitcode => &["-C", "linker-plugin-lto"],
+        LtoMode::ObjectAndBitcode => &[],
+        LtoMode::OnlyObject => &["-C", "embed-bitcode=no"],
+    };
+    flags.iter().map(|flag| flag.to_string()).collect()
+}
+
+/// The `--cfg feature=` of the features that are on, and the `--check-cfg`
+/// of what the package declares.
+fn cfg_args(unit: &Unit, package: &PackageInput) -> Vec<String> {
+    let mut args = Vec::new();
+    for feature in &unit.features {
+        args.push("--cfg".to_string());
+        args.push(format!("feature=\"{feature}\""));
+    }
+    args.push("--check-cfg".to_string());
+    args.push("cfg(docsrs,test)".to_string());
+    args.push("--check-cfg".to_string());
+    let declared: Vec<String> = package
+        .manifest
+        .features
+        .keys()
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    args.push(format!("cfg(feature, values({}))", declared.join(", ")));
+    args
 }
 
 /// The directory of a `rustc-link-search` value: what follows the `KIND=`.
