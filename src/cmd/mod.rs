@@ -178,6 +178,9 @@ impl Session {
             }
         }
         let cfg = Config::load(&cwd).with_cli(tables);
+        if let Some(message) = cfg.broken().first() {
+            return fail(message.clone());
+        }
         let shell = Shell::stderr(verbosity, global.color, &cfg);
         Ok(Session {
             ctx: Ctx {

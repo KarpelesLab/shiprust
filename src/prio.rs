@@ -414,6 +414,40 @@ mod tests {
         );
     }
 
+    /// What `ship run` relies on: a thread that lowers itself leaves the
+    /// other threads alone, and what it starts inherits its priority.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lowering_a_thread_leaves_the_others() {
+        use oscall::thread::linux;
+        let before = linux::nice().unwrap();
+        if before >= 19 {
+            // Nothing lower to go to (the tests themselves run niced).
+            return;
+        }
+        let wanted = before + 1;
+        let priority = Priority {
+            nice: Some(wanted),
+            ionice: None,
+        };
+        let (inside, child) = std::thread::spawn(move || {
+            priority.lower_self();
+            let out = Command::new("nice").output().unwrap();
+            let child = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (linux::nice().unwrap(), child)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(inside, wanted);
+        assert_eq!(child, wanted.to_string());
+        assert_eq!(linux::nice().unwrap(), before);
+        let out = Command::new("nice").output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            before.to_string()
+        );
+    }
+
     #[test]
     fn ioprio_encoding() {
         assert_eq!(ioprio_value(IoPrio::Idle), 3 << 13);

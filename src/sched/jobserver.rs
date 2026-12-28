@@ -206,7 +206,7 @@ impl Jobserver {
 
     /// As [`configure`](Jobserver::configure), for a command that is a
     /// `make`: sets `MAKEFLAGS` and `MFLAGS` too, which is where make looks.
-    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
+    #[allow(dead_code)] // For a `make` a build starts; only the Unix tests use it so far.
     pub fn configure_make(&self, cmd: &mut Command) {
         let flags = self.makeflags();
         cmd.env("MAKEFLAGS", &flags);

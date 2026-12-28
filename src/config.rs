@@ -32,12 +32,14 @@ pub struct Config {
     root: Table,
     /// What `--config` gave alone: it wins over the environment.
     cli: Table,
+    /// The files that could not be used, each with why.
+    broken: Vec<String>,
 }
 
 impl Config {
-    /// Loads and merges every cargo config file visible from `cwd`. Files
-    /// that are missing or do not parse are skipped (cargo itself will report
-    /// a broken file).
+    /// Loads and merges every cargo config file visible from `cwd`. A
+    /// file that cannot be read or does not parse is left out and
+    /// remembered: see [`Config::broken`].
     pub fn load(cwd: &Path) -> Config {
         let mut files = Vec::new();
         for dir in cwd.ancestors() {
@@ -47,18 +49,33 @@ impl Config {
             push_config_file(&mut files, &home);
         }
         let mut root = Table::new();
+        let mut broken = Vec::new();
         // Nearest file first: a key already present wins over later files.
         for file in files {
-            if let Ok(text) = std::fs::read_to_string(&file)
-                && let Ok(table) = text.parse::<Table>()
-            {
-                merge(&mut root, table);
+            let table = std::fs::read_to_string(&file)
+                .map_err(|e| e.to_string())
+                .and_then(|text| text.parse::<Table>().map_err(|e| e.to_string()));
+            match table {
+                Ok(table) => merge(&mut root, table),
+                Err(why) => broken.push(format!(
+                    "could not load the configuration file `{}`: {}",
+                    file.display(),
+                    why.trim_end()
+                )),
             }
         }
         Config {
             root,
             cli: Table::new(),
+            broken,
         }
+    }
+
+    /// The configuration files that were found and could not be used, as
+    /// messages. A command that depends on the configuration must not go
+    /// on as if they were not there.
+    pub fn broken(&self) -> &[String] {
+        &self.broken
     }
 
     /// Adds the values of `--config` arguments, each already read into a
@@ -72,7 +89,11 @@ impl Config {
         merge(&mut cli, std::mem::take(&mut self.cli));
         let mut root = cli.clone();
         merge(&mut root, self.root);
-        Config { root, cli }
+        Config {
+            root,
+            cli,
+            broken: self.broken,
+        }
     }
 
     /// A key of cargo's own configuration, such as `build.jobs`: the
@@ -108,6 +129,7 @@ impl Config {
         Ok(Config {
             root: text.parse::<Table>()?,
             cli: Table::new(),
+            broken: Vec::new(),
         })
     }
 
@@ -287,6 +309,7 @@ mod tests {
         let cfg = Config {
             root: near,
             cli: Table::new(),
+            broken: Vec::new(),
         };
         assert_eq!(cfg.get("ship.nice").and_then(Value::as_integer), Some(5));
         assert_eq!(cfg.get("ship.ionice").and_then(Value::as_str), Some("idle"));
