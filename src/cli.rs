@@ -122,6 +122,10 @@ pub enum Command {
     Update(UpdateArgs),
     /// A command about the dependency graph: `tree`, `metadata`, ...
     Deps(DepsCommand),
+    /// `ship add`.
+    Add(AddArgs),
+    /// `ship remove` (`rm`).
+    Remove(RemoveArgs),
     /// `ship gc`, with everything after `gc` untouched: it parses its own.
     Gc(Vec<OsString>),
     /// `ship install`, `uninstall`, `new`, `init`, `toolchain`, `component`
@@ -169,6 +173,10 @@ pub enum Subcommand {
     Update,
     /// A command about the dependency graph: `tree`, `metadata`, ...
     Deps(DepsKind),
+    /// `add`.
+    Add,
+    /// `remove`.
+    Remove,
 }
 
 impl Subcommand {
@@ -186,6 +194,8 @@ impl Subcommand {
             Subcommand::Clean => "clean",
             Subcommand::Update => "update",
             Subcommand::Deps(kind) => kind.name(),
+            Subcommand::Add => "add",
+            Subcommand::Remove => "remove",
         }
     }
 
@@ -203,6 +213,12 @@ impl Subcommand {
             Subcommand::Clean => "ship clean [OPTIONS]",
             Subcommand::Update => "ship update [OPTIONS] [SPEC]...",
             Subcommand::Deps(kind) => kind.usage(),
+            Subcommand::Add => {
+                "ship add [OPTIONS] <DEP>[@<VERSION>] ...\n       \
+                 ship add [OPTIONS] --path <PATH> ...\n       \
+                 ship add [OPTIONS] --git <URL> ..."
+            }
+            Subcommand::Remove => "ship remove [OPTIONS] <DEP_ID>...",
         }
     }
 }
@@ -473,6 +489,65 @@ pub struct UpdateArgs {
     pub ignore_rust_version: bool,
 }
 
+/// `ship add`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddArgs {
+    /// The packages to add: `name` or `name@requirement`.
+    pub crates: Vec<String>,
+    /// `-F`: the features to enable, as given (`feature` or
+    /// `crate/feature`).
+    pub features: Vec<String>,
+    /// `--no-default-features` (`Some(false)`) or `--default-features`.
+    pub default_features: Option<bool>,
+    /// `--optional` (`Some(true)`) or `--no-optional`.
+    pub optional: Option<bool>,
+    /// `--rename`: the name of the dependency in the manifest.
+    pub rename: Option<String>,
+    /// `--path`: the directory of a local package.
+    pub path: Option<PathBuf>,
+    /// `--git`: the URL of a repository.
+    pub git: Option<String>,
+    /// `--branch`.
+    pub branch: Option<String>,
+    /// `--tag`.
+    pub tag: Option<String>,
+    /// `--rev`.
+    pub rev: Option<String>,
+    /// `--dev`: add to `[dev-dependencies]`.
+    pub dev: bool,
+    /// `--build`: add to `[build-dependencies]`.
+    pub build: bool,
+    /// `--target`: add to the tables of that platform.
+    pub target: Option<String>,
+    /// `-p`: the package to change.
+    pub package: Option<String>,
+    /// `--manifest-path`.
+    pub manifest_path: Option<PathBuf>,
+    /// `-n`: do not write the manifest.
+    pub dry_run: bool,
+    /// `--ignore-rust-version`.
+    pub ignore_rust_version: bool,
+}
+
+/// `ship remove`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoveArgs {
+    /// The dependencies to remove, by their key in the manifest.
+    pub dependencies: Vec<String>,
+    /// `--dev`: remove from `[dev-dependencies]`.
+    pub dev: bool,
+    /// `--build`: remove from `[build-dependencies]`.
+    pub build: bool,
+    /// `--target`: remove from the tables of that platform.
+    pub target: Option<String>,
+    /// `-p`: the package to change.
+    pub package: Option<String>,
+    /// `--manifest-path`.
+    pub manifest_path: Option<PathBuf>,
+    /// `-n`: do not write the manifest.
+    pub dry_run: bool,
+}
+
 /// Why a command line was refused. `Display` gives cargo's message without
 /// the leading `error: ` (print it with [`crate::ui::Shell::error`]), and
 /// [`CliError::exit_code`] cargo's exit status.
@@ -712,7 +787,7 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                 Subcommand::Run => Mode::Run,
                 Subcommand::Test | Subcommand::Bench => Mode::Test,
                 Subcommand::Clippy | Subcommand::Fmt => Mode::DashDash,
-                Subcommand::Update => Mode::Specs,
+                Subcommand::Update | Subcommand::Add | Subcommand::Remove => Mode::Specs,
                 Subcommand::Deps(kind) => kind.mode(),
             };
             let usage = sub.usage();
@@ -732,11 +807,22 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                 Subcommand::Deps(kind) => {
                     return finish(global, unstable, deps::args(kind, &parsed, usage)?, cli);
                 }
+                Subcommand::Add => {
+                    return finish(global, unstable, add_args(&parsed, usage)?, cli);
+                }
+                Subcommand::Remove => {
+                    return finish(global, unstable, remove_args(&parsed, usage)?, cli);
+                }
                 _ => {}
             }
             let build = build_args(&parsed, usage)?;
             match sub {
-                Subcommand::Fmt | Subcommand::Clean | Subcommand::Update | Subcommand::Deps(_) => {
+                Subcommand::Fmt
+                | Subcommand::Clean
+                | Subcommand::Update
+                | Subcommand::Add
+                | Subcommand::Remove
+                | Subcommand::Deps(_) => {
                     unreachable!("handled above")
                 }
                 Subcommand::Clippy => {
@@ -902,6 +988,8 @@ const COMMANDS: &[CommandInfo] = {
         command("fetch", None, Build(S::Deps(D::Fetch)), "Fetch dependencies of a package from the network"),
         command("pkgid", None, Build(S::Deps(D::Pkgid)), "Print a fully qualified package specification"),
         command("locate-project", None, Build(S::Deps(D::LocateProject)), "Print the location of a Cargo.toml file"),
+        command("add", None, Build(S::Add), "Add dependencies to a Cargo.toml manifest file"),
+        command("remove", Some("rm"), Build(S::Remove), "Remove dependencies from a Cargo.toml manifest file"),
         command("gc", None, Gc, "Remove old build artifacts"),
         command("install", None, T(Tool::Install), "Install a Rust binary"),
         command("uninstall", None, T(Tool::Uninstall), "Remove a Rust binary"),
@@ -912,7 +1000,6 @@ const COMMANDS: &[CommandInfo] = {
         command("target", None, T(Tool::Target), "List, add or remove the standard libraries of a toolchain"),
         command("help", None, Help, "Displays help for a ship command"),
         command("version", None, Version, "Show version information"),
-        command("add", None, NotYet, "Add dependencies to a Cargo.toml manifest file"),
         command("config", None, NotYet, "Inspect configuration values"),
         command("fix", None, NotYet, "Automatically fix lint warnings reported by rustc"),
         command("info", None, NotYet, "Display information about a package"),
@@ -923,7 +1010,6 @@ const COMMANDS: &[CommandInfo] = {
         command("package", None, NotYet, "Assemble the local package into a tarball"),
         command("publish", None, NotYet, "Upload a package to the registry"),
         command("read-manifest", None, NotYet, "Print a Cargo.toml manifest as JSON"),
-        command("remove", Some("rm"), NotYet, "Remove dependencies from a Cargo.toml manifest file"),
         command("report", None, NotYet, "Generate and display various kinds of reports"),
         command("rustc", None, NotYet, "Compile a package, and pass extra options to the compiler"),
         command("rustdoc", None, NotYet, "Build a package's documentation, using specified custom flags"),
@@ -1084,6 +1170,12 @@ enum Id {
     FilterPlatform,
     FormatVersion,
     LocateFormat,
+    DefaultFeatures,
+    Optional,
+    NoOptional,
+    Rename,
+    Dev,
+    BuildDep,
 }
 
 /// What follows an option.
@@ -1110,16 +1202,20 @@ enum Heading {
     Feature,
     Compilation,
     Manifest,
+    Source,
+    Section,
 }
 
 impl Heading {
-    const ALL: [Heading; 6] = [
+    const ALL: [Heading; 8] = [
         Heading::Options,
         Heading::Package,
         Heading::Target,
         Heading::Feature,
         Heading::Compilation,
         Heading::Manifest,
+        Heading::Source,
+        Heading::Section,
     ];
 
     fn title(self) -> &'static str {
@@ -1130,6 +1226,8 @@ impl Heading {
             Heading::Feature => "Feature Selection",
             Heading::Compilation => "Compilation Options",
             Heading::Manifest => "Manifest Options",
+            Heading::Source => "Source",
+            Heading::Section => "Section",
         }
     }
 }
@@ -1343,6 +1441,8 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         Clean => return clean_options(),
         Update => return update_options(),
         Subcommand::Deps(kind) => return deps::options(kind),
+        Subcommand::Add => return add_options(),
+        Subcommand::Remove => return remove_options(),
         _ => {}
     }
     // `clippy` has the options of `check`, and two of its own.
@@ -1865,6 +1965,141 @@ fn update_options() -> Vec<Opt> {
         .under(Heading::Manifest),
     );
     opts.extend(lock_options(Heading::Manifest));
+    opts
+}
+
+/// `--dev`, `--build` and `--target` of `ship add` and `ship remove`.
+fn section_options(dev: &'static str, build: &'static str, target: &'static str) -> Vec<Opt> {
+    vec![
+        Opt::new(Id::Dev, None, "dev", dev).under(Heading::Section),
+        Opt::new(Id::BuildDep, None, "build", build).under(Heading::Section),
+        Opt::new(Id::Target, None, "target", target)
+            .value("TARGET")
+            .under(Heading::Section),
+    ]
+}
+
+/// The options of `ship add`.
+fn add_options() -> Vec<Opt> {
+    let mut opts = vec![
+        Opt::new(
+            Id::NoDefaultFeatures,
+            None,
+            "no-default-features",
+            "Disable the default features",
+        ),
+        Opt::new(
+            Id::DefaultFeatures,
+            None,
+            "default-features",
+            "Re-enable the default features",
+        ),
+        Opt::new(
+            Id::Features,
+            Some('F'),
+            "features",
+            "Space or comma separated list of features to activate",
+        )
+        .value("FEATURES")
+        .multiple(),
+        Opt::new(
+            Id::Optional,
+            None,
+            "optional",
+            "Mark the dependency as optional",
+        ),
+        Opt::new(
+            Id::NoOptional,
+            None,
+            "no-optional",
+            "Mark the dependency as required",
+        ),
+        Opt::new(Id::Rename, None, "rename", "Rename the dependency").value("NAME"),
+        Opt::new(
+            Id::DryRun,
+            Some('n'),
+            "dry-run",
+            "Don't actually write the manifest",
+        ),
+    ];
+    opts.extend(common_options("Do not print ship log messages"));
+    opts.push(package_option("Package to modify"));
+    opts.push(manifest_path_option(Heading::Manifest));
+    opts.push(
+        Opt::new(
+            Id::IgnoreRustVersion,
+            None,
+            "ignore-rust-version",
+            "Ignore `rust-version` specification in packages",
+        )
+        .under(Heading::Manifest),
+    );
+    opts.extend(lock_options(Heading::Manifest));
+    opts.extend([
+        Opt::new(
+            Id::Path,
+            None,
+            "path",
+            "Filesystem path to local crate to add",
+        )
+        .value("PATH")
+        .under(Heading::Source),
+        Opt::new(Id::Git, None, "git", "Git repository location")
+            .value("URI")
+            .under(Heading::Source),
+        Opt::new(
+            Id::Branch,
+            None,
+            "branch",
+            "Git branch to download the crate from",
+        )
+        .value("BRANCH")
+        .under(Heading::Source),
+        Opt::new(Id::Tag, None, "tag", "Git tag to download the crate from")
+            .value("TAG")
+            .under(Heading::Source),
+        Opt::new(
+            Id::Rev,
+            None,
+            "rev",
+            "Git reference to download the crate from",
+        )
+        .value("REV")
+        .under(Heading::Source),
+        Opt::new(
+            Id::Registry,
+            None,
+            "registry",
+            format!("Package registry for this dependency{NOT_YET}"),
+        )
+        .value("NAME")
+        .under(Heading::Source),
+    ]);
+    opts.extend(section_options(
+        "Add as development dependency",
+        "Add as build dependency",
+        "Add as dependency to the given target platform",
+    ));
+    opts
+}
+
+/// The options of `ship remove`.
+fn remove_options() -> Vec<Opt> {
+    let mut opts = vec![Opt::new(
+        Id::DryRun,
+        Some('n'),
+        "dry-run",
+        "Don't actually write the manifest",
+    )];
+    opts.extend(common_options("Do not print ship log messages"));
+    opts.push(package_option("Package to remove from"));
+    opts.push(manifest_path_option(Heading::Manifest));
+    opts.extend(lock_options(Heading::Manifest));
+    opts.extend(section_options(
+        "Remove from dev-dependencies",
+        "Remove from build-dependencies",
+        "Remove from target-dependencies",
+    ));
     opts
 }
 
@@ -2444,6 +2679,135 @@ fn update_args(parsed: &Parsed, usage: &'static str) -> Result<Command, CliError
     }))
 }
 
+/// Two options of which only one may be given.
+fn exclusive(
+    parsed: &Parsed,
+    opts: &[Opt],
+    a: Id,
+    b: Id,
+    usage: &'static str,
+) -> Result<(), CliError> {
+    if parsed.has(a) && parsed.has(b) {
+        let shown = |id: Id| {
+            opts.iter()
+                .find(|o| o.id == id)
+                .map(Opt::shown)
+                .unwrap_or_default()
+        };
+        return Err(CliError::Conflict {
+            option: shown(a),
+            other: shown(b),
+            usage,
+        });
+    }
+    Ok(())
+}
+
+/// The one `-p` of `ship add` and `ship remove`.
+fn one_package(parsed: &Parsed, usage: &'static str) -> Result<Option<String>, CliError> {
+    let mut packages = package_specs(parsed, usage)?;
+    if packages.len() > 1 {
+        return Err(CliError::Repeated {
+            option: "--package [<SPEC>]".into(),
+            usage,
+        });
+    }
+    Ok(packages.pop())
+}
+
+/// What `ship add` was given.
+fn add_args(parsed: &Parsed, usage: &'static str) -> Result<Command, CliError> {
+    if parsed.has(Id::Registry) {
+        return Err(CliError::Unsupported("add --registry".into()));
+    }
+    let opts = add_options();
+    for (a, b) in [
+        (Id::Dev, Id::BuildDep),
+        (Id::Dev, Id::Optional),
+        (Id::Dev, Id::NoOptional),
+        (Id::Optional, Id::NoOptional),
+        (Id::DefaultFeatures, Id::NoDefaultFeatures),
+        (Id::Path, Id::Git),
+        (Id::Branch, Id::Tag),
+        (Id::Branch, Id::Rev),
+        (Id::Tag, Id::Rev),
+    ] {
+        exclusive(parsed, &opts, a, b, usage)?;
+    }
+    for id in [Id::Branch, Id::Tag, Id::Rev] {
+        if parsed.has(id) && !parsed.has(Id::Git) {
+            return Err(CliError::Invalid(format!(
+                "the following required arguments were not provided:\n  --git <URI>\n\n\
+                 Usage: {usage}\n\nFor more information, try '--help'."
+            )));
+        }
+    }
+    let mut crates = Vec::new();
+    for spec in &parsed.positionals {
+        crates.push(utf8(spec, usage)?);
+    }
+    if crates.is_empty() && !parsed.has(Id::Path) && !parsed.has(Id::Git) {
+        return Err(CliError::Invalid(format!(
+            "the following required arguments were not provided:\n  <DEP_ID>...\n\n\
+             Usage: {usage}\n\nFor more information, try '--help'."
+        )));
+    }
+    let flag = |yes: Id, no: Id| match (parsed.has(yes), parsed.has(no)) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
+    };
+    Ok(Command::Add(AddArgs {
+        crates,
+        features: parsed
+            .strings(Id::Features, usage)?
+            .iter()
+            .flat_map(|list| list.split(|c: char| c == ',' || c.is_whitespace()))
+            .filter(|feature| !feature.is_empty())
+            .map(str::to_string)
+            .collect(),
+        default_features: flag(Id::DefaultFeatures, Id::NoDefaultFeatures),
+        optional: flag(Id::Optional, Id::NoOptional),
+        rename: parsed.string(Id::Rename, usage)?,
+        path: parsed.os(Id::Path).map(PathBuf::from),
+        git: parsed.string(Id::Git, usage)?,
+        branch: parsed.string(Id::Branch, usage)?,
+        tag: parsed.string(Id::Tag, usage)?,
+        rev: parsed.string(Id::Rev, usage)?,
+        dev: parsed.has(Id::Dev),
+        build: parsed.has(Id::BuildDep),
+        target: parsed.string(Id::Target, usage)?,
+        package: one_package(parsed, usage)?,
+        manifest_path: parsed.os(Id::ManifestPath).map(PathBuf::from),
+        dry_run: parsed.has(Id::DryRun),
+        ignore_rust_version: parsed.has(Id::IgnoreRustVersion),
+    }))
+}
+
+/// What `ship remove` was given.
+fn remove_args(parsed: &Parsed, usage: &'static str) -> Result<Command, CliError> {
+    exclusive(parsed, &remove_options(), Id::Dev, Id::BuildDep, usage)?;
+    let mut dependencies = Vec::new();
+    for name in &parsed.positionals {
+        dependencies.push(utf8(name, usage)?);
+    }
+    if dependencies.is_empty() {
+        return Err(CliError::Invalid(format!(
+            "the following required arguments were not provided:\n  <DEP_ID>...\n\n\
+             Usage: {usage}\n\nFor more information, try '--help'."
+        )));
+    }
+    Ok(Command::Remove(RemoveArgs {
+        dependencies,
+        dev: parsed.has(Id::Dev),
+        build: parsed.has(Id::BuildDep),
+        target: parsed.string(Id::Target, usage)?,
+        package: one_package(parsed, usage)?,
+        manifest_path: parsed.os(Id::ManifestPath).map(PathBuf::from),
+        dry_run: parsed.has(Id::DryRun),
+    }))
+}
+
 /// What `ship fmt` was given.
 fn fmt_args(parsed: &Parsed, usage: &'static str) -> Result<Command, CliError> {
     if parsed.has(Id::MessageFormat) {
@@ -2628,6 +2992,12 @@ fn command_help(sub: Subcommand) -> String {
         }
         Subcommand::Update => text.push_str("\nArguments:\n  [SPEC]...  Package to update\n"),
         Subcommand::Deps(kind) => text.push_str(kind.arguments()),
+        Subcommand::Add => text.push_str(
+            "\nArguments:\n  [DEP_ID]...  Reference to a package to add as a dependency\n",
+        ),
+        Subcommand::Remove => {
+            text.push_str("\nArguments:\n  <DEP_ID>...  Dependencies to be removed\n")
+        }
     }
     let opts = options(sub);
     for heading in Heading::ALL {
@@ -3575,13 +3945,7 @@ mod tests {
 
     #[test]
     fn cargo_commands_not_written_yet() {
-        for (given, name) in [
-            ("fix", "fix"),
-            ("rm", "remove"),
-            ("add", "add"),
-            ("publish", "publish"),
-            ("rm", "remove"),
-        ] {
+        for (given, name) in [("fix", "fix"), ("publish", "publish")] {
             assert_eq!(
                 cli(&[given, "--whatever", "x"]).command,
                 Command::Unsupported(name.into())
@@ -3880,7 +4244,7 @@ Manifest Options:
         for line in [
             "    update             Update dependencies as recorded in the local lock file\n",
             "    generate-lockfile  Generate the lockfile for a package\n",
-            "    gc                 Remove old build artifacts\n\nNot supported yet:\n",
+            "    gc                 Remove old build artifacts\n",
         ] {
             assert!(text.contains(line), "{text}");
         }
@@ -3894,7 +4258,7 @@ Manifest Options:
     #[test]
     fn list_names_every_command() {
         let text = list();
-        assert!(text.starts_with("Commands:\n    add                  Add dependencies to a Cargo.toml manifest file (not supported yet)\n    b                    alias: build\n    bench                Execute all benchmarks of a local package\n"));
+        assert!(text.starts_with("Commands:\n    add                  Add dependencies to a Cargo.toml manifest file\n    b                    alias: build\n    bench                Execute all benchmarks of a local package\n"));
         assert!(text.contains(
             "\n    build                Compile a local package and all of its dependencies\n"
         ));
@@ -3903,6 +4267,83 @@ Manifest Options:
         for info in COMMANDS {
             assert!(text.contains(&format!("\n    {:<20} ", info.name)));
         }
+    }
+
+    #[test]
+    fn add_and_remove_arguments() {
+        let Command::Add(args) = cli(&[
+            "add",
+            "serde@1",
+            "-F",
+            "derive rc,std",
+            "--no-default-features",
+            "--optional",
+            "--rename",
+            "ser",
+            "--target",
+            "cfg(unix)",
+            "-p",
+            "member",
+            "-n",
+            "itoa",
+        ])
+        .command
+        else {
+            panic!("not an add");
+        };
+        assert_eq!(args.crates, ["serde@1", "itoa"]);
+        assert_eq!(args.features, ["derive", "rc", "std"]);
+        assert_eq!(args.default_features, Some(false));
+        assert_eq!(args.optional, Some(true));
+        assert_eq!(args.rename.as_deref(), Some("ser"));
+        assert_eq!(args.target.as_deref(), Some("cfg(unix)"));
+        assert_eq!(args.package.as_deref(), Some("member"));
+        assert!(args.dry_run && !args.dev && !args.build);
+        let Command::Add(args) =
+            cli(&["add", "--git", "https://h/r", "--tag", "v1", "--dev"]).command
+        else {
+            panic!("not an add");
+        };
+        assert!(args.crates.is_empty() && args.dev);
+        assert_eq!(args.tag.as_deref(), Some("v1"));
+        assert!(err(&["add", "x", "--dev", "--optional"]).to_string().starts_with(
+            "the argument '--dev' cannot be used with '--optional'\n\nUsage: ship add [OPTIONS] \
+             <DEP>[@<VERSION>] ...\n"
+        ));
+        assert!(
+            err(&["add", "x", "--path", "p", "--git", "u"])
+                .to_string()
+                .contains("cannot be used with")
+        );
+        assert!(
+            err(&["add", "x", "--branch", "b"])
+                .to_string()
+                .contains("--git <URI>")
+        );
+        assert!(err(&["add"]).to_string().contains("<DEP_ID>..."));
+        assert_eq!(
+            err(&["add", "x", "--registry", "r"]).to_string(),
+            "`add --registry` is not supported yet"
+        );
+        assert_eq!(
+            cli(&["rm", "a", "b", "--build", "--target", "t", "-n"]).command,
+            Command::Remove(RemoveArgs {
+                dependencies: vec!["a".into(), "b".into()],
+                build: true,
+                target: Some("t".into()),
+                dry_run: true,
+                ..RemoveArgs::default()
+            })
+        );
+        assert!(err(&["remove"]).to_string().contains("<DEP_ID>..."));
+        assert!(
+            err(&["remove", "a", "--dev", "--build"])
+                .to_string()
+                .contains("cannot be used with")
+        );
+        let text = help(HelpTopic::Command(Subcommand::Add));
+        assert!(text.contains("\nSource:\n      --path <PATH>"));
+        assert!(text.contains("\nSection:\n      --dev "));
     }
 
     #[test]

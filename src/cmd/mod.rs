@@ -9,6 +9,7 @@
 //! - `clean`, `update` and `fmt` are [`clean`], [`update`] and [`fmt`];
 //! - `tree`, `metadata`, `generate-lockfile`, `fetch`, `pkgid` and
 //!   `locate-project`, which only need the resolved graph, are [`deps`]'s;
+//! - `add` and `remove` are [`add`], which edits manifests in place;
 //! - `gc` is [`crate::gc`]'s;
 //! - `install` and `uninstall` are [`install`], `new` and `init` are
 //!   [`new`], and `toolchain`, `component` and `target` are [`toolchains`],
@@ -26,6 +27,7 @@
 //! that could not be read, and the status of the program for `ship run`.
 //! A build that was interrupted ends with 128 plus the signal's number.
 
+mod add;
 mod clean;
 mod clippy;
 mod compile;
@@ -42,6 +44,7 @@ mod select;
 mod spec;
 mod test;
 // (`toolchain` is the crate's, used here.)
+mod tomledit;
 #[path = "toolchain.rs"]
 mod toolchains;
 mod tree;
@@ -136,6 +139,8 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Clean(args) => clean::clean(&mut session, &args),
         Command::Update(args) => update::update(&mut session, &args),
         Command::Deps(command) => deps::run(&mut session, command),
+        Command::Add(args) => add::add(&mut session, &args),
+        Command::Remove(args) => add::remove(&mut session, &args),
         Command::Bench(args) => test::bench(&mut session, &args),
         Command::Clippy(args) => clippy::clippy(&mut session, &args),
         Command::Doc(args) => doc::doc(&mut session, &args),
