@@ -866,7 +866,7 @@ fn legacy_section_names() {
 }
 
 #[test]
-fn git_and_other_registries_are_modelled_and_flagged() {
+fn git_is_modelled_and_other_registries_are_flagged() {
     let p = package(
         "unsupported-deps",
         r#"
@@ -914,8 +914,6 @@ art = { version = "1", artifact = "bin" }
         .map(|u| (u.key.clone(), u.what.clone()))
         .collect();
     for (key, what) in [
-        ("dependencies.g1.git", "git dependencies"),
-        ("dependencies.g4.git", "git dependencies"),
         (
             "dependencies.alt.registry",
             "registries other than crates.io",
@@ -931,7 +929,8 @@ art = { version = "1", artifact = "bin" }
             "{key} not in {found:?}"
         );
     }
-    assert_eq!(found.len(), 7);
+    // Git dependencies are not among them.
+    assert_eq!(found.len(), 3);
     let shown = p.unsupported[0].to_string();
     assert!(
         shown.contains("Cargo.toml") && shown.contains("are not supported yet"),

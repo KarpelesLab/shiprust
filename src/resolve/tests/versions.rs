@@ -669,13 +669,14 @@ fn two_local_packages_cannot_share_a_lock_entry() {
 
 #[test]
 fn says_what_is_not_supported() {
+    // Git dependencies are supported, by sources that were given a cache.
     let mut world = World::with_root(
         "unsupported-git",
         "a = { git = \"https://example.com/a.git\", branch = \"main\" }",
     );
     let error = world.err();
     assert!(
-        error.contains("`dependencies.a.git`: git dependencies are not supported yet"),
+        error.contains("was not given git sources") && error.contains("https://example.com/a.git"),
         "{error}"
     );
 
@@ -717,7 +718,7 @@ fn says_what_is_not_supported() {
         &manifest(
             "b",
             "0.1.0",
-            "[dev-dependencies]\nc = { git = \"https://example.com/c.git\" }\n",
+            "[dev-dependencies]\nc = { version = \"1\", registry = \"mine\" }\n",
         ),
     );
     world.start = "a".to_string();
@@ -727,13 +728,15 @@ fn says_what_is_not_supported() {
         &manifest(
             "b",
             "0.1.0",
-            "[dependencies]\nc = { git = \"https://example.com/c.git\" }\n",
+            "[dependencies]\nc = { version = \"1\", registry = \"mine\" }\n",
         ),
     );
     world.lock = None;
     let error = world.err();
     assert!(
-        error.contains("`dependencies.c.git`: git dependencies are not supported yet"),
+        error.contains(
+            "`dependencies.c.registry`: registries other than crates.io are not supported yet"
+        ),
         "{error}"
     );
 }

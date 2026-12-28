@@ -5,15 +5,19 @@
 //! exist ([`Source::query`], in batches), what a version already chosen
 //! looks like without asking anyone ([`Source::cached`]), and where its
 //! code is ([`Source::download`]). [`RegistrySource`] does this for
-//! crates.io; a git source would be one more implementation.
+//! crates.io, and `git_source` for git repositories.
 //!
 //! [`Sources`] holds the providers of one resolution, keyed by their
-//! `SourceId`, together with the local packages (workspace members and
+//! `SourceId` (those of git repositories are made as dependencies name
+//! them, once [`Sources::enable_git`] was called), together with the local
+//! packages (workspace members and
 //! path dependencies), which need no provider: a directory holds one
 //! package.
 
 use super::ResolveError;
+use super::git_source::{GitSources, same_source};
 use super::summary::{Location, Summary};
+use crate::git;
 use crate::lock::{PackageId, SourceId};
 use crate::manifest;
 use crate::registry::{self, CrateRef, Lookup, Progress, Registry};
@@ -191,6 +195,8 @@ pub struct Sources<'a> {
     /// The local packages loaded so far, by directory; an error is kept so
     /// that it is reported, once, when the package is needed.
     locals: HashMap<PathBuf, Result<Local, ResolveError>>,
+    /// The git repositories, when git dependencies can be resolved.
+    git: Option<GitSources>,
 }
 
 impl<'a> Sources<'a> {
@@ -199,14 +205,40 @@ impl<'a> Sources<'a> {
         Sources {
             remotes: Vec::new(),
             locals: HashMap::new(),
+            git: None,
         }
     }
 
-    /// The providers of a normal build: crates.io through `registry`.
+    /// The providers of a normal build: crates.io through `registry`, and
+    /// git repositories through ship's git cache, offline when the
+    /// registry is.
     pub fn with_registry(registry: &'a Registry) -> Sources<'a> {
         let mut sources = Sources::new();
         sources.add(Box::new(RegistrySource::new(registry)));
+        let options = git::Options {
+            offline: registry.options().offline,
+            quiet: false,
+        };
+        sources.enable_git(None, options);
         sources
+    }
+
+    /// Lets git dependencies resolve: repositories are fetched into and
+    /// checked out from `cache`, or ship's own ([`git::Cache::open`], which
+    /// is only opened if a git dependency is met) for `None`.
+    /// [`git::Options::offline`] is `--offline` for them.
+    pub fn enable_git(&mut self, cache: Option<git::Cache>, options: git::Options) {
+        self.git = Some(GitSources::new(cache, options));
+    }
+
+    /// Tells the git source `id` names to use the commit `id` is locked
+    /// at: what a lock file records.
+    pub(super) fn pin(&mut self, id: &SourceId) {
+        if id.is_git()
+            && let Some(git) = &mut self.git
+        {
+            git.pin(id);
+        }
     }
 
     /// Adds a provider. The one added last wins for its [`SourceId`].
@@ -215,11 +247,16 @@ impl<'a> Sources<'a> {
         self.remotes.push(source);
     }
 
+    /// The provider for `id`; the locked commit of a git source plays no
+    /// part.
     fn remote(&mut self, id: &SourceId) -> Option<&mut (dyn Source + 'a)> {
-        self.remotes
-            .iter_mut()
-            .find(|s| s.id() == id)
-            .map(|s| &mut **s)
+        if let Some(index) = self.remotes.iter().position(|s| same_source(s.id(), id)) {
+            return Some(&mut *self.remotes[index]);
+        }
+        match &mut self.git {
+            Some(git) if id.is_git() => Some(git.source(id)),
+            _ => None,
+        }
     }
 
     /// Registers a local package that is already loaded (a workspace
@@ -385,13 +422,16 @@ fn make_local(package: manifest::Package) -> Result<Local, ResolveError> {
 
 /// The error for a package of a source nothing provides.
 fn no_provider(id: &SourceId, name: &str) -> ResolveError {
-    let what = if id.is_git() {
-        "git dependencies"
-    } else {
-        "registries other than crates.io"
-    };
+    if id.is_git() {
+        // `Sources::enable_git` was not called.
+        return ResolveError::Unsupported(format!(
+            "package `{name}` comes from the git repository {}, and this resolution was not \
+             given git sources",
+            id.url
+        ));
+    }
     ResolveError::Unsupported(format!(
-        "package `{name}` comes from {}: {what} are not supported yet",
+        "package `{name}` comes from {}: registries other than crates.io are not supported yet",
         id.url
     ))
 }

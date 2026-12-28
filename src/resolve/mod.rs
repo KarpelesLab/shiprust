@@ -7,7 +7,7 @@
 //!    lock file itself). From a loaded [`Workspace`], the text of its
 //!    `Cargo.lock` if there is one, and the [`Sources`] to ask for
 //!    packages, this gives a [`Resolve`]: every package of the graph
-//!    (workspace members, path dependencies, registry packages) with its
+//!    (workspace members, path dependencies, registry and git packages) with its
 //!    exact version, its checksum and the packages each of its
 //!    dependencies resolved to, and the [`Lockfile`] that records it. The
 //!    graph covers all features of the members, all platforms, and the
@@ -59,15 +59,23 @@
 //! `rust-version` (or the toolchain) satisfies are preferred
 //! ([`RustVersionPolicy`]).
 //!
+//! # Git dependencies
+//!
+//! A dependency on a git repository resolves to a package of one commit of
+//! it, which the lock file records (`git+URL?branch=b#commit`); with a lock
+//! file that commit is used and the repository is not asked. The
+//! `git_source` module has the rules. Git packages are like registry ones
+//! for what follows: not members, their manifests in a [`PackageSet`]
+//! whose `dir` is the directory of the package in the checkout.
+//!
 //! # Not supported yet
 //!
-//! Git dependencies, registries other than crates.io, `[patch]` and
-//! `[replace]`: each is a [`ResolveError::Unsupported`] naming the
-//! dependency or the manifest key. A git source would be one more
-//! [`Source`] registered with [`Sources::add`].
+//! Registries other than crates.io, `[patch]` and `[replace]`: each is a
+//! [`ResolveError::Unsupported`] naming the dependency or the manifest key.
 
 mod error;
 mod features;
+mod git_source;
 mod source;
 mod summary;
 mod version;
@@ -579,7 +587,12 @@ fn previous_locks(
                 continue;
             }
             for package in &lock.packages {
-                if package.source.as_ref() == dep.location.source_id() {
+                let same = match (&package.source, dep.location.source_id()) {
+                    (Some(a), Some(b)) => git_source::same_source(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if same {
                     unpin(package.id(), &mut avoid);
                 }
             }
@@ -594,9 +607,11 @@ fn previous_locks(
             continue;
         }
         if let Some(source) = &id.source {
+            // A git repository stays at the commit it is locked at.
+            sources.pin(source);
             locks
                 .by_name
-                .entry((source.clone(), id.name.clone()))
+                .entry((source.without_precise(), id.name.clone()))
                 .or_default()
                 .push(id.clone());
         }
@@ -813,7 +828,8 @@ pub struct PackageSet {
 
 impl PackageSet {
     /// The manifest of `id`: for a registry package, the `Cargo.toml` of
-    /// its unpacked crate, whose `dir` is where its code is.
+    /// its unpacked crate, whose `dir` is where its code is; for a git
+    /// package, the one in the checkout of its commit.
     pub fn get(&self, id: &PackageId) -> Option<&Arc<manifest::Package>> {
         self.packages.get(id)
     }

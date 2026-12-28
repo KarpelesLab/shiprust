@@ -45,7 +45,7 @@ pub enum DepSource {
     },
     /// `path = "..."`: the absolute, normalized directory of the package.
     Path(PathBuf),
-    /// `git = "url"`; reported as [`Unsupported`](super::Unsupported).
+    /// `git = "url"`: a package of a git repository.
     Git {
         /// The repository.
         url: String,
@@ -366,7 +366,6 @@ fn parse(
     }
 
     dep.source = if let Some(url) = git {
-        diag.unsupported(tbl.key("git"), "git dependencies");
         let reference = match refs.pop() {
             Some(("branch", value)) => GitRef::Branch(value),
             Some(("tag", value)) => GitRef::Tag(value),

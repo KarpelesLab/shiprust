@@ -112,7 +112,7 @@ mod remote;
 mod search;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use crate::lock::GitReference;
 // Nothing uses the re-exports until the engine is joined; drop this then.

@@ -1,6 +1,8 @@
 //! Tests of the git cache, on repositories made here with `puregit`: read
 //! directly (`file://`), served in-process by `puregit`'s server (the smart
 //! protocol without a socket), and served over HTTP on the loopback.
+//!
+//! The resolver's tests make their repositories with [`Origin`] too.
 
 use super::remote::{Remote, Reply, parse_response};
 use super::*;
@@ -98,7 +100,7 @@ pub(crate) fn file_url(path: &Path) -> String {
 }
 
 /// What a path of a tree to build holds.
-enum Item<'a> {
+pub(crate) enum Item<'a> {
     File(&'a str),
     Exec(&'a str),
     Link(&'a str),
@@ -107,13 +109,13 @@ enum Item<'a> {
 use Item::{Exec, File as Plain, Link, Submodule};
 
 /// A repository to fetch from.
-struct Origin {
+pub(crate) struct Origin {
     repo: Repository,
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 impl Origin {
-    fn new(dir: PathBuf) -> Origin {
+    pub(crate) fn new(dir: PathBuf) -> Origin {
         fs::create_dir_all(&dir).unwrap();
         Origin {
             repo: Repository::init(&dir).unwrap(),
@@ -121,7 +123,8 @@ impl Origin {
         }
     }
 
-    fn url(&self) -> String {
+    /// The `file://` URL of the repository.
+    pub(crate) fn url(&self) -> String {
         file_url(&self.dir)
     }
 
@@ -217,11 +220,14 @@ impl Origin {
             .unwrap()
     }
 
-    fn commit(&self, files: &[(&str, Item<'_>)], parents: &[ObjectId]) -> ObjectId {
+    /// Writes a commit holding `files` and returns its id; no reference is
+    /// moved.
+    pub(crate) fn commit(&self, files: &[(&str, Item<'_>)], parents: &[ObjectId]) -> ObjectId {
         self.commit_tree(self.tree(files), parents)
     }
 
-    fn set(&self, name: &str, id: ObjectId) {
+    /// Points the reference `name` (`refs/heads/main`) at `id`.
+    pub(crate) fn set(&self, name: &str, id: ObjectId) {
         self.repo
             .refs()
             .update(name, &Reference::Direct(id))
@@ -229,7 +235,7 @@ impl Origin {
     }
 
     /// An annotated tag of `commit`; returns the id of the tag object.
-    fn annotate(&self, name: &str, commit: ObjectId) -> ObjectId {
+    pub(crate) fn annotate(&self, name: &str, commit: ObjectId) -> ObjectId {
         let tag = Tag {
             object: commit,
             object_type: ObjectType::Commit,

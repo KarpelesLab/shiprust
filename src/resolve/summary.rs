@@ -21,7 +21,8 @@ pub enum Location {
     /// The directory of a local package: a workspace member or a `path`
     /// dependency. A lock file writes such a package without a source.
     Path(PathBuf),
-    /// A source that is not on disk: a registry (later, a git repository).
+    /// A source that is not on disk: a registry, or a git repository and
+    /// what is followed in it (without a locked commit).
     Remote(SourceId),
 }
 
@@ -137,8 +138,8 @@ pub struct Dep {
     pub default_features: bool,
     /// Whether a feature must enable it.
     pub optional: bool,
-    /// What makes this dependency unusable for now (`git dependencies`),
-    /// if anything: resolving fails when it is needed.
+    /// What makes this dependency unusable for now (`registries other than
+    /// crates.io`), if anything: resolving fails when it is needed.
     pub unsupported: Option<String>,
 }
 
@@ -285,10 +286,8 @@ impl Summary {
                         GitRef::Tag(name) => GitReference::Tag(name.clone()),
                         GitRef::Rev(name) => GitReference::Rev(name.clone()),
                     };
-                    (
-                        Location::Remote(SourceId::git(url.clone(), reference, None)),
-                        Some("git dependencies".to_string()),
-                    )
+                    let id = super::git_source::source_id(url, reference);
+                    (Location::Remote(id), None)
                 }
             };
             deps.push(Dep {

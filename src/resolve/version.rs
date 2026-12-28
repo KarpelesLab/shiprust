@@ -49,8 +49,8 @@ type Lid = u32;
 pub(super) struct Locks {
     /// The dependencies of each package that keeps its lock.
     pub deps: HashMap<PackageId, Vec<PackageId>>,
-    /// The packages that keep their lock, by source and name, lowest
-    /// version first.
+    /// The packages that keep their lock, by source (without a locked
+    /// commit) and name, lowest version first.
     pub by_name: HashMap<(SourceId, String), Vec<PackageId>>,
     /// Every package of the previous lock file with its checksum: these
     /// are preferred over other versions, and may be yanked.
@@ -62,7 +62,10 @@ impl Locks {
     fn locked(&self, parent: &Summary, dep: &Dep) -> Option<&PackageId> {
         let source = dep.location.source_id()?;
         let matches = |id: &&PackageId| {
-            id.name == dep.package && id.source.as_ref() == Some(source) && dep.matches(&id.version)
+            let same = |s: &SourceId| super::git_source::same_source(s, source);
+            id.name == dep.package
+                && id.source.as_ref().is_some_and(same)
+                && dep.matches(&id.version)
         };
         // What this very package was locked with, else any locked package
         // that fits: a dependency that is new to its package still uses a

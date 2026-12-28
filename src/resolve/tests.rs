@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 mod features;
+mod git;
 mod locks;
 mod random;
 mod real;

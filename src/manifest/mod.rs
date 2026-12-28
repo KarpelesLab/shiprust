@@ -32,8 +32,8 @@
 //! - A [`Warning`] is what cargo would print and carry on, such as
 //!   `unused manifest key: package.foo`.
 //! - An [`Unsupported`] finding is something the manifest asks for that is
-//!   read and modelled but that the engine cannot honour yet (git
-//!   dependencies, `[patch]`, other registries, ...). A caller must turn
+//!   read and modelled but that the engine cannot honour yet
+//!   (`[patch]`, other registries, ...). A caller must turn
 //!   these into an error rather than build something else than what was
 //!   asked; see [`Workspace::unsupported`] and [`Package::unsupported`].
 
@@ -119,7 +119,7 @@ pub struct Unsupported {
     pub file: PathBuf,
     /// The dotted key asking for it.
     pub key: String,
-    /// What is asked for, as a noun phrase: `git dependencies`.
+    /// What is asked for, as a noun phrase: `artifact dependencies`.
     pub what: String,
 }
 
