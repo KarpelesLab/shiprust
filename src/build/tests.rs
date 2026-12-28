@@ -998,10 +998,13 @@ impl Running {
             .lines()
             .find(|line| line.contains(&format!("`rustc --crate-name {krate} ")))
             .unwrap_or_else(|| panic!("no compiler run of {krate} in {text}"));
-        let flag = format!("--extern {dep}=");
-        let at = line.find(&flag).unwrap_or_else(|| panic!("{line}"));
+        // An argument with a backslash in it is shown in quotes.
+        let (at, flag) = [format!("--extern {dep}="), format!("--extern '{dep}=")]
+            .into_iter()
+            .find_map(|flag| Some((line.find(&flag)?, flag)))
+            .unwrap_or_else(|| panic!("{line}"));
         let rest = &line[at + flag.len()..];
-        rest.split([' ', '`']).next().unwrap().to_string()
+        rest.split([' ', '`', '\'']).next().unwrap().to_string()
     }
 }
 

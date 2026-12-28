@@ -123,8 +123,11 @@
 //!   the usual one.
 //! - `-C incremental=` points into the unit's directory.
 //! - Cargo 1.101 passes `--json=...,unused-externs-silent` and
-//!   `--force-warn=unused_crate_dependencies` to find unused dependencies;
-//!   that check is not done.
+//!   `--force-warn=unused_crate_dependencies` to every compiler, which
+//!   then names the `--extern` crates it did not use
+//!   (`{"$message_type":"unused_extern",...}`). Cargo gathers the answers
+//!   of all the targets of a package and, on the stable channel, shows
+//!   nothing; neither flag is passed here and nothing is reported.
 //! - `lto = true` is passed as `-C lto=fat`, which is the same thing.
 //! - `CARGO_TRIM_PATHS_*` (an unstable feature's) are not set for build
 //!   scripts.
