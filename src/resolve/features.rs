@@ -149,6 +149,9 @@ pub struct ActiveDep {
     /// Which table declares it. A `Build` dependency is for the build
     /// script alone; a `Dev` one for tests, examples and benchmarks.
     pub kind: DepKind,
+    /// The declaration: its index in the [`super::Summary::deps`] of the
+    /// dependent.
+    pub decl: usize,
 }
 
 /// A package as it takes part in the build, in one context.
@@ -214,13 +217,42 @@ pub fn resolve_features(
     info: &dyn PackageInfo,
     request: &FeatureRequest<'_>,
 ) -> Result<Activation, ResolveError> {
-    let v1 = resolve.resolver() == Resolver::V1;
+    resolve_with(
+        resolve,
+        info,
+        request,
+        resolve.resolver() == Resolver::V1,
+        false,
+    )
+}
+
+/// The features of the request with one set per package whatever the
+/// resolver version of the workspace: the union of what anything asks of
+/// it, as the version resolver itself sees features: there a weak
+/// `dep?/feature` enables the dependency too, a lock file having to cover
+/// every build. This is what `cargo metadata` reports.
+pub fn unified_features(
+    resolve: &Resolve,
+    info: &dyn PackageInfo,
+    request: &FeatureRequest<'_>,
+) -> Result<Activation, ResolveError> {
+    resolve_with(resolve, info, request, true, true)
+}
+
+fn resolve_with(
+    resolve: &Resolve,
+    info: &dyn PackageInfo,
+    request: &FeatureRequest<'_>,
+    v1: bool,
+    weak_enables: bool,
+) -> Result<Activation, ResolveError> {
     let mut walk = Walk {
         resolve,
         request,
         decouple_host: !v1,
         decouple_dev: !v1 && !request.dev,
         ignore_inactive: !v1,
+        weak_enables,
         roots: HashSet::new(),
         proc_macro: resolve
             .packages()
@@ -311,6 +343,7 @@ pub fn resolve_features(
                 id: dep_id.clone(),
                 context: dep_context,
                 kind: dep.kind,
+                decl,
             });
             todo.push((dep_pkg, dep_context));
         }
@@ -577,6 +610,8 @@ struct Walk<'a> {
     decouple_dev: bool,
     /// Leave out the dependencies that are for another platform.
     ignore_inactive: bool,
+    /// Have `dep?/feature` enable the optional dependency `dep`.
+    weak_enables: bool,
     /// The members the request is about: the only packages whose
     /// dev-dependencies can count.
     roots: HashSet<usize>,
@@ -729,7 +764,7 @@ impl Walk<'_> {
                 continue;
             }
             if dep.optional {
-                if weak && !self.deps[pkg][slot].contains(dep_name) {
+                if weak && !self.weak_enables && !self.deps[pkg][slot].contains(dep_name) {
                     self.deferred
                         .entry((pkg, host, dep_name.to_string()))
                         .or_default()

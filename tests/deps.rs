@@ -1,0 +1,254 @@
+//! The commands about the dependency graph (`tree`, `metadata`, `pkgid`,
+//! `locate-project`, `generate-lockfile`, `fetch`) and `[patch]`, from end
+//! to end: the `ship` binary on small projects made here, offline.
+
+mod common;
+
+use common::{Sandbox, fails, ok};
+
+/// `text` without the ` (directory)` after a package, which depends on
+/// where the sandbox is.
+fn without_paths(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut line = line.to_string();
+        while let Some(start) = line.find(" (") {
+            let Some(len) = line[start..].find(')') else {
+                break;
+            };
+            let inside = &line[start + 2..start + len];
+            if !inside.contains(['/', '\\']) {
+                break;
+            }
+            line.replace_range(start..start + len + 1, "");
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// A workspace of `app` (with features, a build dependency and a
+/// dev-dependency) and `util`, and two packages named `gen` outside of it.
+fn workspace(sandbox: &Sandbox) {
+    sandbox.write(
+        "ws/Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"util\"]\nresolver = \"2\"\n\n\
+         [workspace.metadata]\nanswer = 42\n",
+    );
+    sandbox.package(
+        "ws/app",
+        "app",
+        "license = \"MIT\"\n\n[features]\ndefault = [\"fast\"]\nfast = [\"util/turbo\"]\n\n\
+         [dependencies]\nutil = { path = \"../util\" }\n\n\
+         [build-dependencies]\ngen = { path = \"../../gen\" }\n\n\
+         [dev-dependencies]\nhelper = { path = \"../../helper\", package = \"gen\" }\n",
+    );
+    sandbox.write("ws/app/src/main.rs", "fn main() {}\n");
+    sandbox.write("ws/app/build.rs", "fn main() {}\n");
+    sandbox.package("ws/util", "util", "\n[features]\nturbo = []\n");
+    sandbox.write("ws/util/src/lib.rs", "");
+    sandbox.package("gen", "gen", "");
+    sandbox.write("gen/src/lib.rs", "");
+    sandbox.write(
+        "helper/Cargo.toml",
+        "[package]\nname = \"gen\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+    );
+    sandbox.write("helper/src/lib.rs", "");
+}
+
+#[test]
+fn the_graph_commands() {
+    let sandbox = Sandbox::new("deps-graph");
+    workspace(&sandbox);
+
+    // `generate-lockfile` makes the lock file, and nothing else does more.
+    assert!(!sandbox.path("ws/Cargo.lock").exists());
+    ok(&mut sandbox.ship("ws", &["generate-lockfile"]));
+    let lock = std::fs::read_to_string(sandbox.path("ws/Cargo.lock")).unwrap();
+    assert!(
+        lock.contains("name = \"gen\"\nversion = \"0.2.0\""),
+        "{lock}"
+    );
+    ok(&mut sandbox.ship("ws", &["fetch", "--locked"]));
+
+    let said = ok(&mut sandbox.ship("ws/app", &["tree"]));
+    assert_eq!(
+        without_paths(&said.stdout),
+        "app v0.1.0\n\
+         └── util v0.1.0\n\
+         [build-dependencies]\n\
+         └── gen v0.1.0\n\
+         [dev-dependencies]\n\
+         └── gen v0.2.0\n"
+    );
+    let said = ok(&mut sandbox.ship(
+        "ws/app",
+        &[
+            "tree",
+            "-e",
+            "features,normal",
+            "--charset",
+            "ascii",
+            "-f",
+            "{p} [{f}]",
+        ],
+    ));
+    assert_eq!(
+        without_paths(&said.stdout),
+        "app v0.1.0 [default,fast]\n\
+         `-- util feature \"default\"\n    \
+             `-- util v0.1.0 [turbo]\n"
+    );
+    let said = ok(&mut sandbox.ship(
+        "ws",
+        &[
+            "tree",
+            "--workspace",
+            "-i",
+            "gen@0.1.0",
+            "--prefix",
+            "depth",
+        ],
+    ));
+    assert_eq!(without_paths(&said.stdout), "0gen v0.1.0\n1app v0.1.0\n");
+    let said = ok(&mut sandbox.ship("ws", &["tree", "-d", "-e", "no-dev"]));
+    assert!(said.stderr.contains("nothing to print"), "{}", said.stderr);
+    fails(
+        &mut sandbox.ship("ws", &["tree", "-p", "nope"]),
+        101,
+        "package ID specification `nope` did not match any packages",
+    );
+    fails(
+        &mut sandbox.ship("ws", &["tree", "--target", "a", "--target", "b"]),
+        101,
+        "not supported yet",
+    );
+
+    // `metadata`: one JSON document, the workspace's own with `--no-deps`.
+    let said = ok(&mut sandbox.ship("ws/app", &["metadata", "--format-version", "1"]));
+    let json = &said.stdout;
+    assert!(json.starts_with(
+        "{\"packages\":[{\"name\":\"app\",\"version\":\"0.1.0\",\"id\":\"path+file://"
+    ));
+    for needle in [
+        "\"license\":\"MIT\"",
+        "\"features\":{\"default\":[\"fast\"],\"fast\":[\"util/turbo\"]}",
+        "{\"name\":\"gen\",\"source\":null,\"req\":\"*\",\"kind\":\"dev\",\"rename\":\"helper\",",
+        "\"kind\":[\"custom-build\"],\"crate_types\":[\"bin\"],\"name\":\"build-script-build\"",
+        "{\"name\":\"util\",\"pkg\":\"path+file://",
+        "\"dep_kinds\":[{\"kind\":\"build\",\"target\":null}]",
+        "\"features\":[\"default\",\"fast\"]",
+        "\"version\":1,",
+        "\"metadata\":{\"answer\":42}}\n",
+    ] {
+        assert!(json.contains(needle), "{needle} is not in {json}");
+    }
+    assert_eq!(json.matches("\"manifest_path\"").count(), 4);
+    let said = ok(&mut sandbox.ship("ws", &["metadata", "--format-version=1", "--no-deps"]));
+    assert!(said.stdout.contains("\"resolve\":null,"), "{}", said.stdout);
+    assert_eq!(said.stdout.matches("\"manifest_path\"").count(), 2);
+    fails(
+        &mut sandbox.ship("ws", &["metadata", "--format-version", "2"]),
+        101,
+        "invalid value '2' for '--format-version <VERSION>'",
+    );
+
+    // `pkgid` and `locate-project`.
+    let said = ok(&mut sandbox.ship("ws/app", &["pkgid"]));
+    assert!(said.stdout.starts_with("path+file://"), "{}", said.stdout);
+    assert!(said.stdout.ends_with("/ws/app#0.1.0\n"), "{}", said.stdout);
+    let said = ok(&mut sandbox.ship("ws/app", &["pkgid", "gen@0.2.0"]));
+    assert!(
+        said.stdout.ends_with("/helper#gen@0.2.0\n"),
+        "{}",
+        said.stdout
+    );
+    fails(
+        &mut sandbox.ship("ws/app", &["pkgid", "gen"]),
+        101,
+        "specification `gen` is ambiguous",
+    );
+    let said = ok(&mut sandbox.ship(
+        "ws/app",
+        &["locate-project", "--workspace", "--message-format", "plain"],
+    ));
+    assert_eq!(
+        said.stdout.trim_end(),
+        sandbox.path("ws").join("Cargo.toml").display().to_string()
+    );
+    let said = ok(&mut sandbox.ship("ws/app", &["locate-project"]));
+    assert!(said.stdout.starts_with("{\"root\":\""), "{}", said.stdout);
+    assert!(
+        said.stdout.trim_end().ends_with("Cargo.toml\"}"),
+        "{}",
+        said.stdout
+    );
+}
+
+#[test]
+fn a_patch_of_the_lock_file_needs_no_registry() {
+    let sandbox = Sandbox::new("deps-patch");
+    sandbox.package(
+        "app",
+        "app",
+        "\n[dependencies]\nfoo = \"1\"\n\n[patch.crates-io]\nfoo = { path = \"../foo\" }\n",
+    );
+    sandbox.write(
+        "app/src/lib.rs",
+        "pub fn two() -> u32 {\n    foo::one() + 1\n}\n",
+    );
+    sandbox.write(
+        "foo/Cargo.toml",
+        "[package]\nname = \"foo\"\nversion = \"1.0.3\"\nedition = \"2021\"\n",
+    );
+    sandbox.write("foo/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n");
+    // The lock file a resolution with the registry at hand would write.
+    let lock = "# This file is automatically @generated by Cargo.\n\
+                # It is not intended for manual editing.\n\
+                version = 4\n\n\
+                [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"foo\",\n]\n\n\
+                [[package]]\nname = \"foo\"\nversion = \"1.0.3\"\n";
+    sandbox.write("app/Cargo.lock", lock);
+
+    let said = ok(&mut sandbox.ship("app", &["tree", "--locked"]));
+    assert_eq!(without_paths(&said.stdout), "app v0.1.0\n└── foo v1.0.3\n");
+    ok(&mut sandbox.ship("app", &["build", "--locked"]));
+    assert_eq!(
+        std::fs::read_to_string(sandbox.path("app/Cargo.lock")).unwrap(),
+        lock
+    );
+
+    // A patch nothing uses is warned about and recorded.
+    sandbox.package(
+        "app",
+        "app",
+        "\n[dependencies]\nfoo = \"1\"\n\n[patch.crates-io]\nfoo = { path = \"../foo\" }\n\
+         bar = { path = \"../bar\" }\n",
+    );
+    sandbox.package("bar", "bar", "");
+    sandbox.write("bar/src/lib.rs", "");
+    let said = ok(&mut sandbox.ship("app", &["tree"]));
+    assert!(
+        said.stderr.contains("warning: patch `bar v0.1.0 (")
+            && said.stderr.contains("was not used in the crate graph"),
+        "{}",
+        said.stderr
+    );
+    let now = std::fs::read_to_string(sandbox.path("app/Cargo.lock")).unwrap();
+    assert_eq!(
+        now,
+        format!("{lock}\n[[patch.unused]]\nname = \"bar\"\nversion = \"0.1.0\"\n")
+    );
+    // `[replace]` is refused by name.
+    sandbox.package(
+        "app",
+        "app",
+        "\n[dependencies]\nfoo = \"1\"\n\n[replace]\n\"foo:1.0.3\" = { path = \"../foo\" }\n",
+    );
+    fails(
+        &mut sandbox.ship("app", &["tree"]),
+        101,
+        "`[replace]` sections are not supported yet",
+    );
+}

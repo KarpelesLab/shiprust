@@ -690,19 +690,19 @@ fn says_what_is_not_supported() {
         "{error}"
     );
 
-    let mut world = World::new("unsupported-patch");
+    let mut world = World::new("unsupported-replace");
     world.temp.package(
         ".",
         &manifest(
             "root",
             "0.1.0",
-            "[dependencies]\na = \"1\"\n[patch.crates-io]\na = { path = \"a\" }\n",
+            "[dependencies]\na = \"1\"\n[replace]\n\"a:1.0.0\" = { path = \"a\" }\n",
         ),
     );
     world.publish(krate("a", "1.0.0"));
     let error = world.err();
     assert!(
-        error.contains("`patch`: `[patch]` sections are not supported yet"),
+        error.contains("`[replace]` sections are not supported yet"),
         "{error}"
     );
 

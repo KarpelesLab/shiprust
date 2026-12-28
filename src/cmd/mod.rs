@@ -7,6 +7,8 @@
 //!   build, then [`run`] and [`test`] start what was built;
 //! - `doc` is [`doc`], which builds through [`compile`] too;
 //! - `clean`, `update` and `fmt` are [`clean`], [`update`] and [`fmt`];
+//! - `tree`, `metadata`, `generate-lockfile`, `fetch`, `pkgid` and
+//!   `locate-project`, which only need the resolved graph, are [`deps`]'s;
 //! - `gc` is [`crate::gc`]'s;
 //! - `install` and `uninstall` are [`install`], `new` and `init` are
 //!   [`new`], and `toolchain`, `component` and `target` are [`toolchains`],
@@ -27,9 +29,11 @@
 mod clean;
 mod clippy;
 mod compile;
+mod deps;
 mod doc;
 mod fmt;
 mod install;
+mod metadata;
 mod new;
 mod profile;
 mod report;
@@ -40,6 +44,7 @@ mod test;
 // (`toolchain` is the crate's, used here.)
 #[path = "toolchain.rs"]
 mod toolchains;
+mod tree;
 mod update;
 
 use crate::cli::{self, Cli, Command, Global, ToolCommand};
@@ -130,6 +135,7 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Test(args) => test::test(&mut session, &args),
         Command::Clean(args) => clean::clean(&mut session, &args),
         Command::Update(args) => update::update(&mut session, &args),
+        Command::Deps(command) => deps::run(&mut session, command),
         Command::Bench(args) => test::bench(&mut session, &args),
         Command::Clippy(args) => clippy::clippy(&mut session, &args),
         Command::Doc(args) => doc::doc(&mut session, &args),

@@ -159,8 +159,12 @@ impl Dep {
     }
 
     /// Whether the dependency applies to the platform named `triple` whose
-    /// configuration is `cfg`.
+    /// configuration is `cfg`; to [`super::ALL_PLATFORMS`], every
+    /// dependency does.
     pub fn applies_to(&self, triple: &str, cfg: &CfgSet) -> bool {
+        if triple == super::ALL_PLATFORMS {
+            return true;
+        }
         match &self.platform {
             Some(platform) => platform.matches(triple, cfg),
             None => true,

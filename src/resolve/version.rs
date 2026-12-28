@@ -353,12 +353,14 @@ impl<'s, 'a> Pool<'s, 'a> {
     /// Has every version of the remote packages among `packages` listed,
     /// asking the sources for those that are not, and gives for each the
     /// newest version that is not yanked when it is newer than the one in
-    /// use (a pre-release only for a package that is at one).
+    /// use (a pre-release only for a package that is at one): first the
+    /// newest that is semver-compatible with the one in use, then the
+    /// newest of all.
     pub fn latest(
         &mut self,
         packages: &[Pkg],
         progress: &mut dyn FnMut(Progress<'_>),
-    ) -> Result<HashMap<PackageId, Version>, ResolveError> {
+    ) -> Result<HashMap<PackageId, (Option<Version>, Version)>, ResolveError> {
         let mut wanted: Vec<(Pkg, Lid)> = Vec::new();
         for &pkg in packages {
             let summary = self.summaries[pkg as usize].clone();
@@ -390,17 +392,23 @@ impl<'s, 'a> Pool<'s, 'a> {
             let Some(listing) = &self.listings[lid as usize] else {
                 continue;
             };
-            let newest = listing
+            let newer: Vec<&Version> = listing
                 .iter()
                 .map(|&other| &self.summaries[other as usize])
                 .filter(|s| !s.yanked)
                 .filter(|s| current.version.is_prerelease() || !s.id.version.is_prerelease())
                 .map(|s| &s.id.version)
-                .max();
-            if let Some(newest) = newest
-                && *newest > current.version
-            {
-                latest.insert(current.clone(), newest.clone());
+                .filter(|version| **version > current.version)
+                .collect();
+            if let Some(&newest) = newer.iter().max() {
+                let compatible = newer
+                    .iter()
+                    .filter(|version| version.compat() == current.version.compat())
+                    .max();
+                latest.insert(
+                    current.clone(),
+                    (compatible.map(|v| (*v).clone()), newest.clone()),
+                );
             }
         }
         Ok(latest)

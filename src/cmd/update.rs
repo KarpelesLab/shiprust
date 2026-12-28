@@ -188,7 +188,7 @@ fn report(
 
 /// The version of the compiler in use, if one can be found: what stands
 /// in for the workspace's `rust-version`.
-fn rustc_version(session: &Session) -> Option<RustVersion> {
+pub(super) fn rustc_version(session: &Session) -> Option<RustVersion> {
     let selected = toolchain::select(&session.ctx).ok()?;
     let mut cache = rustc::cache::Cache::disabled();
     let version = rustc::version::Version::query(&selected.rustc, &mut cache).ok()?;
@@ -325,10 +325,7 @@ pub fn update(session: &mut Session, args: &UpdateArgs) -> Outcome {
     }
     if behind > 0 {
         if verbose {
-            shell.note(
-                "to see how you depend on a package, run `ship tree --invert <dep>@<ver>` \
-                 (not supported yet)",
-            );
+            shell.note("to see how you depend on a package, run `ship tree --invert <dep>@<ver>`");
         } else {
             shell.note(format_args!(
                 "pass `--verbose` to see {behind} unchanged dependencies behind latest"

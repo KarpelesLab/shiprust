@@ -280,7 +280,9 @@ impl Spec {
                         == 1;
                     let shown = match (&id.source, unique) {
                         (_, true) => short,
-                        (Some(source), false) => format!("{source}#{short}"),
+                        (Some(source), false) => {
+                            format!("{}#{short}", source.without_precise())
+                        }
                         (None, false) => match candidate.dir {
                             Some(dir) => format!("path+file://{}#{short}", dir.display()),
                             None => short,

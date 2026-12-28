@@ -92,9 +92,10 @@ mod version;
 mod tests;
 
 pub use error::ResolveError;
-#[cfg(test)]
-pub use features::Activation;
-pub use features::{CliFeatures, Context, FeatureRequest, resolve_features};
+pub use features::{
+    Activation, ActiveDep, ActivePackage, CliFeatures, Context, FeatureRequest, resolve_features,
+    unified_features,
+};
 pub use source::{Source, Sources};
 pub use summary::{Location, RustVersion, Summary};
 
@@ -108,6 +109,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use version::{Locks, Pkg, Pool, Solution};
+
+/// The [`TargetCfg::triple`] that stands for every platform at once:
+/// every dependency applies to it, whatever `[target]` table it is in
+/// (`ship tree --target all`).
+pub const ALL_PLATFORMS: &str = "*";
 
 /// A platform: its name and its configuration.
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +150,15 @@ impl RustVersionPolicy {
             "fallback" => Some(RustVersionPolicy::Fallback),
             _ => None,
         }
+    }
+}
+
+/// The source a dependency declared with `source` is looked for in, as
+/// lock files name it; none for a path.
+pub fn dependency_source(source: &manifest::DepSource) -> Option<lock::SourceId> {
+    match summary::dep_location(source).0 {
+        Location::Remote(id) => Some(id),
+        Location::Path(_) => None,
     }
 }
 
@@ -260,8 +275,10 @@ impl Resolve {
         &self.warnings
     }
 
-    /// The newest version of the package `id` its registry has, when that
-    /// is newer than the one in use. Known only when the resolution was
+    /// The newest version of the package `id` its registry has that is
+    /// worth telling about, when that is newer than the one in use: the
+    /// newest semver-compatible one, else, for a direct dependency of a
+    /// member, the newest of all. Known only when the resolution was
     /// asked for it ([`ResolveOptions::find_latest`]).
     pub fn latest(&self, id: &PackageId) -> Option<&crate::semver::Version> {
         self.latest.get(id)
@@ -507,6 +524,20 @@ pub fn resolve(
         HashMap::new()
     };
     let packages = graph(&mut pool, &solution, &roots)?;
+    // As cargo reports it: a newer compatible version for any package, a
+    // newer incompatible one only for what a member depends on itself.
+    let direct: HashSet<&PackageId> = packages
+        .iter()
+        .filter(|package| package.member)
+        .flat_map(|package| package.deps.iter().map(|edge| &packages[edge.pkg].id))
+        .collect();
+    let latest: HashMap<PackageId, crate::semver::Version> = latest
+        .into_iter()
+        .filter_map(|(id, (compatible, newest))| {
+            let version = compatible.or_else(|| direct.contains(&id).then_some(newest))?;
+            Some((id, version))
+        })
+        .collect();
     check_cycles(&packages)?;
     if let Some(previous) = &previous_lock {
         check_checksums(&packages, previous)?;
