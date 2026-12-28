@@ -1,65 +1,60 @@
-//! Sizes the build to the available memory and keeps it out of swap.
+//! Memory: how much is available, and what a build job is assumed to need.
 //!
 //! Cargo starts one compiler per logical CPU whatever the memory situation.
 //! On a machine with many cores and little free memory that pushes the build,
-//! and everything else on the machine, into swap. `ship` does three things
-//! about it, for the cargo commands that compile (not for `ship new`,
-//! `ship add` and the like).
+//! and everything else on the machine, into swap. `ship` starts the compilers
+//! itself and does not start another one while memory is short: that is the
+//! memory gate of [`crate::sched`], which gets from here the two things it
+//! needs, the memory available right now ([`Memory`], [`available`]) and the
+//! memory to count for a job ([`mem_per_job`]).
 //!
 //! Settings, in the `[ship]` table of a cargo `config.toml` (or as the
 //! environment variable given in parentheses):
 //!
 //! - `mem-per-job` (`SHIP_MEM_PER_JOB`): the memory to count for each build
 //!   job, as a size such as `"2G"` or `"1500M"`. Default `"1.5G"`; `false` or
-//!   `0` disables the job limit. The build gets
-//!   `available memory / mem-per-job` jobs, at least 1, through
-//!   `CARGO_BUILD_JOBS`. The limit only ever lowers the job count below the
-//!   number of CPUs, and stands down when the count was chosen already:
-//!   `-j`/`--jobs`, `CARGO_BUILD_JOBS` or `build.jobs` in the cargo
-//!   configuration. When it applies, `ship` says so in one line on stderr
-//!   (not with `-q`).
-//!
-//!   Available memory is `MemAvailable` from `/proc/meminfo` on Linux, which
-//!   counts free and reclaimable RAM and never swap, further bounded by the
-//!   memory limits (`memory.max`, `memory.high`) of the cgroup v2 hierarchy
-//!   the build runs in, so that a container is sized by its own limit. On
-//!   macOS it is the free, inactive and purgeable pages. Other systems have
-//!   no job limit.
+//!   `0` disables every memory-based limit.
 //!
 //!   Most rustc processes need a few hundred megabytes, but the heavy crates
 //!   of a dependency tree and the final link commonly peak at 1 to 3 GiB;
 //!   1.5 GiB per job leaves room for one such peak among several ordinary
 //!   jobs without halving the parallelism of a typical laptop.
 //!
-//! - `no-swap` (`SHIP_NO_SWAP`): keep the build's processes out of swap.
-//!   Default `true`; Linux only, and only where an unprivileged process is
-//!   allowed to: it needs a cgroup v2 memory controller that `ship` may use.
-//!   With a systemd user manager, `ship` asks it for a scope of its own with
-//!   `MemorySwapMax=0`; without one, when the parent of the current cgroup is
-//!   delegated to the user, `ship` moves into a `ship-noswap` cgroup with
-//!   `memory.swap.max = 0` next to the current one (created once, reused by
-//!   every build, never removed). Anywhere else this silently does nothing,
-//!   and the job limit above is what keeps the build from swapping.
-//!
-//!   Memory the build cannot swap out has to come from somewhere: under
-//!   memory pressure the kernel reclaims the build's file cache first, and
-//!   then other processes may be swapped out, or the build is killed.
-//!
 //! - `oom-score-adj` (`SHIP_OOM_SCORE_ADJ`): the Linux `oom_score_adj` of the
 //!   build, `0` to `1000`. Default `500`; `false` leaves it alone. When the
 //!   machine does run out of memory this makes the kernel kill a compiler,
 //!   which only has to be started again, before a browser or a desktop
 //!   session. It is only ever raised, and like the niceness it is inherited
-//!   by what `ship run` and `ship test` start.
+//!   by what `ship run` and `ship test` start. See [`raise_oom_score_adj`].
+//!
+//! # Available memory
+//!
+//! On Linux it is `MemAvailable` from `/proc/meminfo`, which counts free and
+//! reclaimable RAM and never swap, further bounded by the memory limits
+//! (`memory.max`, `memory.high`) of the cgroup v2 hierarchy the build runs
+//! in, so that a container is sized by its own limit. On macOS it is the
+//! free, inactive and purgeable pages. Other systems do not tell
+//! ([`available`] is `None`) and have no memory-based limit.
+//!
+//! # While cargo still runs the build
+//!
+//! [`apply`] is what remains for the path where `ship` runs the real cargo:
+//! there the build gets `available memory / mem-per-job` jobs, at least 1,
+//! through `CARGO_BUILD_JOBS`, once, when it starts. The limit only ever
+//! lowers the job count below the number of CPUs, and stands down when the
+//! count was chosen already: `-j`/`--jobs`, `CARGO_BUILD_JOBS` or
+//! `build.jobs` in the cargo configuration. When it applies, `ship` says so
+//! in one line on stderr (not with `-q`).
 //!
 //! Nothing here can fail a build.
 
 use crate::Ctx;
+use crate::config::Config;
 use std::process::Command;
 use toml::Value;
 
-/// The memory counted per job when `[ship] mem-per-job` is not set.
-const DEFAULT_MEM_PER_JOB: u64 = 3 << 29;
+/// The memory counted per job when `[ship] mem-per-job` is not set: 1.5 GiB.
+pub const DEFAULT_MEM_PER_JOB: u64 = 3 << 29;
 
 /// Sizes smaller than this are taken for a mistake (`mem-per-job = 2`).
 const MIN_MEM_PER_JOB: u64 = 1 << 20;
@@ -98,8 +93,9 @@ const NOT_BUILDING: &[&str] = &[
     "yank",
 ];
 
-/// Limits build parallelism to what the available memory allows and keeps the
-/// build from swapping. May replace `cmd` with a wrapper around it.
+/// For the cargo commands that compile: limits the parallelism of the cargo
+/// about to be run to what the available memory allows, once, and raises the
+/// `oom_score_adj` of the build.
 pub fn apply(ctx: &Ctx, cmd: &mut Command) -> Result<(), String> {
     let Some(subcommand) = ctx.subcommand.as_deref() else {
         return Ok(());
@@ -108,21 +104,66 @@ pub fn apply(ctx: &Ctx, cmd: &mut Command) -> Result<(), String> {
         return Ok(());
     }
     limit_jobs(ctx, cmd);
+    raise_oom_score_adj(&ctx.cfg);
+    Ok(())
+}
+
+/// The memory to count for each build job, in bytes, from `[ship]
+/// mem-per-job`: `None` when memory-based limits are disabled. A value that
+/// makes no sense is reported in a warning and the default is used.
+pub fn mem_per_job(cfg: &Config) -> Option<u64> {
+    parse_mem_per_job(cfg.ship("mem-per-job")).unwrap_or_else(|shown| {
+        warn(&format!(
+            "ignoring invalid [ship] mem-per-job = {shown} (expected a size such as \"2G\")"
+        ));
+        Some(DEFAULT_MEM_PER_JOB)
+    })
+}
+
+/// Raises the Linux `oom_score_adj` of this process, which every process it
+/// starts inherits, to `[ship] oom-score-adj` (default 500), unless it is
+/// that high already or the setting is `false`. Raising it needs no
+/// privilege; failing to is a warning. Does nothing on other systems.
+pub fn raise_oom_score_adj(cfg: &Config) {
     #[cfg(target_os = "linux")]
-    {
-        match parse_oom_score_adj(ctx.cfg.ship("oom-score-adj")) {
-            Ok(Some(adj)) => linux::raise_oom_score_adj(adj),
-            Ok(None) => {}
-            Err(shown) => {
-                warn(&format!("ignoring invalid [ship] oom-score-adj = {shown}"));
-                linux::raise_oom_score_adj(DEFAULT_OOM_SCORE_ADJ);
-            }
-        }
-        if ctx.cfg.ship_bool("no-swap").unwrap_or(true) {
-            linux::keep_out_of_swap();
+    match parse_oom_score_adj(cfg.ship("oom-score-adj")) {
+        Ok(Some(adj)) => linux::raise_oom_score_adj(adj),
+        Ok(None) => {}
+        Err(shown) => {
+            warn(&format!("ignoring invalid [ship] oom-score-adj = {shown}"));
+            linux::raise_oom_score_adj(DEFAULT_OOM_SCORE_ADJ);
         }
     }
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    let _ = cfg;
+}
+
+/// Where the available memory is read from: the system, or a function given
+/// in its place (the tests of the scheduler have no other way to be short of
+/// memory).
+pub struct Memory(Box<dyn FnMut() -> Option<u64> + Send>);
+
+impl Memory {
+    /// The memory of this machine: see [`available`].
+    pub fn system() -> Memory {
+        Memory(Box::new(available))
+    }
+
+    /// A source that answers what `source` returns, in bytes.
+    pub fn from_fn(source: impl FnMut() -> Option<u64> + Send + 'static) -> Memory {
+        Memory(Box::new(source))
+    }
+
+    /// The memory available now, in bytes; `None` when it cannot be told.
+    pub fn available(&mut self) -> Option<u64> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Memory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Memory")
+    }
 }
 
 fn warn(msg: &str) {
@@ -226,20 +267,13 @@ fn job_limit(available: u64, per_job: u64, cpus: usize) -> Option<usize> {
 }
 
 fn limit_jobs(ctx: &Ctx, cmd: &mut Command) {
-    let per_job = match parse_mem_per_job(ctx.cfg.ship("mem-per-job")) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return,
-        Err(shown) => {
-            warn(&format!(
-                "ignoring invalid [ship] mem-per-job = {shown} (expected a size such as \"2G\")"
-            ));
-            DEFAULT_MEM_PER_JOB
-        }
+    let Some(per_job) = mem_per_job(&ctx.cfg) else {
+        return;
     };
     if jobs_chosen(ctx) {
         return;
     }
-    let Some(available) = available_memory() else {
+    let Some(available) = available() else {
         return;
     };
     let Ok(cpus) = std::thread::available_parallelism() else {
@@ -259,15 +293,19 @@ fn limit_jobs(ctx: &Ctx, cmd: &mut Command) {
     }
 }
 
-/// The memory, in bytes, the build can use without pushing anything into
-/// swap, where that can be told.
+/// The memory, in bytes, that can be used now without pushing anything into
+/// swap, where that can be told: see the [module documentation](self). On
+/// Linux this reads `/proc/meminfo` and the few files of the memory limits of
+/// the cgroup this process is in, some tens of microseconds.
 #[cfg(target_os = "linux")]
-fn available_memory() -> Option<u64> {
+pub fn available() -> Option<u64> {
     linux::available_memory()
 }
 
+/// The memory, in bytes, that can be used now without pushing anything into
+/// swap: the free, inactive and purgeable pages.
 #[cfg(target_os = "macos")]
-fn available_memory() -> Option<u64> {
+pub fn available() -> Option<u64> {
     // LIBC: oscall 0.1.13 has nothing for the host's memory statistics
     // (host_statistics64 with HOST_VM_INFO64, mach_host_self), only
     // `oscall::mem::page_size`.
@@ -297,7 +335,7 @@ fn available_memory() -> Option<u64> {
 /// Not known here. (On Windows it would be `ullAvailPhys` from
 /// `GlobalMemoryStatusEx`.)
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn available_memory() -> Option<u64> {
+pub fn available() -> Option<u64> {
     None
 }
 
@@ -342,11 +380,6 @@ mod parse {
             (k == key).then(|| v.trim().parse().ok())?
         })
     }
-
-    /// Whether a `cgroup.subtree_control` lists the memory controller.
-    pub fn has_memory_controller(text: &str) -> bool {
-        text.split_whitespace().any(|c| c == "memory")
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -354,13 +387,8 @@ mod linux {
     use super::parse;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
 
     const CGROUP_ROOT: &str = "/sys/fs/cgroup";
-
-    /// The cgroup `ship` creates to keep builds out of swap.
-    const NOSWAP_CGROUP: &str = "ship-noswap";
 
     fn read(path: impl AsRef<Path>) -> Option<String> {
         fs::read_to_string(path).ok()
@@ -425,131 +453,6 @@ mod linux {
             super::warn(&format!("cannot set oom_score_adj to {adj}: {e}"));
         }
     }
-
-    /// Moves this process, and so the build, to a cgroup that is not allowed
-    /// any swap, where there is a way to. Silently does nothing otherwise.
-    pub fn keep_out_of_swap() {
-        // Nothing to keep out of.
-        if read("/proc/meminfo").and_then(|t| parse::meminfo(&t, "SwapTotal")) == Some(0) {
-            return;
-        }
-        let Some(path) = own_cgroup() else {
-            return;
-        };
-        let root = Path::new(CGROUP_ROOT);
-        // Already the case, for instance in a build started by `ship`.
-        let swap_max = read(cgroup_dir(root, &path).join("memory.swap.max"));
-        if swap_max.is_some_and(|t| parse::limit(&t) == Some(Some(0))) {
-            return;
-        }
-        if systemd_user_manager() {
-            // Its cgroups are systemd's to manage; never go behind its back.
-            systemd_scope(&path);
-        } else {
-            let _ = join_noswap_cgroup(root, &path, std::process::id());
-        }
-    }
-
-    /// Whether a systemd user manager is there to talk to.
-    fn systemd_user_manager() -> bool {
-        std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|dir| !dir.is_empty())
-            .is_some_and(|dir| Path::new(&dir).join("systemd/private").exists())
-    }
-
-    /// Asks the systemd user manager to put this process in a new scope with
-    /// `MemorySwapMax=0`, as `systemd-run --user --scope -p MemorySwapMax=0`
-    /// does for the command it then runs. Unlike a `systemd-run` wrapper
-    /// around cargo, this cannot keep cargo from starting when it fails.
-    fn systemd_scope(own_cgroup: &str) {
-        let pid = std::process::id().to_string();
-        let unit = format!("ship-{pid}.scope");
-        #[rustfmt::skip]
-        let args = [
-            "--user", "--timeout=2", "call",
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "StartTransientUnit", "ssa(sv)a(sa(sv))",
-            // name, mode
-            &unit, "fail",
-            // properties
-            "2",
-            "PIDs", "au", "1", &pid,
-            "MemorySwapMax", "t", "0",
-            // auxiliary units
-            "0",
-        ];
-        let child = Command::new("busctl")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else {
-            return;
-        };
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-            }
-        };
-        if !status.is_some_and(|s| s.success()) {
-            return;
-        }
-        // The call returns once the job is queued. Wait for the move itself,
-        // or processes started meanwhile would stay behind.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
-            if self::own_cgroup().is_some_and(|now| now != own_cgroup) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-
-    /// Moves process `pid`, in the cgroup at `path`, to a sibling cgroup with
-    /// `memory.swap.max = 0`, creating it if needed. This takes a parent
-    /// cgroup that is delegated to the user: one where the user may create
-    /// cgroups and move processes, with the memory controller enabled for its
-    /// children. (A child of the current cgroup would not do: a cgroup that
-    /// has processes cannot enable controllers for its children.)
-    ///
-    /// Returns `Some` when the process was moved.
-    pub fn join_noswap_cgroup(root: &Path, path: &str, pid: u32) -> Option<()> {
-        let own = cgroup_dir(root, path);
-        let parent = own.parent()?;
-        if own == cgroup_dir(root, "") || !parent.starts_with(cgroup_dir(root, "")) {
-            return None;
-        }
-        if !parse::has_memory_controller(&read(parent.join("cgroup.subtree_control"))?) {
-            return None;
-        }
-        // Leaving a cgroup that has memory limits of its own would escape
-        // them.
-        for file in ["memory.max", "memory.high"] {
-            if parse::limit(&read(own.join(file))?)?.is_some() {
-                return None;
-            }
-        }
-        let dir = parent.join(NOSWAP_CGROUP);
-        match fs::create_dir(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return None,
-        }
-        fs::write(dir.join("memory.swap.max"), "0").ok()?;
-        fs::write(dir.join("cgroup.procs"), pid.to_string()).ok()
-    }
 }
 
 #[cfg(test)]
@@ -613,9 +516,6 @@ HugePages_Total:       0
         assert_eq!(parse::keyed(stat, "inactive_file"), Some(3000));
         assert_eq!(parse::keyed(stat, "file"), Some(5000));
         assert_eq!(parse::keyed(stat, "shmem"), None);
-        assert!(parse::has_memory_controller("cpuset cpu io memory pids\n"));
-        assert!(!parse::has_memory_controller("cpu pids\n"));
-        assert!(!parse::has_memory_controller(""));
     }
 
     #[test]
@@ -638,7 +538,7 @@ HugePages_Total:       0
     }
 
     #[test]
-    fn mem_per_job() {
+    fn mem_per_job_values() {
         assert_eq!(parse_mem_per_job(None), Ok(Some(DEFAULT_MEM_PER_JOB)));
         assert_eq!(parse_mem_per_job(s("2G")), Ok(Some(2 << 30)));
         assert_eq!(parse_mem_per_job(s("1500M")), Ok(Some(1500 << 20)));
@@ -727,10 +627,6 @@ HugePages_Total:       0
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, text).unwrap();
         }
-
-        fn read(&self, path: &str) -> Option<String> {
-            std::fs::read_to_string(self.0.join(path)).ok()
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -764,51 +660,34 @@ HugePages_Total:       0
         assert_eq!(linux::cgroup_headroom(&fs.0, "/a/b"), Some(0));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn noswap_cgroup() {
-        let fs = FakeCgroups::new("noswap");
-        fs.file("cgroup.subtree_control", "cpu memory\n");
-        fs.file("user/cgroup.subtree_control", "memory pids\n");
-        fs.file("user/shell/memory.max", "max\n");
-        fs.file("user/shell/memory.high", "max\n");
-        fs.file("plain/cgroup.subtree_control", "pids\n");
-        fs.file("plain/shell/memory.max", "max\n");
-        fs.file("plain/shell/memory.high", "max\n");
-        fs.file("limited/cgroup.subtree_control", "memory\n");
-        fs.file("limited/shell/memory.max", "1000000\n");
-        fs.file("limited/shell/memory.high", "max\n");
+    fn injected_source() {
+        let mut values = vec![None, Some(7), Some(3)];
+        let mut memory = Memory::from_fn(move || values.pop().flatten());
+        assert_eq!(memory.available(), Some(3));
+        assert_eq!(memory.available(), Some(7));
+        assert_eq!(memory.available(), None);
+        // The real one answers on the systems it knows, and plausibly.
+        let real = Memory::system().available();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(real.is_some_and(|bytes| bytes > 0));
+        } else {
+            assert_eq!(real, None);
+        }
+    }
 
+    #[test]
+    fn mem_per_job_setting() {
+        if std::env::var_os("SHIP_MEM_PER_JOB").is_some() {
+            return;
+        }
+        let cfg = |text| Config::from_toml(text).unwrap();
+        assert_eq!(mem_per_job(&cfg("")), Some(DEFAULT_MEM_PER_JOB));
         assert_eq!(
-            linux::join_noswap_cgroup(&fs.0, "/user/shell", 42),
-            Some(())
+            mem_per_job(&cfg("[ship]\nmem-per-job = '2G'\n")),
+            Some(2 << 30)
         );
-        assert_eq!(
-            fs.read("user/ship-noswap/memory.swap.max").as_deref(),
-            Some("0")
-        );
-        assert_eq!(
-            fs.read("user/ship-noswap/cgroup.procs").as_deref(),
-            Some("42")
-        );
-        // The cgroup is reused.
-        assert_eq!(
-            linux::join_noswap_cgroup(&fs.0, "/user/shell", 43),
-            Some(())
-        );
-        assert_eq!(
-            fs.read("user/ship-noswap/cgroup.procs").as_deref(),
-            Some("43")
-        );
-
-        // No memory controller for the children of the parent.
-        assert_eq!(linux::join_noswap_cgroup(&fs.0, "/plain/shell", 42), None);
-        assert!(fs.read("plain/ship-noswap/cgroup.procs").is_none());
-        // Limits that leaving would escape.
-        assert_eq!(linux::join_noswap_cgroup(&fs.0, "/limited/shell", 42), None);
-        assert!(fs.read("limited/ship-noswap/cgroup.procs").is_none());
-        // The root cgroup has no parent to work in.
-        assert_eq!(linux::join_noswap_cgroup(&fs.0, "/", 42), None);
-        assert_eq!(linux::join_noswap_cgroup(&fs.0, "/missing/shell", 42), None);
+        assert_eq!(mem_per_job(&cfg("[ship]\nmem-per-job = false\n")), None);
+        assert_eq!(mem_per_job(&cfg("[ship]\nmem-per-job = 0\n")), None);
     }
 }
