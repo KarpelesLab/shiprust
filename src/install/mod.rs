@@ -226,20 +226,6 @@ fn check_triple(triple: &str) -> Result<(), String> {
     }
 }
 
-/// Installs the toolchain `spec` (`1.95`, `1.95.0`, `stable`, `beta`,
-/// `nightly`, `nightly-2026-01-01`, each optionally followed by `-<host>`)
-/// for `host` into `<rustup_home>/toolchains/<name>` and returns that
-/// directory. If it is there already (another `ship` may have just installed
-/// it), nothing is downloaded.
-pub fn install(
-    cfg: &Config,
-    spec: &str,
-    host: &str,
-    rustup_home: &Path,
-) -> Result<PathBuf, String> {
-    install_with(&Options::from_config(cfg)?, spec, host, rustup_home)
-}
-
 /// [`install`], with explicit options.
 pub fn install_with(
     options: &Options,

@@ -129,6 +129,7 @@ impl Diagnostic {
     }
 
     /// The place the diagnostic is about, if it has one.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn primary_span(&self) -> Option<&Span> {
         self.spans.iter().find(|s| s.is_primary)
     }

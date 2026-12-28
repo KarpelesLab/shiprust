@@ -252,6 +252,7 @@ impl Profiles {
     }
 
     /// The names of the custom profiles the manifest declares.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn custom_names(&self) -> impl Iterator<Item = &str> {
         self.raw
             .keys()

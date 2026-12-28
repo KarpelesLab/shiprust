@@ -22,6 +22,7 @@ pub enum Channel {
 
 impl Channel {
     /// `stable`, `beta`, `nightly` or `dev`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn as_str(self) -> &'static str {
         match self {
             Channel::Stable => "stable",
@@ -33,6 +34,7 @@ impl Channel {
 
     /// Whether `-Z` flags and `#![feature]` are accepted (leaving
     /// `RUSTC_BOOTSTRAP` aside).
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn allows_unstable(self) -> bool {
         matches!(self, Channel::Nightly | Channel::Dev)
     }

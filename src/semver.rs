@@ -65,20 +65,8 @@ impl Prerelease {
     /// No pre-release: a normal release.
     pub const EMPTY: Prerelease = Prerelease(String::new());
 
-    /// Checks `text` (dot-separated identifiers of ASCII letters, digits and
-    /// `-`; numeric ones without leading zeros). The empty string is valid.
-    pub fn new(text: &str) -> Result<Prerelease, Error> {
-        let (pre, rest) = identifier(text, Pos::Pre)?;
-        match rest.chars().next() {
-            None => Ok(Prerelease(pre.to_string())),
-            Some(c) => Err(Error::new(format!(
-                "unexpected character {c:?} after {}",
-                Pos::Pre
-            ))),
-        }
-    }
-
     /// The text, without the leading `-`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -144,20 +132,8 @@ impl BuildMetadata {
     /// No build metadata.
     pub const EMPTY: BuildMetadata = BuildMetadata(String::new());
 
-    /// Checks `text` (dot-separated identifiers of ASCII letters, digits and
-    /// `-`). The empty string is valid.
-    pub fn new(text: &str) -> Result<BuildMetadata, Error> {
-        let (build, rest) = identifier(text, Pos::Build)?;
-        match rest.chars().next() {
-            None => Ok(BuildMetadata(build.to_string())),
-            Some(c) => Err(Error::new(format!(
-                "unexpected character {c:?} after {}",
-                Pos::Build
-            ))),
-        }
-    }
-
     /// The text, without the leading `+`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -238,6 +214,7 @@ pub struct Version {
 
 impl Version {
     /// The release `major.minor.patch`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub const fn new(major: u64, minor: u64, patch: u64) -> Version {
         Version {
             major,
@@ -297,6 +274,7 @@ impl Version {
     }
 
     /// Whether this is a pre-release (`1.0.0-rc.1`).
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn is_prerelease(&self) -> bool {
         !self.pre.is_empty()
     }
@@ -317,6 +295,7 @@ impl Version {
     /// refuses to have both in one dependency graph: `1.2.0` and `1.9.3`,
     /// `0.2.1` and `0.2.7`, but not `0.2.1` and `0.3.0`, nor `0.0.1` and
     /// `0.0.2`. Pre-release and build metadata play no part.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn is_compatible_with(&self, other: &Version) -> bool {
         self.compat() == other.compat()
     }
@@ -410,6 +389,7 @@ impl Comparator {
 
     /// Whether `version` satisfies this comparator, including the rule on
     /// pre-releases described at [`VersionReq::matches`].
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn matches(&self, version: &Version) -> bool {
         self.matches_numbers(version)
             && (version.pre.is_empty() || self.allows_prerelease_of(version))
@@ -645,6 +625,7 @@ impl VersionReq {
 
     /// The requirement `=version`, which only that version satisfies (build
     /// metadata aside): what a lock file pins a dependency to.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn exact(version: &Version) -> VersionReq {
         VersionReq {
             comparators: vec![Comparator {

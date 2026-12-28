@@ -216,16 +216,19 @@ impl<'a> Graph<'a> {
     /// # Panics
     ///
     /// If `job` is not a job of this graph.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn depend(&mut self, job: JobId, on: JobId) {
         self.nodes[job.0].deps.push(on.0);
     }
 
     /// The number of jobs.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
     /// Whether there is no job at all.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
@@ -454,6 +457,7 @@ impl Report {
     }
 
     /// The jobs with the given status.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn jobs(&self, status: Status) -> impl Iterator<Item = JobId> + '_ {
         self.status
             .iter()
@@ -526,6 +530,7 @@ pub struct JobCtx<'s> {
 
 impl JobCtx<'_> {
     /// The job this is.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn id(&self) -> JobId {
         JobId(self.job)
     }
@@ -616,6 +621,7 @@ impl Canceller {
     }
 
     /// Asks the build to stop.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn cancel(&self) {
         self.send(Cause::Cancelled);
     }
@@ -655,6 +661,7 @@ impl Scheduler {
     }
 
     /// Reads the available memory from `memory` instead.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn memory(mut self, memory: Memory) -> Scheduler {
         self.memory = memory;
         self
@@ -664,6 +671,7 @@ impl Scheduler {
     /// choosing, never decreasing. It dates the start of jobs for the
     /// memory gate and nothing else: how long the scheduler sleeps is not
     /// measured on it.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn clock(mut self, clock: impl Fn() -> Duration + Send + 'static) -> Scheduler {
         self.clock = Box::new(clock);
         self
@@ -678,6 +686,7 @@ impl Scheduler {
     }
 
     /// A handle to stop the build with.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn canceller(&self) -> Canceller {
         self.canceller.clone()
     }

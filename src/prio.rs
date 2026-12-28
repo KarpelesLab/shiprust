@@ -1,8 +1,9 @@
 //! Lowers the CPU and I/O priority of the build.
 //!
 //! A build should never make the machine it runs on sluggish, so `ship`
-//! lowers its own priority just before it becomes cargo. Cargo, rustc, the
-//! linker, build scripts and everything else the build starts inherit it.
+//! lowers its own priority before it starts the first compiler. The
+//! compilers, the linker, build scripts and the tests `ship test` runs
+//! inherit it.
 //!
 //! Settings, in the `[ship]` table of a cargo `config.toml` (or as the
 //! environment variable given in parentheses):
@@ -10,15 +11,15 @@
 //! - `nice` (`SHIP_NICE`): the niceness to run at, `0` to `19`. Default
 //!   `10`; `false` leaves the CPU priority alone. `ship` only ever raises the
 //!   niceness: under `nice -n 15 ship build` the build stays at 15.
-//!   On Windows any value starts cargo in the "below normal" priority class
-//!   instead.
+//!   On Windows any value starts the processes of the build in the "below
+//!   normal" priority class instead.
 //! - `ionice` (`SHIP_IONICE`): the I/O scheduling class. Default `"idle"`;
 //!   `"best-effort"` or `"best-effort:N"` (`N` from `0` to `7`, default `7`,
 //!   the lowest) is the milder choice; `false` or `"none"` leaves the I/O
 //!   priority alone. Like `nice` this only ever lowers the priority.
 //!   Linux, and macOS (where `"idle"` is the `IOPOL_THROTTLE` disk policy and
 //!   `"best-effort"` is `IOPOL_UTILITY`); ignored elsewhere.
-//! - `nice-run` (`SHIP_NICE_RUN`): whether `ship run` and `ship bench` are
+//! - `nice-run` (`SHIP_NICE_RUN`): whether the program `ship run` starts is
 //!   lowered too. Default `false`, see below.
 //!
 //! # Why `idle`
@@ -31,22 +32,30 @@
 //! every 200 ms and mq-deadline ages its requests (`prio_aging_expire`, 10 s
 //! by default), so a build under heavy foreign I/O gets slow, not stuck.
 //!
-//! # `ship run` and `ship bench`
+//! # `ship run`
 //!
-//! An unprivileged process cannot undo a niceness, so whatever `ship` sets
-//! also applies to the program that `cargo run` starts and to the benchmarks
-//! of `cargo bench`. A server or a game under development should not run at
-//! low priority, and a benchmark should not be measured there, so by default
-//! `ship run` and `ship bench` (and the `r` alias) change no priority at all,
-//! at the price of an un-niced compilation. `nice-run = true` lowers them
-//! like any other command. Tests are a batch job like the build and are
-//! always lowered. Aliases defined in the cargo configuration are not
-//! resolved: an alias for `run` is lowered.
+//! An unprivileged process cannot undo a niceness, and `ship run` becomes
+//! the program it built. A server or a game under development should not run
+//! at low priority, so by default the program runs at the priority `ship`
+//! was started with, and only the build before it is lowered, where that can
+//! be done:
+//!
+//! - on Linux, niceness and I/O priority belong to a thread and are
+//!   inherited from the thread that starts a process: the build runs on a
+//!   thread of its own, which lowers itself, and the program is started
+//!   from the main thread, which did not;
+//! - on Windows the priority class is given to each compiler as it is
+//!   started;
+//! - elsewhere (macOS, the BSDs) the priority belongs to the process, and
+//!   the build of `ship run` is not lowered.
+//!
+//! `nice-run = true` lowers the program like the build. Tests are a batch
+//! job like the build and are always lowered.
 //!
 //! Nothing here can fail a build: a priority that cannot be set is a one-line
 //! warning.
 
-use crate::Ctx;
+use crate::config::Config;
 use std::process::Command;
 use toml::Value;
 
@@ -65,39 +74,75 @@ enum IoPrio {
 /// The I/O priority used when `[ship] ionice` is not set.
 const DEFAULT_IONICE: IoPrio = IoPrio::Idle;
 
-/// Lowers the priority of this process, which cargo and everything it starts
-/// inherit.
-pub fn apply(ctx: &Ctx, cmd: &mut Command) -> Result<(), String> {
-    if is_run(ctx.subcommand.as_deref()) && !ctx.cfg.ship_bool("nice-run").unwrap_or(false) {
-        return Ok(());
+/// The priority to give a build: what `[ship] nice` and `[ship] ionice`
+/// ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Priority {
+    nice: Option<i32>,
+    ionice: Option<IoPrio>,
+}
+
+impl Priority {
+    /// The priority the configuration asks for. A value that makes no
+    /// sense is a warning, and the default is used.
+    pub fn from_config(cfg: &Config) -> Priority {
+        Priority {
+            nice: setting(cfg.ship("nice"), "nice", Some(DEFAULT_NICE), parse_nice),
+            ionice: setting(
+                cfg.ship("ionice"),
+                "ionice",
+                Some(DEFAULT_IONICE),
+                parse_ionice,
+            ),
+        }
     }
-    let nice = setting(ctx.cfg.ship("nice"), "nice", Some(DEFAULT_NICE), parse_nice);
-    let ionice = setting(
-        ctx.cfg.ship("ionice"),
-        "ionice",
-        Some(DEFAULT_IONICE),
-        parse_ionice,
-    );
-    if let Some(nice) = nice
-        && let Err(e) = set_nice(nice, cmd)
-    {
-        warn(&format!("cannot set niceness {nice}: {e}"));
+
+    /// No change of priority.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
+    pub fn unchanged() -> Priority {
+        Priority::default()
     }
-    if let Some(ionice) = ionice
-        && let Err(e) = set_ionice(ionice)
-    {
-        warn(&format!("cannot set I/O priority: {e}"));
+
+    /// Whether `ship run` lowers the program it starts as well:
+    /// `[ship] nice-run`.
+    pub fn nice_run(cfg: &Config) -> bool {
+        cfg.ship_bool("nice-run").unwrap_or(false)
     }
-    Ok(())
+
+    /// Lowers the priority of whoever calls: on Linux the calling thread,
+    /// and with it the threads and processes it starts from then on; on
+    /// the other Unix systems the whole process. Nothing on Windows, where
+    /// each process is started with its priority
+    /// ([`Priority::lower_child`]).
+    pub fn lower_self(&self) {
+        if let Some(nice) = self.nice
+            && let Err(e) = set_nice(nice)
+        {
+            warn(&format!("cannot set niceness {nice}: {e}"));
+        }
+        if let Some(ionice) = self.ionice
+            && let Err(e) = set_ionice(ionice)
+        {
+            warn(&format!("cannot set I/O priority: {e}"));
+        }
+    }
+
+    /// Gives a process about to be started this priority, where it is not
+    /// inherited from `ship`: on Windows, the "below normal" class.
+    pub fn lower_child(&self, cmd: &mut Command) {
+        #[cfg(windows)]
+        if self.nice.is_some() {
+            use std::os::windows::process::CommandExt;
+            const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+            cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+        }
+        #[cfg(not(windows))]
+        let _ = cmd;
+    }
 }
 
 fn warn(msg: &str) {
     eprintln!("ship: warning: {msg}");
-}
-
-/// Whether the subcommand runs the user's program rather than a batch job.
-fn is_run(subcommand: Option<&str>) -> bool {
-    matches!(subcommand, Some("run" | "r" | "bench"))
 }
 
 /// Parses a setting, falling back to `default` (with a warning) when the
@@ -182,10 +227,10 @@ fn parse_ionice(value: &Value) -> Result<Option<IoPrio>, ()> {
 /// Raises the niceness of this process to `nice`, unless it is already at
 /// least that nice.
 #[cfg(target_os = "linux")]
-fn set_nice(nice: i32, _cmd: &mut Command) -> Result<(), String> {
+fn set_nice(nice: i32) -> Result<(), String> {
     use oscall::thread::linux;
-    // Linux keeps the niceness per thread. This is the only thread, and the
-    // one that becomes cargo.
+    // Linux keeps the niceness per thread; what this thread starts inherits
+    // it.
     if linux::nice().is_ok_and(|current| current >= nice) {
         return Ok(());
     }
@@ -194,7 +239,7 @@ fn set_nice(nice: i32, _cmd: &mut Command) -> Result<(), String> {
 
 /// As on Linux, for the other Unix systems.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn set_nice(nice: i32, _cmd: &mut Command) -> Result<(), String> {
+fn set_nice(nice: i32) -> Result<(), String> {
     // LIBC: oscall 0.1.13 has getpriority/setpriority on Linux only
     // (`oscall::thread::linux::{nice, set_nice}`).
     // SAFETY: plain system calls on this process, no pointers involved.
@@ -213,19 +258,10 @@ fn set_nice(nice: i32, _cmd: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
-/// Windows has priority classes rather than a niceness, and they are a
-/// property of the process being created: cargo is started "below normal",
-/// which the processes it starts inherit.
-#[cfg(windows)]
-fn set_nice(_nice: i32, cmd: &mut Command) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn set_nice(_nice: i32, _cmd: &mut Command) -> Result<(), String> {
+/// Windows has priority classes rather than a niceness, and they are given
+/// to a process when it is created: see [`Priority::lower_child`].
+#[cfg(not(unix))]
+fn set_nice(_nice: i32) -> Result<(), String> {
     Ok(())
 }
 
@@ -388,15 +424,5 @@ mod tests {
         let be2 = ioprio_rank(ioprio_value(IoPrio::BestEffort(2)));
         let realtime = ioprio_rank((1 << 13) | 7);
         assert!(realtime < be2 && be2 < none && none < be7 && be7 < idle);
-    }
-
-    #[test]
-    fn run_commands() {
-        assert!(is_run(Some("run")));
-        assert!(is_run(Some("r")));
-        assert!(is_run(Some("bench")));
-        assert!(!is_run(Some("build")));
-        assert!(!is_run(Some("test")));
-        assert!(!is_run(None));
     }
 }

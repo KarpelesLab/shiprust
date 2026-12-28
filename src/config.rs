@@ -8,6 +8,18 @@
 //!
 //! Each feature module reads and documents its own keys through the accessors
 //! here; there is no central list of keys.
+//!
+//! Cargo's own keys (`build.jobs`, `target.<triple>.linker`, ...) are read
+//! with [`Config::cargo`], in cargo's order of precedence: a `--config`
+//! argument of the command line ([`Config::with_cli`]), then the `CARGO_*`
+//! environment variable of the key, then the files.
+//!
+//! # What differs from cargo
+//!
+//! - An array that several files set is not concatenated: the nearest file
+//!   wins, as for any other value.
+//! - A relative path in a file is not known to be relative to that file.
+//! - `include` and the `[env]` and `[alias]` tables are not read.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,7 +28,10 @@ use toml::{Table, Value};
 /// The merged cargo configuration visible from a directory.
 #[derive(Debug, Default, Clone)]
 pub struct Config {
+    /// Everything, the command line's values included.
     root: Table,
+    /// What `--config` gave alone: it wins over the environment.
+    cli: Table,
 }
 
 impl Config {
@@ -40,25 +55,66 @@ impl Config {
                 merge(&mut root, table);
             }
         }
-        Config { root }
+        Config {
+            root,
+            cli: Table::new(),
+        }
+    }
+
+    /// Adds the values of `--config` arguments, each already read into a
+    /// table, in the order given: they win over the files and the
+    /// environment, and a later one wins over an earlier one.
+    pub fn with_cli(mut self, tables: Vec<Table>) -> Config {
+        let mut cli = Table::new();
+        for table in tables.into_iter().rev() {
+            merge(&mut cli, table);
+        }
+        merge(&mut cli, std::mem::take(&mut self.cli));
+        let mut root = cli.clone();
+        merge(&mut root, self.root);
+        Config { root, cli }
+    }
+
+    /// A key of cargo's own configuration, such as `build.jobs`: the
+    /// `--config` value, else the environment variable cargo reads for the
+    /// key (`CARGO_BUILD_JOBS`, as a string), else the files.
+    pub fn cargo(&self, path: &str) -> Option<Value> {
+        if let Some(value) = lookup(&self.cli, path) {
+            return Some(value.clone());
+        }
+        let name: String = path
+            .chars()
+            .map(|c| match c {
+                '.' | '-' => '_',
+                other => other.to_ascii_uppercase(),
+            })
+            .collect();
+        if let Ok(value) = std::env::var(format!("CARGO_{name}")) {
+            return Some(Value::String(value));
+        }
+        self.get(path).cloned()
+    }
+
+    /// [`Config::cargo`] for a key that holds text.
+    pub fn cargo_str(&self, path: &str) -> Option<String> {
+        match self.cargo(path)? {
+            Value::String(text) => Some(text),
+            _ => None,
+        }
     }
 
     /// Builds a configuration from TOML text (for tests).
     pub fn from_toml(text: &str) -> Result<Config, toml::de::Error> {
         Ok(Config {
             root: text.parse::<Table>()?,
+            cli: Table::new(),
         })
     }
 
     /// Looks up a dotted path in the cargo configuration, such as
     /// `build.target-dir`. Environment variables are not consulted.
     pub fn get(&self, path: &str) -> Option<&Value> {
-        let mut parts = path.split('.');
-        let mut value = self.root.get(parts.next()?)?;
-        for part in parts {
-            value = value.as_table()?.get(part)?;
-        }
-        Some(value)
+        lookup(&self.root, path)
     }
 
     /// A `[ship]` setting: the `SHIP_<KEY>` environment variable if set (as a
@@ -112,6 +168,15 @@ impl Config {
     pub fn ship_size(&self, key: &str) -> Option<u64> {
         parse_size(&self.ship_str(key)?)
     }
+}
+
+fn lookup<'a>(table: &'a Table, path: &str) -> Option<&'a Value> {
+    let mut parts = path.split('.');
+    let mut value = table.get(parts.next()?)?;
+    for part in parts {
+        value = value.as_table()?.get(part)?;
+    }
+    Some(value)
 }
 
 /// `$CARGO_HOME`, or `~/.cargo`.
@@ -219,10 +284,31 @@ mod tests {
             .parse::<Table>()
             .unwrap();
         merge(&mut near, far);
-        let cfg = Config { root: near };
+        let cfg = Config {
+            root: near,
+            cli: Table::new(),
+        };
         assert_eq!(cfg.get("ship.nice").and_then(Value::as_integer), Some(5));
         assert_eq!(cfg.get("ship.ionice").and_then(Value::as_str), Some("idle"));
         assert_eq!(cfg.get("build.jobs").and_then(Value::as_integer), Some(2));
         assert!(cfg.get("build.jobs.x").is_none());
+    }
+
+    #[test]
+    fn command_line_wins() {
+        let table = |text: &str| text.parse::<Table>().unwrap();
+        let cfg = Config::from_toml("[build]\njobs = 2\ntarget = 'a'\n[ship]\nnice = 5\n")
+            .unwrap()
+            .with_cli(vec![
+                table("build.jobs = 3"),
+                table("build.jobs = 4\nship.gc = false"),
+            ]);
+        // The later argument wins over the earlier, both over the file.
+        assert_eq!(cfg.cargo("build.jobs"), Some(Value::Integer(4)));
+        assert_eq!(cfg.get("build.target").and_then(Value::as_str), Some("a"));
+        assert_eq!(cfg.get("ship.nice").and_then(Value::as_integer), Some(5));
+        assert_eq!(cfg.get("ship.gc").and_then(Value::as_bool), Some(false));
+        assert_eq!(cfg.cargo_str("build.target").as_deref(), Some("a"));
+        assert_eq!(cfg.cargo("build.no-such-key-ship-test"), None);
     }
 }

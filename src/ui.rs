@@ -259,6 +259,7 @@ impl Shell {
     }
 
     /// Replaces the clock (for tests).
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn with_clock(mut self, now: impl FnMut() -> Instant + Send + 'static) -> Shell {
         self.now = Box::new(now);
         self
@@ -267,6 +268,7 @@ impl Shell {
     /// Replaces what asks the terminal for its width (for tests). It is
     /// asked once a second at most while the bar is drawn; `None` means 80
     /// columns.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn with_width(mut self, width: impl FnMut() -> Option<usize> + Send + 'static) -> Shell {
         self.width = Box::new(width);
         self
@@ -324,6 +326,7 @@ impl Shell {
 
     /// ``     Running `rustc --crate-name foo ...` ``: a command of the
     /// build. `-v` only.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn running_verbose<A: AsRef<OsStr>>(&mut self, program: &OsStr, args: &[A]) {
         if self.verbosity >= Verbosity::Verbose {
             self.running(program, args);

@@ -29,6 +29,7 @@ pub enum Tool {
     /// The compiler: `RUSTFLAGS`.
     Rustc,
     /// The documentation tool: `RUSTDOCFLAGS`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     Rustdoc,
 }
 

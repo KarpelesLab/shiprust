@@ -36,21 +36,9 @@
 //! free, inactive and purgeable pages. Other systems do not tell
 //! ([`available`] is `None`) and have no memory-based limit.
 //!
-//! # While cargo still runs the build
-//!
-//! [`apply`] is what remains for the path where `ship` runs the real cargo:
-//! there the build gets `available memory / mem-per-job` jobs, at least 1,
-//! through `CARGO_BUILD_JOBS`, once, when it starts. The limit only ever
-//! lowers the job count below the number of CPUs, and stands down when the
-//! count was chosen already: `-j`/`--jobs`, `CARGO_BUILD_JOBS` or
-//! `build.jobs` in the cargo configuration. When it applies, `ship` says so
-//! in one line on stderr (not with `-q`).
-//!
 //! Nothing here can fail a build.
 
-use crate::Ctx;
 use crate::config::Config;
-use std::process::Command;
 use toml::Value;
 
 /// The memory counted per job when `[ship] mem-per-job` is not set: 1.5 GiB.
@@ -62,51 +50,6 @@ const MIN_MEM_PER_JOB: u64 = 1 << 20;
 /// The `oom_score_adj` used when `[ship] oom-score-adj` is not set.
 #[cfg(any(target_os = "linux", test))]
 const DEFAULT_OOM_SCORE_ADJ: i64 = 500;
-
-/// Cargo commands that never compile anything, for which there is nothing to
-/// do here.
-const NOT_BUILDING: &[&str] = &[
-    "add",
-    "clean",
-    "config",
-    "fetch",
-    "generate-lockfile",
-    "help",
-    "info",
-    "init",
-    "locate-project",
-    "login",
-    "logout",
-    "metadata",
-    "new",
-    "owner",
-    "pkgid",
-    "remove",
-    "report",
-    "rm",
-    "search",
-    "tree",
-    "uninstall",
-    "update",
-    "vendor",
-    "version",
-    "yank",
-];
-
-/// For the cargo commands that compile: limits the parallelism of the cargo
-/// about to be run to what the available memory allows, once, and raises the
-/// `oom_score_adj` of the build.
-pub fn apply(ctx: &Ctx, cmd: &mut Command) -> Result<(), String> {
-    let Some(subcommand) = ctx.subcommand.as_deref() else {
-        return Ok(());
-    };
-    if NOT_BUILDING.contains(&subcommand) {
-        return Ok(());
-    }
-    limit_jobs(ctx, cmd);
-    raise_oom_score_adj(&ctx.cfg);
-    Ok(())
-}
 
 /// The memory to count for each build job, in bytes, from `[ship]
 /// mem-per-job`: `None` when memory-based limits are disabled. A value that
@@ -150,6 +93,7 @@ impl Memory {
     }
 
     /// A source that answers what `source` returns, in bytes.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn from_fn(source: impl FnMut() -> Option<u64> + Send + 'static) -> Memory {
         Memory(Box::new(source))
     }
@@ -225,71 +169,6 @@ fn parse_oom_score_adj(value: Option<Value>) -> Result<Option<i64>, String> {
     match adj {
         Some(adj) if (0..=1000).contains(&adj) => Ok(Some(adj)),
         _ => Err(show(&value)),
-    }
-}
-
-/// Whether the user already chose the number of jobs, in one of the places
-/// cargo reads it from.
-fn jobs_chosen(ctx: &Ctx) -> bool {
-    ctx.option("-j").is_some()
-        || ctx.option("--jobs").is_some()
-        // `-j8`
-        || ctx.subcommand_args().iter().any(|a| {
-            a.to_str()
-                .and_then(|a| a.strip_prefix("-j"))
-                .is_some_and(|n| !n.is_empty())
-        })
-        || std::env::var_os("CARGO_BUILD_JOBS").is_some()
-        || ctx.cfg.get("build.jobs").is_some()
-}
-
-/// Whether cargo was asked to be quiet.
-fn quiet(ctx: &Ctx) -> bool {
-    ctx.subcommand_args().iter().any(|a| {
-        a == "--quiet"
-            || a.to_str().is_some_and(|a| {
-                // A group of short flags, such as `-q` or `-rq`.
-                a.starts_with('-')
-                    && !a.starts_with("--")
-                    && !a.starts_with("-j")
-                    && a.contains('q')
-            })
-    })
-}
-
-/// The number of jobs `available` bytes of memory allow at `per_job` bytes
-/// each, if that is fewer than the `cpus` jobs cargo would run.
-fn job_limit(available: u64, per_job: u64, cpus: usize) -> Option<usize> {
-    let jobs = usize::try_from(available / per_job.max(1))
-        .unwrap_or(usize::MAX)
-        .max(1);
-    (jobs < cpus).then_some(jobs)
-}
-
-fn limit_jobs(ctx: &Ctx, cmd: &mut Command) {
-    let Some(per_job) = mem_per_job(&ctx.cfg) else {
-        return;
-    };
-    if jobs_chosen(ctx) {
-        return;
-    }
-    let Some(available) = available() else {
-        return;
-    };
-    let Ok(cpus) = std::thread::available_parallelism() else {
-        return;
-    };
-    if let Some(jobs) = job_limit(available, per_job, cpus.get()) {
-        cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
-        // Worth a line only when it costs real parallelism: on a machine
-        // with many cores, losing a few of them to memory is the normal case.
-        if !quiet(ctx) && jobs * 2 <= cpus.get() {
-            eprintln!(
-                "ship: {:.1} GiB of memory available, limiting build to {jobs} job{}",
-                available as f64 / (1u64 << 30) as f64,
-                if jobs == 1 { "" } else { "s" },
-            );
-        }
     }
 }
 
@@ -459,7 +338,6 @@ mod linux {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use std::ffi::OsString;
 
     const MEMINFO: &str = "\
 MemTotal:       16303428 kB
@@ -518,21 +396,6 @@ HugePages_Total:       0
         assert_eq!(parse::keyed(stat, "shmem"), None);
     }
 
-    #[test]
-    fn job_limits() {
-        const G: u64 = 1 << 30;
-        // 5.2 GiB at 2 GiB a job.
-        assert_eq!(job_limit(52 * G / 10, 2 * G, 16), Some(2));
-        assert_eq!(job_limit(8 * G, DEFAULT_MEM_PER_JOB, 16), Some(5));
-        // Never fewer than one job.
-        assert_eq!(job_limit(G / 2, 2 * G, 16), Some(1));
-        assert_eq!(job_limit(0, 2 * G, 16), Some(1));
-        // Never more than cargo would run, and nothing to say then.
-        assert_eq!(job_limit(64 * G, 2 * G, 16), None);
-        assert_eq!(job_limit(32 * G, 2 * G, 16), None);
-        assert_eq!(job_limit(G, 2 * G, 1), None);
-    }
-
     fn s(text: &str) -> Option<Value> {
         Some(Value::String(text.into()))
     }
@@ -572,44 +435,6 @@ HugePages_Total:       0
         assert_eq!(parse_oom_score_adj(s("1001")), Err("1001".into()));
     }
 
-    fn ctx(args: &[&str], config: &str) -> Ctx {
-        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        Ctx {
-            cfg: Config::from_toml(config).unwrap(),
-            cwd: Default::default(),
-            toolchain: None,
-            subcommand: args.first().and_then(|a| a.to_str()).map(str::to_string),
-            args,
-        }
-    }
-
-    #[test]
-    fn chosen_jobs() {
-        // CARGO_BUILD_JOBS in the environment of the tests would hide what
-        // is being tested.
-        if std::env::var_os("CARGO_BUILD_JOBS").is_some() {
-            return;
-        }
-        assert!(!jobs_chosen(&ctx(&["build", "--release"], "")));
-        assert!(jobs_chosen(&ctx(&["build", "-j", "4"], "")));
-        assert!(jobs_chosen(&ctx(&["build", "-j4"], "")));
-        assert!(jobs_chosen(&ctx(&["build", "--jobs=4"], "")));
-        assert!(jobs_chosen(&ctx(&["build"], "[build]\njobs = 8\n")));
-        // An argument of the program, not of cargo.
-        assert!(!jobs_chosen(&ctx(&["run", "--", "-j", "4"], "")));
-    }
-
-    #[test]
-    fn quiet_flag() {
-        assert!(quiet(&ctx(&["build", "-q"], "")));
-        assert!(quiet(&ctx(&["build", "--quiet"], "")));
-        assert!(quiet(&ctx(&["build", "-rq"], "")));
-        assert!(!quiet(&ctx(&["build", "--release"], "")));
-        assert!(!quiet(&ctx(&["build", "--frozen"], "")));
-        assert!(!quiet(&ctx(&["run", "--", "-q"], "")));
-    }
-
-    /// A stand-in for a cgroup v2 mount, of plain files.
     #[cfg(target_os = "linux")]
     struct FakeCgroups(std::path::PathBuf);
 

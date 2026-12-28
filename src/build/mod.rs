@@ -11,7 +11,7 @@
 //!
 //! It does not resolve dependencies, read configuration or parse a command
 //! line: the [`Request`] says everything, and a [`Reporter`] is told what
-//! happens ([`StderrReporter`] writes it as cargo's lines).
+//! happens (the driver's reporter writes it as cargo's lines).
 //!
 //! # The model
 //!
@@ -135,20 +135,22 @@ pub mod unit;
 #[cfg(test)]
 mod tests;
 
-// Nothing uses the re-exports until the engine is joined; drop this then.
-#[allow(unused_imports)]
-pub use exec::{Artifact, Outcome, Status, build, query_compiler};
-#[allow(unused_imports)]
+pub use exec::{Artifact, Outcome, Status, build};
 pub use input::{
     Activation, Dep, DepKind, Intent, Mode, PackageId, PackageInput, PackageKind, Request, Root,
     Selected, Toolchain, Verbosity,
 };
+pub use report::{Event, Reporter};
+pub use unit::Compiler;
+// The rest of the module's vocabulary, which its documentation and its
+// tests name; the driver needs none of it.
 #[allow(unused_imports)]
-pub use invoke::{Invocation, Invoker};
-#[allow(unused_imports)]
-pub use report::{Collector, Event, Reporter, StderrReporter};
-#[allow(unused_imports)]
-pub use unit::{Compiler, Plan, Side, Unit, UnitMode};
+pub use {
+    exec::query_compiler,
+    invoke::{Invocation, Invoker},
+    report::Collector,
+    unit::{Plan, Side, Unit, UnitMode},
+};
 
 use std::fmt;
 

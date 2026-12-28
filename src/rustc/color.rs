@@ -46,6 +46,7 @@ impl ColorChoice {
     }
 
     /// `auto`, `always` or `never`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn as_str(self) -> &'static str {
         match self {
             ColorChoice::Auto => "auto",
@@ -131,6 +132,7 @@ pub fn compiler_args(short: bool) -> CompilerArgs {
 /// but lets through (`rustdoc --test`, a compiler run without JSON):
 /// `--color=always` or `--color=never`, since that program does not see the
 /// terminal `ship` sees when its output is piped.
+#[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
 pub fn color_arg(color: bool) -> &'static str {
     if color {
         "--color=always"

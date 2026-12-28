@@ -154,11 +154,13 @@ impl Cache {
     }
 
     /// How many answers came from the cache since it was loaded.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn hits(&self) -> usize {
         self.hits
     }
 
     /// How many times the compiler had to be run since the cache was loaded.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn misses(&self) -> usize {
         self.misses
     }

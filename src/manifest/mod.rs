@@ -37,9 +37,6 @@
 //!   these into an error rather than build something else than what was
 //!   asked; see [`Workspace::unsupported`] and [`Package::unsupported`].
 
-// Nothing uses the re-exports until the engine is joined; drop this then.
-#![allow(unused_imports)]
-
 mod dependency;
 mod features;
 mod glob;
@@ -53,13 +50,21 @@ mod workspace;
 #[cfg(test)]
 mod tests;
 
-pub use dependency::{DepKind, DepSource, Dependency, GitRef};
+pub use dependency::DepKind;
 pub use features::FeatureValue;
-pub use lints::{Lint, LintLevel, Lints};
-pub use package::{Edition, Package, Publish};
+pub use package::Package;
 pub use profile::{DebugInfo, Lto, Panic, ProfileQuery, ProfileSettings, Profiles, Strip};
 pub use targets::{Target, TargetKind};
-pub use workspace::{Resolver, Workspace, find_manifest};
+pub use workspace::{Resolver, Workspace};
+// The rest of the module's vocabulary, which its documentation and its
+// tests name; nothing else needs it by name.
+#[allow(unused_imports)]
+pub use {
+    dependency::{DepSource, Dependency, GitRef},
+    lints::{Lint, LintLevel, Lints},
+    package::{Edition, Publish},
+    workspace::find_manifest,
+};
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};

@@ -1,0 +1,245 @@
+//! Carries out a command line: the driver that joins the parts of `ship`.
+//!
+//! [`main`] parses the arguments ([`crate::cli`]) and runs the command:
+//!
+//! - `build`, `check`, `run` and `test` go through [`compile`], the one
+//!   pipeline from a command line to a finished build, then [`run`] and
+//!   [`test`] start what was built;
+//! - `gc` is [`crate::gc`]'s;
+//! - `--version`, `--list`, `help` and `--explain` are answered here;
+//! - a cargo command `ship` does not have yet is refused by name.
+//!
+//! No command runs cargo.
+//!
+//! # Exit status
+//!
+//! As cargo's: 0 when the command succeeded, 101 when it failed (a build
+//! error, a failing test, something not supported), 1 for a command line
+//! that could not be read, and the status of the program for `ship run`.
+//! A build that was interrupted ends with 128 plus the signal's number.
+
+mod compile;
+mod report;
+mod run;
+mod select;
+mod test;
+
+use crate::cli::{self, Cli, Command, Global};
+use crate::config::Config;
+use crate::ui::{Shell, Verbosity};
+use crate::{Ctx, gc, toolchain};
+use std::ffi::OsString;
+use std::process::ExitCode;
+
+/// Why a command did not succeed.
+#[derive(Debug)]
+pub struct Failure {
+    /// What to print after `error: `; `None` when everything was said
+    /// already (a build that reported its own errors).
+    pub message: Option<String>,
+    /// The exit status.
+    pub code: u8,
+}
+
+impl Failure {
+    /// A failure with cargo's usual status, 101.
+    pub fn new(message: impl std::fmt::Display) -> Failure {
+        Failure {
+            message: Some(message.to_string()),
+            code: 101,
+        }
+    }
+
+    /// A failure that was reported already, ending with `code`.
+    pub fn silent(code: u8) -> Failure {
+        Failure {
+            message: None,
+            code,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Failure {
+        Failure::new(message)
+    }
+}
+
+/// What a command returns.
+pub type Outcome = Result<ExitCode, Failure>;
+
+/// What every command works with.
+pub struct Session {
+    /// The configuration, the directory and the `+toolchain`.
+    pub ctx: Ctx,
+    /// Where everything for people is printed.
+    pub shell: Shell,
+    /// The options every command has.
+    pub global: Global,
+}
+
+/// Runs `ship` with `args` (the arguments after the program's name) and
+/// gives the exit status of the process.
+pub fn main(args: &[OsString]) -> ExitCode {
+    let cli = match cli::parse(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let mut shell = Shell::stderr(Verbosity::Normal, None, &Config::default());
+            shell.error(&error);
+            return ExitCode::from(error.exit_code());
+        }
+    };
+    let Cli {
+        toolchain,
+        global,
+        command,
+    } = cli;
+    let mut session = match Session::new(toolchain, global) {
+        Ok(session) => session,
+        Err(failed) => {
+            let (mut shell, message) = *failed;
+            shell.error(message);
+            return ExitCode::from(101);
+        }
+    };
+    let result = match command {
+        Command::Build(args) => compile::build_command(&mut session, &args, false),
+        Command::Check(args) => compile::build_command(&mut session, &args, true),
+        Command::Run(args) => run::run(&mut session, &args),
+        Command::Test(args) => test::test(&mut session, &args),
+        Command::Gc(args) => gc::main(&session.ctx, &args).map_err(Failure::from),
+        Command::Unsupported(name) => {
+            // Not an `error:` line: the command is right, `ship` is behind.
+            session
+                .shell
+                .diagnostics(&format!("ship: `{name}` is not supported yet"));
+            Err(Failure::silent(101))
+        }
+        Command::Help(topic) => {
+            print!("{}", cli::help(topic));
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Version { verbose } => version(&session, verbose),
+        Command::List => {
+            print!("{}", cli::list());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Explain(code) => explain(&session, &code),
+    };
+    session.shell.finish_progress();
+    match result {
+        Ok(code) => code,
+        Err(failure) => {
+            if let Some(message) = failure.message {
+                session.shell.error(message);
+            }
+            ExitCode::from(failure.code)
+        }
+    }
+}
+
+impl Session {
+    /// Changes to the directory of `-C`, loads the configuration with the
+    /// `--config` arguments on top, and opens the shell. On failure, a
+    /// shell to say why with.
+    fn new(toolchain: Option<String>, global: Global) -> Result<Session, Box<(Shell, String)>> {
+        let verbosity = Verbosity::from_flags(global.verbose, global.quiet);
+        let fail = |message: String| {
+            let shell = Shell::stderr(verbosity, global.color, &Config::default());
+            Err(Box::new((shell, message)))
+        };
+        if let Some(dir) = &global.directory
+            && let Err(e) = std::env::set_current_dir(dir)
+        {
+            return fail(format!(
+                "could not change to directory `{}`: {e}",
+                dir.display()
+            ));
+        }
+        let cwd = match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(e) => return fail(format!("cannot find the current directory: {e}")),
+        };
+        let mut tables = Vec::new();
+        for arg in &global.config {
+            // As in cargo: a value that names a file is a file to load.
+            let file = cwd.join(arg);
+            let table = if file.is_file() {
+                std::fs::read_to_string(&file)
+                    .map_err(|e| e.to_string())
+                    .and_then(|text| text.parse::<toml::Table>().map_err(|e| e.to_string()))
+                    .map_err(|e| format!("failed to load --config file `{}`: {e}", file.display()))
+            } else {
+                cli::config_inline(arg)
+            };
+            match table {
+                Ok(table) => tables.push(table),
+                Err(message) => return fail(message),
+            }
+        }
+        let cfg = Config::load(&cwd).with_cli(tables);
+        let shell = Shell::stderr(verbosity, global.color, &cfg);
+        Ok(Session {
+            ctx: Ctx {
+                cfg,
+                cwd,
+                toolchain,
+            },
+            shell,
+            global,
+        })
+    }
+}
+
+/// `ship --version`: `ship 0.0.0`; with `-v`, also what `ship` was built
+/// for and the compiler it would build with here.
+fn version(session: &Session, verbose: bool) -> Outcome {
+    let version = env!("CARGO_PKG_VERSION");
+    println!("ship {version}");
+    if verbose {
+        println!("release: {version}");
+        println!("host: {}", toolchain::host_triple());
+        match toolchain::select(&session.ctx) {
+            Ok(selected) => {
+                let mut cache = crate::rustc::cache::Cache::disabled();
+                match crate::rustc::version::Version::query(&selected.rustc, &mut cache) {
+                    Ok(rustc) => println!("rustc: {} ({})", rustc.short, selected.rustc.display()),
+                    Err(e) => println!("rustc: {} ({e})", selected.rustc.display()),
+                }
+                println!("toolchain: {} ({})", selected.name, selected.source);
+            }
+            Err(e) => println!("rustc: none ({e})"),
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `ship --explain CODE`: what the selected compiler says of an error
+/// code.
+fn explain(session: &Session, code: &str) -> Outcome {
+    let selected = toolchain::select(&session.ctx)?;
+    let mut cmd = std::process::Command::new(&selected.rustc);
+    selected.apply_env(&mut cmd);
+    let status = cmd
+        .arg("--explain")
+        .arg(code)
+        .status()
+        .map_err(|e| format!("could not run `{}`: {e}", selected.rustc.display()))?;
+    Ok(exit_code_of(status))
+}
+
+/// The exit status to end with after a program `ship` ran ended with
+/// `status`: its own, or 128 plus the signal that ended it.
+pub fn exit_code_of(status: std::process::ExitStatus) -> ExitCode {
+    if let Some(code) = status.code() {
+        return ExitCode::from((code & 0xff) as u8);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return ExitCode::from((128 + signal).clamp(0, 255) as u8);
+        }
+    }
+    ExitCode::from(101)
+}

@@ -51,6 +51,7 @@ impl Invocation {
     }
 
     /// The arguments as text, for tests and messages.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn args_lossy(&self) -> Vec<String> {
         self.args
             .iter()
@@ -431,6 +432,34 @@ impl<'a> Invoker<'a> {
         set("CARGO_PKG_VERSION_MINOR", parts.next().unwrap_or(""));
         set("CARGO_PKG_VERSION_PATCH", parts.next().unwrap_or(""));
         set("CARGO_PKG_VERSION_PRE", pre);
+    }
+
+    /// The variables a program built by `unit` is run with, by `ship run`
+    /// and `ship test`, as cargo sets them: those of the package, `OUT_DIR`
+    /// when the package has a build script, and the dynamic library
+    /// search path with the directories of the build first (the profile
+    /// directory, the `out` directories of the unit's dependencies, where
+    /// a `dylib` dependency is) and the libraries of the toolchain.
+    pub fn run_env(&self, unit: usize) -> Vec<(String, OsString)> {
+        let of = &self.plan.units[unit];
+        let mut env: Vec<(String, OsString)> = Vec::new();
+        self.package_env(self.package(of), &mut env);
+        let side = self.plan.placement(self.req, unit);
+        let mut dirs = vec![self.plan.layout.base(side).clone()];
+        for dep in &of.deps {
+            match dep.role {
+                DepRole::OwnScript => {
+                    env.push(("OUT_DIR".to_string(), self.out_dir(dep.unit).into()));
+                }
+                DepRole::Extern(_) => dirs.push(self.out_dir(dep.unit)),
+                _ => {}
+            }
+        }
+        let host = &self.compiler.version.host;
+        dirs.push(self.info(unit).target_libdir());
+        dirs.push(self.compiler.host.sysroot_dylib_dir(host));
+        env.push((dylib_path_var(host).to_string(), self.dylib_path(dirs)));
+        env
     }
 
     /// The compiler run of a unit. `outputs` gives what the build scripts

@@ -212,6 +212,7 @@ pub enum Intent {
     /// `ship test`.
     Test,
     /// `ship bench`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     Bench,
 }
 
@@ -255,6 +256,7 @@ pub struct Toolchain {
 
 impl Toolchain {
     /// `rustc` and `rustdoc` from `PATH`, no wrapper.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn from_path() -> Toolchain {
         Toolchain {
             rustc: PathBuf::from("rustc"),
@@ -315,4 +317,8 @@ pub struct Request {
     /// The value of `CARGO` for the compiler and build scripts. `None` uses
     /// the running executable: `ship` stands in for cargo.
     pub cargo_exe: Option<PathBuf>,
+    /// The priority to start compilers and build scripts with, where a
+    /// process does not inherit it from `ship`
+    /// ([`crate::prio::Priority::lower_child`]).
+    pub priority: crate::prio::Priority,
 }

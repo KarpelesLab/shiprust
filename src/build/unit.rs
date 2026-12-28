@@ -5,9 +5,7 @@
 //! pure: it reads nothing but its arguments.
 
 use super::hash::StableHasher;
-use super::input::{
-    Activation, DepKind, Mode, PackageInput, PackageKind, Request, Selected, Verbosity,
-};
+use super::input::{Activation, DepKind, Mode, PackageInput, PackageKind, Request, Selected};
 use super::{Error, Result};
 use crate::manifest::{
     DebugInfo, Lto, Panic, ProfileQuery, ProfileSettings, Strip, Target, TargetKind,
@@ -226,6 +224,7 @@ pub struct Plan {
     pub layout: Layout,
     /// The selected targets left out because their `required-features` are
     /// off: package index and target name.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub skipped: Vec<(usize, String)>,
 }
 
@@ -1099,6 +1098,26 @@ impl Plan {
         }
     }
 
+    /// A unit as cargo's progress bar names it: the package, and what of it
+    /// when that is not the library: `foo`, `foo(build.rs)`, `foo(build)`,
+    /// `foo(bin)`, `foo(test)`.
+    pub fn short_name(&self, req: &Request, unit: usize) -> String {
+        let of = &self.units[unit];
+        let package = &req.packages[of.pkg];
+        let target = &package.manifest.targets[of.target];
+        let what = match (target.kind, of.mode) {
+            (TargetKind::CustomBuild, UnitMode::RunBuildScript) => "(build)",
+            (TargetKind::CustomBuild, _) => "(build.rs)",
+            (_, mode) if mode.is_test() => "(test)",
+            (TargetKind::Lib, _) => "",
+            (TargetKind::Bin, _) => "(bin)",
+            (TargetKind::Example, _) => "(example)",
+            (TargetKind::Test, _) => "(test)",
+            (TargetKind::Bench, _) => "(bench)",
+        };
+        format!("{}{what}", package.id.name)
+    }
+
     /// The package of a unit as status lines show it: `foo v1.0.0 (/dir)`
     /// for local packages, `foo v1.0.0` for the others.
     pub fn package_label(&self, req: &Request, unit: usize) -> String {
@@ -1113,9 +1132,4 @@ pub(super) fn package_label(package: &PackageInput) -> String {
     } else {
         package.id.to_string()
     }
-}
-
-/// Whether `-v` was given.
-pub(super) fn verbose(req: &Request) -> bool {
-    req.verbosity >= Verbosity::Verbose
 }

@@ -115,6 +115,7 @@ impl Scratch {
             incremental: Some(false),
             toolchain: Toolchain::from_path(),
             cargo_exe: Some(PathBuf::from("/opt/ship/bin/ship")),
+            priority: crate::prio::Priority::unchanged(),
         }
     }
 

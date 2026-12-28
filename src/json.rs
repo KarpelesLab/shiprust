@@ -42,6 +42,7 @@ impl Value {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Number(n) => Some(*n),

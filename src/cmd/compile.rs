@@ -1,0 +1,744 @@
+//! From a command line to a finished build: the pipeline `build`, `check`,
+//! `run` and `test` share.
+//!
+//! [`prepare`] does what does not depend on the targets: it selects the
+//! toolchain, loads the workspace, settles the target directory, asks the
+//! compiler who it is, resolves the dependencies (writing `Cargo.lock`
+//! when it changed) and works out the packages the command is about.
+//! [`build`] then takes the targets to build ([`super::select::targets`],
+//! or the one binary of `ship run`), downloads what they need, resolves
+//! the features, and runs the build.
+//!
+//! # Settings
+//!
+//! Each is read where cargo reads it, the first that is set:
+//!
+//! | what | from |
+//! |------|------|
+//! | target directory | `--target-dir`, `CARGO_TARGET_DIR`, `build.target-dir` (`CARGO_BUILD_TARGET_DIR`), then `ship`'s per-project directory ([`crate::target`]) |
+//! | jobs | `-j`, `build.jobs` (`CARGO_BUILD_JOBS`), the number of processors |
+//! | target | `--target`, `build.target` (`CARGO_BUILD_TARGET`) |
+//! | extra compiler flags | `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, `target.<triple>.rustflags`, `target.<cfg>.rustflags`, `build.rustflags` |
+//! | linker | `target.<triple>.linker` (`CARGO_TARGET_<TRIPLE>_LINKER`), `target.<cfg>.linker` |
+//! | incremental | `CARGO_INCREMENTAL`, `build.incremental`, the profile |
+//! | compiler wrappers | `RUSTC_WRAPPER`, `build.rustc-wrapper`; `RUSTC_WORKSPACE_WRAPPER`, `build.rustc-workspace-wrapper` |
+//! | offline | `--offline`, `--frozen`, `net.offline` |
+//!
+//! # What differs from cargo
+//!
+//! - A relative `build.target-dir` is taken from the current directory
+//!   (cargo: from the directory of the file that sets it).
+//! - `[profile]` tables of the configuration files (not of `Cargo.toml`)
+//!   are not applied: a warning says so.
+//! - `--artifact-dir` and `--future-incompat-report` are refused as not
+//!   supported yet, like what the command line parser refuses.
+//! - The line ``Locking N packages to latest compatible versions`` is not
+//!   followed by cargo's notes on versions that are behind the latest.
+
+use super::report::ShellReporter;
+use super::select::{self, Packages, Roots};
+use super::{Failure, Outcome, Session};
+use crate::build::{self, Intent, Mode};
+use crate::cfgexpr::{CfgSet, Platform};
+use crate::cli::{BuildArgs, Jobs, MessageFormat};
+use crate::config::Config;
+use crate::lock::PackageId;
+use crate::manifest::{self, TargetKind, Workspace};
+use crate::prio::Priority;
+use crate::registry::{self, Registry};
+use crate::resolve::{
+    self, CliFeatures, Context, FeatureRequest, Location, LockStatus, Resolve, ResolveOptions,
+    RustVersion, RustVersionPolicy, Sources, TargetCfg,
+};
+use crate::rustc::flags::{self, Tool};
+use crate::ui::{self, Verbosity};
+use crate::{gc, mem, sched, target, toolchain};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+use toml::Value;
+
+/// What a command is about, before its targets are chosen.
+pub struct Prepared {
+    /// The workspace.
+    pub ws: Workspace,
+    /// Its resolved dependency graph.
+    pub resolved: Resolve,
+    /// The registry client, for the downloads.
+    registry: Registry,
+    /// The members the command line selects.
+    pub packages: Packages,
+    /// The toolchain.
+    pub toolchain: toolchain::Selected,
+    /// The compiler and the platforms of the build.
+    compiler: build::Compiler,
+    /// The target directory.
+    target_dir: PathBuf,
+    /// The profile's name.
+    profile: String,
+    /// `--target`.
+    target: Option<String>,
+    /// The extra compiler flags.
+    rustflags: Vec<String>,
+}
+
+/// Whose priority to lower for a build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lower {
+    /// The whole of `ship`, and so what it starts after the build too
+    /// (tests).
+    Everything,
+    /// The build alone, where that can be done: `ship run` goes on to
+    /// become the program it built, which keeps the priority `ship` was
+    /// started with.
+    BuildOnly,
+}
+
+/// A value of the cargo configuration as text, whatever its type.
+fn text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// A list of arguments from the configuration: an array of strings, or one
+/// string split at spaces.
+fn arg_list(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items.iter().map(text).collect(),
+        Value::String(text) => flags::split_flags(text),
+        _ => Vec::new(),
+    }
+}
+
+/// `target.<triple>.<key>`, then the first `target.<cfg(..)>.<key>` whose
+/// expression holds for the platform.
+fn target_setting(cfg: &Config, triple: &str, cfgs: Option<&CfgSet>, key: &str) -> Option<Value> {
+    // The triple of the variable's name: upper case, `-` and `.` as `_`.
+    if let Some(value) = cfg.cargo(&format!("target.{triple}.{key}")) {
+        return Some(value);
+    }
+    let cfgs = cfgs?;
+    let table = cfg.get("target")?.as_table()?;
+    table
+        .iter()
+        .filter(|(name, _)| name.starts_with("cfg("))
+        .filter(|(name, _)| Platform::parse(name).is_ok_and(|p| p.matches(triple, cfgs)))
+        .find_map(|(_, value)| value.as_table()?.get(key).cloned())
+}
+
+/// Whether the configuration has a `[target.'cfg(..)']` table at all.
+fn has_cfg_tables(cfg: &Config) -> bool {
+    cfg.get("target")
+        .and_then(Value::as_table)
+        .is_some_and(|table| table.keys().any(|name| name.starts_with("cfg(")))
+}
+
+fn cfg_set(info: &crate::rustc::target::TargetInfo) -> Result<CfgSet, Failure> {
+    CfgSet::from_rustc(&info.cfg_lines.join("\n"))
+        .map_err(|e| Failure::new(format!("cannot read the compiler's cfg values: {e}")))
+}
+
+/// The number of jobs: `-j`, else `build.jobs`, else one per processor.
+fn job_count(cfg: &Config, flag: Option<Jobs>) -> Result<usize, Failure> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if let Some(jobs) = flag {
+        return Ok(jobs.resolve(cpus));
+    }
+    let Some(value) = cfg.cargo("build.jobs") else {
+        return Ok(cpus);
+    };
+    let invalid = || Failure::new(format!("invalid value for `build.jobs`: {}", text(&value)));
+    let number = match &value {
+        Value::Integer(n) => *n,
+        Value::String(word) if word == "default" => return Ok(cpus),
+        Value::String(number) => number.trim().parse().map_err(|_| invalid())?,
+        _ => return Err(invalid()),
+    };
+    let jobs = match number {
+        0 => return Err(Failure::new("jobs may not be 0")),
+        n if n > 0 => Jobs::Count(u32::try_from(n).map_err(|_| invalid())?),
+        n => Jobs::FewerThanCpus(u32::try_from(n.unsigned_abs()).map_err(|_| invalid())?),
+    };
+    Ok(jobs.resolve(cpus))
+}
+
+/// A boolean of cargo's configuration or environment.
+fn flag_value(value: &Value) -> Option<bool> {
+    match value {
+        Value::Boolean(b) => Some(*b),
+        Value::Integer(i) => Some(*i != 0),
+        Value::String(s) => match s.as_str() {
+            "1" | "true" => Some(true),
+            "0" | "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A program named by the environment variable `var` or the configuration
+/// key `key`; empty is none.
+fn program(cfg: &Config, var: &str, key: &str) -> Option<PathBuf> {
+    let value = match std::env::var_os(var) {
+        Some(value) => value,
+        None => cfg.cargo_str(key)?.into(),
+    };
+    (!value.is_empty()).then(|| PathBuf::from(value))
+}
+
+/// Where packages come from: crates.io through `registry`, and git
+/// repositories through ship's git cache, which says what it fetches
+/// unless `quiet`.
+fn sources(registry: &Registry, quiet: bool) -> Sources<'_> {
+    let mut sources = Sources::with_registry(registry);
+    let options = crate::git::Options {
+        offline: registry.options().offline,
+        quiet,
+    };
+    sources.enable_git(None, options);
+    sources
+}
+
+/// Selects the toolchain, loads and resolves the workspace, and works out
+/// which packages the command line is about.
+pub fn prepare(
+    session: &mut Session,
+    args: &BuildArgs,
+    intent: Intent,
+) -> Result<Prepared, Failure> {
+    let cfg = &session.ctx.cfg;
+    let shell = &mut session.shell;
+    if args.artifact_dir.is_some() {
+        return Err(Failure::new("`--artifact-dir` is not supported yet"));
+    }
+    if args.future_incompat_report {
+        return Err(Failure::new(
+            "`--future-incompat-report` is not supported yet",
+        ));
+    }
+    if cfg.get("profile").is_some() {
+        shell.warning(
+            "`[profile]` tables in the cargo configuration are not supported yet and are \
+             ignored; set profiles in `Cargo.toml`",
+        );
+    }
+
+    let toolchain = toolchain::select(&session.ctx)?;
+    for warning in &toolchain.warnings {
+        shell.warning(warning);
+    }
+    // What keeps every process of the build on the toolchain, the
+    // programs `ship run` and `ship test` start included.
+    for (name, value) in &toolchain.env {
+        // SAFETY: `ship` has started no thread yet: the registry client,
+        // the scheduler and the build thread all come later.
+        unsafe { std::env::set_var(name, value) };
+    }
+
+    let ws =
+        Workspace::load(&session.ctx.cwd, args.manifest_path.as_deref()).map_err(Failure::new)?;
+    for warning in ws.warnings() {
+        shell.warning(warning);
+    }
+    let unsupported = ws.unsupported();
+    if !unsupported.is_empty() {
+        let lines: Vec<String> = unsupported.iter().map(|u| u.to_string()).collect();
+        return Err(Failure::new(lines.join("\n")));
+    }
+
+    let profile = match args.profile_name() {
+        Some(name) => name.to_string(),
+        None if intent == Intent::Test => "test".to_string(),
+        None => "dev".to_string(),
+    };
+    if !ws.profiles.contains(&profile) {
+        return Err(Failure::new(format!("profile `{profile}` is not defined")));
+    }
+
+    let target_dir = match &args.target_dir {
+        Some(dir) => session.ctx.cwd.join(dir),
+        None => {
+            let env = std::env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty());
+            let configured = env
+                .map(PathBuf::from)
+                .or_else(|| cfg.cargo_str("build.target-dir").map(PathBuf::from));
+            match configured {
+                Some(dir) => session.ctx.cwd.join(dir),
+                None => target::default_dir(cfg, &ws.root_dir)?,
+            }
+        }
+    };
+
+    let target = match &args.target {
+        Some(target) => Some(target.clone()),
+        None => match cfg.cargo("build.target") {
+            None => None,
+            Some(Value::String(target)) => Some(target),
+            Some(Value::Array(list)) => match list.as_slice() {
+                [] => None,
+                [one] => Some(text(one)),
+                _ => {
+                    return Err(Failure::new(
+                        "building for several targets at once (`build.target`) is not \
+                         supported yet",
+                    ));
+                }
+            },
+            Some(other) => {
+                return Err(Failure::new(format!(
+                    "invalid value for `build.target`: {other}"
+                )));
+            }
+        },
+    };
+
+    // Who the compiler is, then the flags (which may depend on its
+    // platform), then what the platforms look like with them.
+    let rustc = &toolchain.rustc;
+    let plain =
+        build::exec::query_compiler_in(&target_dir, rustc, None, &[]).map_err(Failure::new)?;
+    let host_triple = plain.version.host.clone();
+    let triple = target.clone().unwrap_or_else(|| host_triple.clone());
+    let cfg_tables = has_cfg_tables(cfg);
+    let probe = if cfg_tables && target.is_some() {
+        Some(
+            build::exec::query_compiler_in(&target_dir, rustc, target.as_deref(), &[])
+                .map_err(Failure::new)?,
+        )
+    } else {
+        None
+    };
+    let probed_cfg = match (&probe, cfg_tables) {
+        (Some(compiler), _) => Some(cfg_set(&compiler.target)?),
+        (None, true) => Some(cfg_set(&plain.host)?),
+        (None, false) => None,
+    };
+    let rustflags = match flags::env_flags(Tool::Rustc, |name| std::env::var(name).ok()) {
+        Some(flags) => flags,
+        None => target_setting(cfg, &triple, probed_cfg.as_ref(), "rustflags")
+            .or_else(|| cfg.cargo("build.rustflags"))
+            .map(|value| arg_list(&value))
+            .unwrap_or_default(),
+    };
+    let compiler = if rustflags.is_empty() && target.is_none() {
+        plain
+    } else {
+        build::exec::query_compiler_in(&target_dir, rustc, target.as_deref(), &rustflags)
+            .map_err(Failure::new)?
+    };
+
+    let mut options = registry::Options::from_config(cfg).map_err(Failure::new)?;
+    options.offline |= session.global.is_offline();
+    let offline = options.offline;
+    let registry = Registry::with_options(options);
+    let version = &compiler.version;
+    let resolve_options = ResolveOptions {
+        locked: session.global.is_locked(),
+        rust_version_policy: RustVersionPolicy::from_config(cfg),
+        toolchain: Some(RustVersion {
+            major: version.major,
+            minor: version.minor,
+            patch: version.patch,
+        }),
+    };
+    let lock_path = ws.root_dir.join("Cargo.lock");
+    let previous = match std::fs::read_to_string(&lock_path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(Failure::new(format!(
+                "failed to read {}: {e}",
+                lock_path.display()
+            )));
+        }
+    };
+    let quiet = shell.verbosity() == Verbosity::Quiet;
+    let mut sources = sources(&registry, quiet);
+    let mut announced = offline;
+    let resolved = resolve::resolve(
+        &ws,
+        previous.as_deref(),
+        &mut sources,
+        &resolve_options,
+        &mut |_| {
+            if !std::mem::replace(&mut announced, true) {
+                shell.status("Updating", "crates.io index");
+            }
+        },
+    )
+    .map_err(Failure::new)?;
+    drop(sources);
+    report_lock(shell, &resolved);
+    resolved.write_lock().map_err(|e| {
+        Failure::new(format!(
+            "failed to write {}: {e}",
+            resolved.lock_path().display()
+        ))
+    })?;
+
+    let packages = select::packages(&resolved, &ws.root_dir, args, shell)?;
+    Ok(Prepared {
+        ws,
+        resolved,
+        registry,
+        packages,
+        toolchain,
+        compiler,
+        target_dir,
+        profile,
+        target,
+        rustflags,
+    })
+}
+
+/// Says what changed in the lock file, as cargo does.
+fn report_lock(shell: &mut ui::Shell, resolved: &Resolve) {
+    let remote = |id: &&PackageId| id.source.is_some();
+    let label = |id: &PackageId| format!("{} v{}", id.name, id.version);
+    match resolved.lock_status() {
+        LockStatus::Unchanged => {}
+        LockStatus::Created => {
+            let count = resolved
+                .packages()
+                .iter()
+                .filter(|package| remote(&&package.id))
+                .count();
+            if count > 0 {
+                shell.status(
+                    "Locking",
+                    format_args!(
+                        "{} to latest compatible version{}",
+                        ui::plural(count, "package"),
+                        if count == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+        }
+        LockStatus::Updated => {
+            let (added, removed) = resolved.lock_changes();
+            let count = added.iter().filter(remote).count();
+            if count > 0 {
+                shell.status(
+                    "Locking",
+                    format_args!(
+                        "{} to latest compatible version{}",
+                        ui::plural(count, "package"),
+                        if count == 1 { "" } else { "s" }
+                    ),
+                );
+            }
+            for id in added {
+                shell.status("Adding", label(id));
+            }
+            for id in removed {
+                shell.status("Removing", label(id));
+            }
+        }
+    }
+}
+
+/// The identifier the build engine knows a package by.
+fn build_id(resolved: &Resolve, id: &PackageId) -> build::PackageId {
+    let source = match resolved.get(id).map(|package| &package.summary.location) {
+        Some(Location::Path(dir)) => format!("path+{}", dir.display()),
+        _ => match &id.source {
+            Some(source) => source.to_string(),
+            None => "path".to_string(),
+        },
+    };
+    build::PackageId::new(id.name.clone(), id.version.to_string(), source)
+}
+
+fn build_dep_kind(kind: manifest::DepKind) -> build::DepKind {
+    match kind {
+        manifest::DepKind::Normal => build::DepKind::Normal,
+        manifest::DepKind::Dev => build::DepKind::Dev,
+        manifest::DepKind::Build => build::DepKind::Build,
+    }
+}
+
+/// Whether building `roots` takes the dev-dependencies of their packages:
+/// tests, examples and benchmarks do.
+fn needs_dev(roots: &Roots) -> bool {
+    roots.iter().flat_map(|(_, targets)| targets).any(|target| {
+        matches!(target.mode, Mode::Test | Mode::CheckTest)
+            || matches!(
+                target.kind,
+                TargetKind::Example | TargetKind::Test | TargetKind::Bench
+            )
+    })
+}
+
+/// Builds `roots`: downloads what they need, resolves the features, and
+/// runs the compilers. `Ok` holds what the build came to, failed or not;
+/// `Err` is for a build that could not be started.
+pub fn build(
+    session: &mut Session,
+    prepared: &Prepared,
+    args: &BuildArgs,
+    roots: Roots,
+    lower: Lower,
+) -> Result<build::Outcome, Failure> {
+    let cfg = &session.ctx.cfg;
+    let shell = &mut session.shell;
+    let resolved = &prepared.resolved;
+    let compiler = &prepared.compiler;
+    let dev = needs_dev(&roots);
+    let members: Vec<PackageId> = prepared
+        .packages
+        .members
+        .iter()
+        .map(|member| member.id.clone())
+        .collect();
+
+    let host_cfg = cfg_set(&compiler.host)?;
+    let target_cfg = cfg_set(&compiler.target)?;
+    let host = TargetCfg {
+        triple: &compiler.version.host,
+        cfg: &host_cfg,
+    };
+    let target = TargetCfg {
+        triple: prepared.target.as_deref().unwrap_or(&compiler.version.host),
+        cfg: &target_cfg,
+    };
+
+    // The sources.
+    let needed = resolved.reachable(&members, dev, &[target, host]);
+    let quiet = shell.verbosity() == Verbosity::Quiet;
+    let mut sources = sources(&prepared.registry, quiet);
+    let before = prepared.registry.stats();
+    let started = Instant::now();
+    let mut announced = false;
+    let loaded = resolve::load_packages(resolved, &needed, &mut sources, &mut |progress| {
+        if progress.bytes > 0 && !std::mem::replace(&mut announced, true) {
+            shell.status("Downloading", "crates ...");
+        }
+        if announced {
+            shell.download_progress(progress.done, progress.total, progress.bytes);
+        }
+    });
+    shell.finish_progress();
+    let packages = loaded.map_err(Failure::new)?;
+    let after = prepared.registry.stats();
+    let downloaded = after.crate_downloads - before.crate_downloads;
+    if downloaded > 0 {
+        shell.downloaded(
+            usize::try_from(downloaded).unwrap_or(usize::MAX),
+            after.crate_bytes - before.crate_bytes,
+            started.elapsed(),
+        );
+    }
+
+    // The features.
+    let cli = CliFeatures::parse(&args.features, args.all_features, args.no_default_features)
+        .map_err(Failure::new)?;
+    let request = FeatureRequest {
+        members: &members,
+        cli: &cli,
+        dev,
+        target,
+        host,
+    };
+    let activation =
+        resolve::resolve_features(resolved, &packages, &request).map_err(Failure::new)?;
+
+    // The packages of the build.
+    let mut inputs: Vec<build::PackageInput> = Vec::new();
+    for active in activation.packages() {
+        let side = build::Activation {
+            features: active.features.clone(),
+            deps: active
+                .deps
+                .iter()
+                .map(|dep| build::Dep {
+                    extern_name: dep.extern_name.clone(),
+                    package: build_id(resolved, &dep.id),
+                    kind: build_dep_kind(dep.kind),
+                })
+                .collect(),
+        };
+        let id = build_id(resolved, &active.id);
+        let index = match inputs.iter().position(|input| input.id == id) {
+            Some(index) => index,
+            None => {
+                let package = resolved.get(&active.id).ok_or_else(|| {
+                    Failure::new(format!("package `{}` is not in the graph", active.id))
+                })?;
+                let manifest = packages.get(&active.id).ok_or_else(|| {
+                    Failure::new(format!("package `{}` was not loaded", active.id))
+                })?;
+                let kind = if package.member {
+                    build::PackageKind::Member
+                } else if package.summary.location.is_path() {
+                    build::PackageKind::Path
+                } else {
+                    build::PackageKind::Registry
+                };
+                inputs.push(build::PackageInput {
+                    id,
+                    manifest: (**manifest).clone(),
+                    kind,
+                    target: None,
+                    host: None,
+                });
+                inputs.len() - 1
+            }
+        };
+        match active.context {
+            Context::Target => inputs[index].target = Some(side),
+            Context::Host => inputs[index].host = Some(side),
+        }
+    }
+    if !args.ignore_rust_version {
+        check_rust_version(&inputs, &compiler.version)?;
+    }
+
+    let jobs = job_count(cfg, args.jobs)?;
+    let mut sched_options = sched::Options::from_config(cfg);
+    sched_options.jobs = jobs;
+    sched_options.keep_going = args.keep_going;
+    let priority = Priority::from_config(cfg);
+    // The variable is `CARGO_INCREMENTAL`, without `BUILD`, and wins.
+    let incremental = std::env::var("CARGO_INCREMENTAL")
+        .ok()
+        .map(Value::String)
+        .or_else(|| cfg.cargo("build.incremental"));
+    let host_triple = compiler.version.host.as_str();
+    let linker_for = |triple: &str, cfgs: &CfgSet| {
+        target_setting(cfg, triple, Some(cfgs), "linker").map(|value| PathBuf::from(text(&value)))
+    };
+    let request = build::Request {
+        packages: inputs,
+        roots: roots
+            .into_iter()
+            .map(|(id, targets)| build::Root {
+                package: build_id(resolved, &id),
+                targets,
+            })
+            .collect(),
+        profile: prepared.profile.clone(),
+        profiles: prepared.ws.profiles.clone(),
+        target: prepared.target.clone(),
+        target_dir: prepared.target_dir.clone(),
+        workspace_root: prepared.ws.root_dir.clone(),
+        sched: sched_options,
+        verbosity: match shell.verbosity() {
+            Verbosity::Quiet => build::Verbosity::Quiet,
+            Verbosity::Normal => build::Verbosity::Normal,
+            Verbosity::Verbose => build::Verbosity::Verbose,
+            Verbosity::VeryVerbose => build::Verbosity::VeryVerbose,
+        },
+        color: shell.color(),
+        short_messages: args.message_format == MessageFormat::Short,
+        rustflags: prepared.rustflags.clone(),
+        linker: linker_for(target.triple, &target_cfg),
+        host_linker: prepared
+            .target
+            .as_ref()
+            .and_then(|_| linker_for(host_triple, &host_cfg)),
+        incremental: incremental.as_ref().and_then(flag_value),
+        toolchain: build::Toolchain {
+            rustc: prepared.toolchain.rustc.clone(),
+            rustdoc: prepared.toolchain.rustdoc.clone().unwrap_or_else(|| {
+                let name = format!("rustdoc{}", std::env::consts::EXE_SUFFIX);
+                prepared.toolchain.rustc.with_file_name(name)
+            }),
+            wrapper: program(cfg, "RUSTC_WRAPPER", "build.rustc-wrapper"),
+            workspace_wrapper: program(
+                cfg,
+                "RUSTC_WORKSPACE_WRAPPER",
+                "build.rustc-workspace-wrapper",
+            ),
+        },
+        cargo_exe: None,
+        priority,
+    };
+
+    // The build is about to start compilers: clean up behind older ones,
+    // and make this one the first to go if memory runs out.
+    gc::auto(&session.ctx);
+    mem::raise_oom_score_adj(cfg);
+    let mut reporter = ShellReporter::new(shell);
+    let result = match lower {
+        Lower::Everything => {
+            priority.lower_self();
+            build::build(&request, &mut reporter)
+        }
+        // Priorities belong to threads here: the build gets one of its
+        // own, and this one keeps its priority for the program to run.
+        Lower::BuildOnly if cfg!(target_os = "linux") => std::thread::scope(|scope| {
+            let build = scope.spawn(|| {
+                priority.lower_self();
+                build::build(&request, &mut reporter)
+            });
+            build
+                .join()
+                .unwrap_or_else(|_| Err(build::Error::new("the build stopped unexpectedly")))
+        }),
+        // Elsewhere each compiler is given its priority when it is
+        // started (Windows), or the build is not lowered at all.
+        Lower::BuildOnly => build::build(&request, &mut reporter),
+    };
+    session.shell.finish_progress();
+    result.map_err(Failure::new)
+}
+
+/// Refuses packages that need a newer compiler than the one in use, as
+/// cargo does.
+fn check_rust_version(
+    packages: &[build::PackageInput],
+    version: &crate::rustc::version::Version,
+) -> Result<(), Failure> {
+    let have = RustVersion {
+        major: version.major,
+        minor: version.minor,
+        patch: version.patch,
+    };
+    let mut newer = Vec::new();
+    for package in packages {
+        let Some(text) = &package.manifest.rust_version else {
+            continue;
+        };
+        if let Some(wanted) = RustVersion::parse(text)
+            && !wanted.is_compatible_with(&have)
+        {
+            newer.push(format!(
+                "  {}@{} requires rustc {text}",
+                package.id.name, package.id.version
+            ));
+        }
+    }
+    if newer.is_empty() {
+        return Ok(());
+    }
+    let noun = if newer.len() == 1 {
+        "package"
+    } else {
+        "packages"
+    };
+    Err(Failure::new(format!(
+        "rustc {} is not supported by the following {noun}:\n{}\n\
+         Pass `--ignore-rust-version` to build anyway.",
+        version.release,
+        newer.join("\n")
+    )))
+}
+
+/// What a build that did not succeed ends the command with.
+pub fn failed(outcome: &build::Outcome) -> Failure {
+    Failure::silent(u8::try_from(outcome.exit_code).unwrap_or(101))
+}
+
+/// `ship build` and `ship check`.
+pub fn build_command(session: &mut Session, args: &BuildArgs, check: bool) -> Outcome {
+    let intent = if check { Intent::Check } else { Intent::Build };
+    let prepared = prepare(session, args, intent)?;
+    let roots = select::targets(&prepared.packages, &args.targets, intent)?;
+    let outcome = build(session, &prepared, args, roots, Lower::Everything)?;
+    match outcome.status {
+        build::Status::Success => Ok(ExitCode::SUCCESS),
+        _ => Err(failed(&outcome)),
+    }
+}

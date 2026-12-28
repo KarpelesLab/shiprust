@@ -23,7 +23,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The file in the target directory that one build at a time holds.
 const LOCK_FILE: &str = ".ship-build-lock";
@@ -65,6 +65,12 @@ pub struct Artifact {
     pub executable: Option<PathBuf>,
     /// The package's directory, which is where its tests are run from.
     pub package_dir: PathBuf,
+    /// The path of the target's root source file, as the manifest has it.
+    pub src_path: PathBuf,
+    /// The variables cargo sets for a program it runs (`run`, `test`):
+    /// `CARGO`, `CARGO_MANIFEST_DIR`, `CARGO_PKG_*`, `OUT_DIR` when the
+    /// package has a build script, and the dynamic library search path.
+    pub env: Vec<(String, std::ffi::OsString)>,
     /// Whether the unit was up to date.
     pub fresh: bool,
 }
@@ -82,45 +88,55 @@ pub struct Outcome {
     pub artifacts: Vec<Artifact>,
     /// The units that were built, as `<package> <unit>`: `app lib`,
     /// `app bin "app"`, `app build script`, `app build script run`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub rebuilt: Vec<String>,
     /// The number of units of the build.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub units: usize,
     /// How many of them were up to date.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fresh: usize,
     /// The warnings of the compiler, shown or replayed.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub warnings: usize,
-    /// How long it took.
-    pub elapsed: Duration,
 }
 
 /// Asks the compiler who it is and what the platforms of `req` look like,
 /// through the cache kept in the target directory.
 pub fn query_compiler(req: &Request) -> Result<Compiler> {
-    fs::create_dir_all(&req.target_dir).map_err(|e| {
+    query_compiler_in(
+        &req.target_dir,
+        &req.toolchain.rustc,
+        req.target.as_deref(),
+        &req.rustflags,
+    )
+}
+
+/// [`query_compiler`] before there is a request: for the compiler `rustc`,
+/// a build into `target_dir` for `target` (`--target`) with the extra
+/// flags `rustflags`.
+pub fn query_compiler_in(
+    target_dir: &Path,
+    rustc: &Path,
+    target: Option<&str>,
+    rustflags: &[String],
+) -> Result<Compiler> {
+    fs::create_dir_all(target_dir).map_err(|e| {
         Error::new(format!(
             "cannot create the target directory `{}`: {e}",
-            req.target_dir.display()
+            target_dir.display()
         ))
     })?;
-    let rustc = &req.toolchain.rustc;
-    let mut cache = Cache::load(&req.target_dir.join(RUSTC_INFO_FILE), rustc, &[]);
+    let mut cache = Cache::load(&target_dir.join(RUSTC_INFO_FILE), rustc, &[]);
     let version = Version::query(rustc, &mut cache).map_err(Error::new)?;
-    let host_flags: &[String] = if req.target.is_some() {
-        &[]
-    } else {
-        &req.rustflags
-    };
+    let host_flags: &[String] = if target.is_some() { &[] } else { rustflags };
     let host = TargetInfo::query(rustc, &version.host, None, host_flags, &mut cache)
         .map_err(Error::new)?;
-    let target = match &req.target {
-        Some(triple) => TargetInfo::query(
-            rustc,
-            &version.host,
-            Some(triple),
-            &req.rustflags,
-            &mut cache,
-        )
-        .map_err(Error::new)?,
+    let target = match target {
+        Some(triple) => {
+            TargetInfo::query(rustc, &version.host, Some(triple), rustflags, &mut cache)
+                .map_err(Error::new)?
+        }
         None => host.clone(),
     };
     let _ = cache.save();
@@ -359,6 +375,7 @@ impl State<'_> {
 
         let mut cmd = invocation.command();
         cmd.stdin(Stdio::null()).stderr(Stdio::piped());
+        self.req.priority.lower_child(&mut cmd);
         if let Some(jobserver) = ctx.jobserver() {
             jobserver.configure(&mut cmd);
         }
@@ -460,6 +477,7 @@ impl State<'_> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        self.req.priority.lower_child(&mut cmd);
         if let Some(jobserver) = ctx.jobserver() {
             jobserver.configure(&mut cmd);
         }
@@ -632,6 +650,8 @@ impl State<'_> {
             files,
             executable,
             package_dir: package.manifest.dir.clone(),
+            src_path: target.path.clone(),
+            env: self.invoker.run_env(unit),
             fresh,
         })
     }
@@ -831,6 +851,8 @@ pub fn run(
     }
 
     let mut announced: HashSet<usize> = HashSet::new();
+    // The units running, as the progress bar names them.
+    let mut active: Vec<(JobId, String)> = Vec::new();
     let mut on_event = |event: sched::Event<'_>, progress: &sched::Progress| {
         drain(&received, reporter);
         match event {
@@ -843,28 +865,37 @@ pub fn run(
                             check: of.mode.is_check(),
                         });
                     }
+                    active.push((job, plan.short_name(req, unit)));
+                    reporter.report(Event::Progress {
+                        done: progress.done(),
+                        total: progress.total,
+                        active: active.iter().map(|(_, name)| name.clone()).collect(),
+                    });
                 }
             }
             sched::Event::Message { .. } => {}
-            sched::Event::Finished { error, .. } => {
+            sched::Event::Finished { job, error, .. } => {
                 if let Some(text) = error.filter(|text| !text.is_empty()) {
                     reporter.report(Event::Error {
                         text: text.to_string(),
                     });
                 }
+                active.retain(|(running, _)| *running != job);
                 reporter.report(Event::Progress {
                     done: progress.done(),
                     total: progress.total,
+                    active: active.iter().map(|(_, name)| name.clone()).collect(),
                 });
             }
             sched::Event::Waiting { held, hold } => {
-                let why = match hold {
-                    sched::Hold::Memory { .. } => "not enough memory",
-                    sched::Hold::Jobserver => "no job token",
+                let (why, available) = match hold {
+                    sched::Hold::Memory { available, .. } => ("not enough memory", Some(available)),
+                    sched::Hold::Jobserver => ("no job token", None),
                 };
                 reporter.report(Event::Waiting {
                     held,
                     why: why.to_string(),
+                    available,
                 });
             }
             sched::Event::Resumed => reporter.report(Event::Resumed),
@@ -922,6 +953,5 @@ pub fn run(
         units: count,
         fresh: dirty.iter().filter(|verdict| verdict.is_none()).count(),
         warnings: state.warnings.load(Ordering::Relaxed),
-        elapsed: start.elapsed(),
     })
 }

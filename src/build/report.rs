@@ -3,11 +3,10 @@
 //! The build calls a [`Reporter`] on the thread that called
 //! [`build`](super::build), one [`Event`] at a time and in order: a
 //! diagnostic is one event, so two units' diagnostics never mix. The user
-//! interface implements the trait for its status lines and progress bar;
-//! [`StderrReporter`] is the plain version, lines on stderr worded as
-//! cargo's.
+//! interface implements the trait for its status lines and progress bar
+//! (`cmd::report`); [`format_event`] is the plain version of an event, a
+//! line worded as cargo's.
 
-use std::io::Write;
 use std::time::Duration;
 
 /// Something that happened in a build.
@@ -74,6 +73,9 @@ pub enum Event {
         done: usize,
         /// All of them.
         total: usize,
+        /// The units running now, as the progress bar names them: `foo`,
+        /// `foo(build)`, `foo(test)`.
+        active: Vec<String>,
     },
     /// Jobs are held back, for memory or by the jobserver.
     Waiting {
@@ -81,6 +83,8 @@ pub enum Event {
         held: usize,
         /// Why, as a sentence fragment: `not enough memory`.
         why: String,
+        /// For memory: the bytes available when last read.
+        available: Option<u64>,
     },
     /// Nothing is held back any more.
     Resumed,
@@ -107,6 +111,7 @@ pub trait Reporter {
 }
 
 /// How cargo words a duration: `1.23s`, `2m 05s`.
+#[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
 pub fn format_elapsed(elapsed: Duration) -> String {
     let secs = elapsed.as_secs();
     if secs >= 60 {
@@ -118,6 +123,7 @@ pub fn format_elapsed(elapsed: Duration) -> String {
 
 /// The line of an event, as cargo words it; `None` for the events that are
 /// not a line (progress, holds).
+#[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
 pub fn format_event(event: &Event) -> Option<String> {
     let status = |verb: &str, rest: &str| format!("{verb:>12} {rest}\n");
     Some(match event {
@@ -165,30 +171,9 @@ pub fn format_event(event: &Event) -> Option<String> {
     })
 }
 
-/// Writes the events as lines on stderr, without colour or progress bar.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StderrReporter {
-    /// `-q`: only diagnostics, warnings and errors.
-    pub quiet: bool,
-}
-
-impl Reporter for StderrReporter {
-    fn report(&mut self, event: Event) {
-        let always = matches!(
-            event,
-            Event::Diagnostic { .. } | Event::Warning { .. } | Event::Error { .. }
-        );
-        if self.quiet && !always {
-            return;
-        }
-        if let Some(line) = format_event(&event) {
-            let _ = std::io::stderr().lock().write_all(line.as_bytes());
-        }
-    }
-}
-
 /// Keeps the events, for tests and for callers that show them later.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
 pub struct Collector {
     /// The events, in order.
     pub events: Vec<Event>,
@@ -201,8 +186,8 @@ impl Reporter for Collector {
 }
 
 impl Collector {
-    /// Every line the events stand for, as [`StderrReporter`] would write
-    /// them.
+    /// Every line the events stand for ([`format_event`]).
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn text(&self) -> String {
         self.events.iter().filter_map(format_event).collect()
     }

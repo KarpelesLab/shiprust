@@ -72,6 +72,7 @@ impl LockVersion {
     }
 
     /// The encoding with that number.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn from_number(number: u32) -> Option<LockVersion> {
         match number {
             1 => Some(LockVersion::V1),
@@ -700,6 +701,7 @@ impl Lockfile {
     }
 
     /// The package a dependency of this file names, if it names exactly one.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn find(&self, dep: &DepRef) -> Option<&Package> {
         self.lookup(dep).map(|(i, _)| &self.packages[i])
     }
@@ -771,6 +773,7 @@ impl Lockfile {
     /// file, otherwise as the name alone if the file has one package of
     /// that name, with the version if it has one package of that name and
     /// version, and with the source too if not.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn dep_ref(&self, id: &PackageId) -> DepRef {
         self.dep_ref_with(id, self.counts().as_ref())
     }

@@ -25,6 +25,7 @@ pub enum Cause {
     /// The terminal is gone: `SIGHUP`.
     Hangup,
     /// The program itself asked: [`Canceller::cancel`](super::Canceller::cancel).
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     Cancelled,
 }
 

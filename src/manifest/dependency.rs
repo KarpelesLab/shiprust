@@ -85,6 +85,7 @@ pub struct Dependency {
 impl Dependency {
     /// The name the dependency has in code: the manifest key with `-`
     /// replaced by `_`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn crate_name(&self) -> String {
         self.name.replace('-', "_")
     }

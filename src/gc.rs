@@ -1148,8 +1148,8 @@ fn describe(dir: &Path, stats: &Stats, dry_run: bool) -> String {
 }
 
 /// The `ship gc` subcommand.
-pub fn main(ctx: &Ctx) -> Result<ExitCode, String> {
-    let args = parse_args(ctx.subcommand_args())?;
+pub fn main(ctx: &Ctx, args: &[OsString]) -> Result<ExitCode, String> {
+    let args = parse_args(args)?;
     if args.help {
         print!("{HELP}");
         return Ok(ExitCode::SUCCESS);
@@ -1244,12 +1244,12 @@ fn is_due(stamp: Option<SystemTime>, now: SystemTime, interval: Duration) -> boo
     }
 }
 
-/// Starts a background cleanup when one is due. `cmd` is the cargo command
-/// about to run; the cleanup only covers the target root, whatever target
-/// directory this command uses.
-pub fn apply(ctx: &Ctx, _cmd: &mut Command) -> Result<(), String> {
+/// Starts a background cleanup when one is due. The cleanup only covers
+/// the target root, whatever target directory this command uses. Never
+/// fails: a build goes on without its cleanup.
+pub fn auto(ctx: &Ctx) {
     if ctx.cfg.ship_bool("gc") == Some(false) {
-        return Ok(());
+        return;
     }
     let interval = ctx
         .cfg
@@ -1263,7 +1263,7 @@ pub fn apply(ctx: &Ctx, _cmd: &mut Command) -> Result<(), String> {
         let stamp = std::fs::symlink_metadata(root.join(STAMP_FILE));
         let last = stamp.and_then(|meta| meta.modified()).ok();
         if !is_due(last, now, interval) {
-            return Ok(());
+            return;
         }
         // No root, or not one to trust: nothing to clean there.
         if target::check_dir(&root).is_err() {
@@ -1278,9 +1278,8 @@ pub fn apply(ctx: &Ctx, _cmd: &mut Command) -> Result<(), String> {
             // Best effort: a build never fails because of the cleanup.
             let _ = spawn_helper(ctx);
         }
-        return Ok(());
+        return;
     }
-    Ok(())
 }
 
 /// Creates the stamp file of the open target root, or sets its modification
@@ -1314,8 +1313,8 @@ fn spawn_helper(ctx: &Ctx) -> std::io::Result<()> {
     }
     let child = cmd.spawn()?;
     // On unix what was started forks and exits at once, leaving the helper
-    // nobody's child: wait for that, or it is a zombie of the cargo this
-    // process is about to become.
+    // nobody's child: wait for that, or it is a zombie for as long as this
+    // process runs (and of the program `ship run` becomes).
     #[cfg(unix)]
     {
         let mut child = child;

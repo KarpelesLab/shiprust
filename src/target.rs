@@ -8,13 +8,10 @@
 //! `/tmp/ship/home-me-projects-app`: its absolute path with the leading
 //! separator dropped and the other separators replaced by `-`.
 //!
-//! It is done by setting `CARGO_TARGET_DIR` for cargo, and only when nothing
-//! else chose a target directory: `ship` leaves cargo alone when
-//! `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR` is set, when `--target-dir`
-//! or `--config build.target-dir=...` is given, when `build.target-dir` is in
-//! the cargo configuration, when there is no project (no `Cargo.toml` in the
-//! current directory or a parent, nor a `--manifest-path`), and for
-//! subcommands that do not build a project (`install`, `new`, `init`, ...).
+//! [`default_dir`] gives that directory, and it is only asked when nothing
+//! else chose a target directory: `--target-dir`, `CARGO_TARGET_DIR`,
+//! `CARGO_BUILD_TARGET_DIR` and `build.target-dir` of the cargo configuration
+//! (also as `--config build.target-dir=...`) all come first.
 //!
 //! # Configuration
 //!
@@ -23,7 +20,7 @@
 //!
 //! | key           | environment        | default            | meaning |
 //! |---------------|--------------------|--------------------|---------|
-//! | `target-dir`  | `SHIP_TARGET_DIR`  | `true`             | `false` turns the feature off: cargo uses its own default (`<workspace>/target`). |
+//! | `target-dir`  | `SHIP_TARGET_DIR`  | `true`             | `false` turns the feature off: the build goes to `<workspace>/target`, as cargo's does. |
 //! | `target-root` | `SHIP_TARGET_ROOT` | `<temp dir>/ship`  | The directory holding the per-project target directories. A relative path is taken from the current directory. |
 //!
 //! # Layout
@@ -44,104 +41,42 @@
 //! not pass, `<root>-<uid>` is tried under the same conditions, and when that
 //! fails too `ship` stops with an error instead of building somewhere unsafe.
 
-use crate::Ctx;
 use crate::config::Config;
-use std::ffi::OsStr;
 use std::io;
-use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::path::{Path, PathBuf};
 
 /// The file, in each per-project target directory, holding the absolute path
 /// of the workspace root the directory belongs to.
 pub const MARKER: &str = ".ship-project";
 
-/// Subcommands that do not build the project in the current directory, and
-/// so get no target directory. `install` builds in a temporary directory by
-/// design.
-const NO_PROJECT_COMMANDS: &[&str] = &[
-    "install",
-    "uninstall",
-    "new",
-    "init",
-    "login",
-    "logout",
-    "owner",
-    "search",
-    "yank",
-    "help",
-    "version",
-];
-
-/// Points cargo at the per-project target directory, unless one was chosen
-/// explicitly.
-pub fn apply(ctx: &Ctx, cmd: &mut Command) -> Result<(), String> {
-    if ctx.cfg.ship_bool("target-dir") == Some(false) {
-        return Ok(());
+/// The target directory of the workspace at `workspace_root` (absolute)
+/// when nothing else chose one: its directory under the target root,
+/// created and marked as belonging to it, or `<workspace_root>/target` when
+/// `[ship] target-dir` is `false` or the root cannot be created (after a
+/// warning). An error when the root exists and is not safe to build in.
+pub fn default_dir(cfg: &Config, workspace_root: &Path) -> Result<PathBuf, String> {
+    let in_tree = workspace_root.join("target");
+    if cfg.ship_bool("target-dir") == Some(false) {
+        return Ok(in_tree);
     }
-    match ctx.subcommand.as_deref() {
-        None => return Ok(()),
-        Some(sub) if NO_PROJECT_COMMANDS.contains(&sub) => return Ok(()),
-        Some(_) => {}
-    }
-    if explicit_target_dir(ctx, cmd) {
-        return Ok(());
-    }
-    let Some(project) = find_project(ctx) else {
-        return Ok(());
+    let Some(root) = ensure_root(cfg)? else {
+        return Ok(in_tree);
     };
-    let Some(root) = ensure_root(&ctx.cfg)? else {
-        return Ok(());
-    };
-    match project_dir(&root, &project) {
-        Ok(dir) => {
-            cmd.env("CARGO_TARGET_DIR", dir);
+    match project_dir(&root, workspace_root) {
+        Ok(dir) => Ok(dir),
+        Err(e) => {
+            warn(&format!(
+                "cannot set up a target directory under {}: {e}; using {}",
+                root.display(),
+                in_tree.display()
+            ));
+            Ok(in_tree)
         }
-        Err(e) => warn(&format!(
-            "cannot set up a target directory under {}: {e}; using cargo's default",
-            root.display()
-        )),
     }
-    Ok(())
 }
 
 fn warn(msg: &str) {
     eprintln!("ship: warning: {msg}");
-}
-
-/// Whether the user (or an earlier step) already chose a target directory.
-fn explicit_target_dir(ctx: &Ctx, cmd: &Command) -> bool {
-    const VARS: [&str; 2] = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"];
-    for var in VARS {
-        // An entry in the command's own environment (set or removed) wins
-        // over the one this process would pass on.
-        let own = cmd.get_envs().find(|(name, _)| *name == OsStr::new(var));
-        let set = match own {
-            Some((_, value)) => value.is_some(),
-            None => std::env::var_os(var).is_some(),
-        };
-        if set {
-            return true;
-        }
-    }
-    if ctx.option("--target-dir").is_some() || ctx.cfg.get("build.target-dir").is_some() {
-        return true;
-    }
-    // `--config build.target-dir=...` (or `--config 'build = { ... }'`).
-    let mut args = ctx.args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            break;
-        }
-        let value = if arg == "--config" {
-            args.next().and_then(|v| v.to_str())
-        } else {
-            arg.to_str().and_then(|a| a.strip_prefix("--config="))
-        };
-        if value.is_some_and(|v| v.trim_start().starts_with("build") && v.contains("target-dir")) {
-            return true;
-        }
-    }
-    false
 }
 
 /// The directory holding the per-project target directories, as configured:
@@ -257,8 +192,8 @@ fn secure_dir(dir: &Path) -> Result<(), RootError> {
 /// Creates and checks the root: [`root`], or its [`fallback_root`] when the
 /// former cannot be used.
 ///
-/// `Ok(None)`, after a warning, when no root could be created (cargo's
-/// default is then used); an error when a root exists but is not safe and
+/// `Ok(None)`, after a warning, when no root could be created (the build
+/// then goes to `<workspace>/target`); an error when a root exists but is not safe and
 /// there is no safe one to use instead.
 pub fn ensure_root(cfg: &Config) -> Result<Option<PathBuf>, String> {
     ensure_root_at(&root(cfg))
@@ -277,14 +212,14 @@ fn ensure_root_at(root: &Path) -> Result<Option<PathBuf>, String> {
         (_, Some((fallback, Ok(())))) => Ok(Some(fallback)),
         (RootError::Create(e), None) => {
             warn(&format!(
-                "cannot create the target root {}: {e}; using cargo's default",
+                "cannot create the target root {}: {e}; building in the source tree",
                 root.display()
             ));
             Ok(None)
         }
         (RootError::Create(e), Some((_, Err(RootError::Create(_))))) => {
             warn(&format!(
-                "cannot create the target root {}: {e}; using cargo's default",
+                "cannot create the target root {}: {e}; building in the source tree",
                 root.display()
             ));
             Ok(None)
@@ -429,129 +364,6 @@ pub fn project_dir(root: &Path, project: &Path) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// The workspace root of the project this invocation is about: the one of
-/// `--manifest-path`, or of the nearest `Cargo.toml` from the current
-/// directory up.
-fn find_project(ctx: &Ctx) -> Option<PathBuf> {
-    let manifest = match ctx.option("--manifest-path") {
-        Some(path) => {
-            let path = normalize(&ctx.cwd.join(path));
-            if path.file_name() == Some(OsStr::new("Cargo.toml")) {
-                path
-            } else if path.is_dir() {
-                path.join("Cargo.toml")
-            } else {
-                // A single-file script or a mistake: cargo's business.
-                return None;
-            }
-        }
-        None => find_manifest(&ctx.cwd)?,
-    };
-    workspace_root(&manifest, crate::config::cargo_home().as_deref())
-}
-
-/// The nearest `Cargo.toml`, from `dir` up.
-fn find_manifest(dir: &Path) -> Option<PathBuf> {
-    dir.ancestors()
-        .map(|dir| dir.join("Cargo.toml"))
-        .find(|manifest| manifest.is_file())
-}
-
-/// Resolves `.` and `..` components without looking at the filesystem, as
-/// cargo does for manifest paths.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                // `..` at the root stays at the root.
-                if !out.pop() && !out.has_root() {
-                    out.push(component);
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn read_manifest(manifest: &Path) -> Option<toml::Table> {
-    std::fs::read_to_string(manifest).ok()?.parse().ok()
-}
-
-/// The `package.workspace` key of a manifest: an explicit pointer to the
-/// directory of the workspace root.
-fn workspace_pointer(manifest: &toml::Table, dir: &Path) -> Option<PathBuf> {
-    let pointer = manifest.get("package")?.get("workspace")?.as_str()?;
-    Some(normalize(&dir.join(pointer)))
-}
-
-/// Whether the workspace at `root` (with the given `[workspace]` table)
-/// refuses the package at `manifest`: it is under an `exclude` entry and not
-/// under a `members` one. As in cargo, the entries are plain paths here, not
-/// glob patterns.
-fn excludes(workspace: &toml::Table, root: &Path, manifest: &Path) -> bool {
-    let covers = |key: &str| {
-        workspace
-            .get(key)
-            .and_then(|v| v.as_array())
-            .is_some_and(|paths| {
-                paths
-                    .iter()
-                    .filter_map(|p| p.as_str())
-                    .any(|p| manifest.starts_with(normalize(&root.join(p))))
-            })
-    };
-    covers("exclude") && !covers("members")
-}
-
-/// The root directory of the workspace the package at `manifest` (an absolute
-/// path to a `Cargo.toml`) belongs to; the package's own directory when it
-/// is in no workspace. `None` when the manifest cannot be read.
-///
-/// This follows what cargo does to find a workspace root, without starting
-/// cargo: the manifest is the root if it has a `[workspace]` table; otherwise
-/// the root is where `package.workspace` points, or the nearest parent
-/// directory whose manifest has a `[workspace]` table that does not exclude
-/// the package. Like cargo, the walk does not go above `cargo_home` nor out
-/// of a `target/package` directory. Whether `members` really lists the
-/// package is not checked: when it does not, cargo fails with an error.
-fn workspace_root(manifest: &Path, cargo_home: Option<&Path>) -> Option<PathBuf> {
-    let dir = manifest.parent()?;
-    let table = read_manifest(manifest)?;
-    if table.contains_key("workspace") {
-        return Some(dir.to_path_buf());
-    }
-    if let Some(root) = workspace_pointer(&table, dir) {
-        return Some(root);
-    }
-    let mut last: Option<&Path> = None;
-    for curr in dir.ancestors().skip(1) {
-        if curr.ends_with("target/package") || (last.is_some() && last == cargo_home) {
-            break;
-        }
-        last = Some(curr);
-        // A parent manifest that does not parse makes cargo fail; any answer
-        // will do then.
-        let Some(parent) = read_manifest(&curr.join("Cargo.toml")) else {
-            continue;
-        };
-        match parent.get("workspace").and_then(|w| w.as_table()) {
-            Some(workspace) if !excludes(workspace, curr, manifest) => {
-                return Some(curr.to_path_buf());
-            }
-            Some(_) => {}
-            None => {
-                if let Some(root) = workspace_pointer(&parent, curr) {
-                    return Some(root);
-                }
-            }
-        }
-    }
-    Some(dir.to_path_buf())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,13 +383,6 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             TempDir(dir)
         }
-
-        fn write(&self, path: &str, text: &str) -> PathBuf {
-            let file = self.0.join(path);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(&file, text).unwrap();
-            file
-        }
     }
 
     impl Drop for TempDir {
@@ -585,8 +390,6 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
-
-    const PACKAGE: &str = "[package]\nname = \"x\"\nversion = \"0.0.0\"\n";
 
     #[test]
     fn names() {
@@ -624,12 +427,6 @@ mod tests {
     }
 
     #[test]
-    fn normalizes() {
-        assert_eq!(normalize(Path::new("/a/b/../c/./d")), Path::new("/a/c/d"));
-        assert_eq!(normalize(Path::new("/../a")), Path::new("/a"));
-    }
-
-    #[test]
     fn root_from_config() {
         let builds = std::env::temp_dir().join("builds");
         let text = format!("[ship]\ntarget-root = '{}'\n", builds.display());
@@ -642,84 +439,6 @@ mod tests {
                 std::env::temp_dir().join("ship").as_path()
             );
         }
-    }
-
-    #[test]
-    fn single_package() {
-        let tmp = TempDir::new("single");
-        let manifest = tmp.write("app/Cargo.toml", PACKAGE);
-        tmp.write("app/src/deep/x.rs", "");
-        assert_eq!(
-            find_manifest(&tmp.0.join("app/src/deep")),
-            Some(manifest.clone())
-        );
-        assert_eq!(workspace_root(&manifest, None), Some(tmp.0.join("app")));
-        assert_eq!(find_manifest(&tmp.0.join("app")), Some(manifest));
-    }
-
-    #[test]
-    fn workspace_member() {
-        let tmp = TempDir::new("member");
-        let root = tmp.write(
-            "ws/Cargo.toml",
-            "[workspace]\nmembers = ['crates/*', 'kept/in']\nexclude = ['out', 'kept']\n",
-        );
-        let member = tmp.write("ws/crates/a/Cargo.toml", PACKAGE);
-        let excluded = tmp.write("ws/out/b/Cargo.toml", PACKAGE);
-        let kept = tmp.write("ws/kept/in/Cargo.toml", PACKAGE);
-        let ws = tmp.0.join("ws");
-        assert_eq!(workspace_root(&root, None), Some(ws.clone()));
-        assert_eq!(workspace_root(&member, None), Some(ws.clone()));
-        assert_eq!(workspace_root(&excluded, None), Some(ws.join("out/b")));
-        assert_eq!(workspace_root(&kept, None), Some(ws));
-    }
-
-    #[test]
-    fn package_that_is_a_workspace() {
-        let tmp = TempDir::new("pkgws");
-        tmp.write("outer/Cargo.toml", "[workspace]\nmembers = ['inner']\n");
-        let inner = tmp.write("outer/inner/Cargo.toml", &format!("{PACKAGE}[workspace]\n"));
-        assert_eq!(
-            workspace_root(&inner, None),
-            Some(tmp.0.join("outer/inner"))
-        );
-    }
-
-    #[test]
-    fn workspace_pointers() {
-        let tmp = TempDir::new("pointer");
-        tmp.write("ws/Cargo.toml", "[workspace]\nmembers = ['../side']\n");
-        let side = tmp.write(
-            "side/Cargo.toml",
-            "[package]\nname = \"x\"\nversion = \"0.0.0\"\nworkspace = \"../ws\"\n",
-        );
-        let below = tmp.write("side/below/Cargo.toml", PACKAGE);
-        assert_eq!(workspace_root(&side, None), Some(tmp.0.join("ws")));
-        // A parent that points elsewhere is followed too.
-        assert_eq!(workspace_root(&below, None), Some(tmp.0.join("ws")));
-    }
-
-    #[test]
-    fn walk_stops() {
-        let tmp = TempDir::new("stops");
-        tmp.write("ws/Cargo.toml", "[workspace]\n");
-        // Not above the cargo home.
-        let dep = tmp.write("ws/home/registry/dep/Cargo.toml", PACKAGE);
-        let home = tmp.0.join("ws/home");
-        assert_eq!(workspace_root(&dep, None), Some(tmp.0.join("ws")));
-        assert_eq!(
-            workspace_root(&dep, Some(&home)),
-            Some(tmp.0.join("ws/home/registry/dep"))
-        );
-        // Not out of the packages `cargo package` unpacks.
-        let packaged = tmp.write("ws/target/package/x-0.0.0/Cargo.toml", PACKAGE);
-        assert_eq!(
-            workspace_root(&packaged, None),
-            Some(tmp.0.join("ws/target/package/x-0.0.0"))
-        );
-        // A manifest that does not parse: no answer, cargo will complain.
-        let broken = tmp.write("ws/broken/Cargo.toml", "[package");
-        assert_eq!(workspace_root(&broken, None), None);
     }
 
     #[test]

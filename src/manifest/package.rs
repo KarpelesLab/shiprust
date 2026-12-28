@@ -586,6 +586,7 @@ impl Package {
     }
 
     /// The build script, if the package has one.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn build_script(&self) -> Option<&Target> {
         self.targets
             .iter()

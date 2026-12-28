@@ -36,10 +36,6 @@ impl Diag {
             what: what.into(),
         });
     }
-
-    pub fn err(&self, key: impl Into<String>, message: impl Into<String>) -> Error {
-        Error::new(&self.file, Some(key.into()), message)
-    }
 }
 
 /// `path.key`, quoting `key` when it is not a bare TOML key.

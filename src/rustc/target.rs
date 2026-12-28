@@ -337,6 +337,7 @@ impl TargetInfo {
     }
 
     /// Whether the plain cfg `name` is set (`unix`, `debug_assertions`).
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn has_cfg(&self, name: &str) -> bool {
         self.cfg.iter().any(|c| c.name == name && c.value.is_none())
     }
@@ -365,6 +366,7 @@ impl TargetInfo {
     }
 
     /// Whether the target can produce this crate type.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn supports(&self, ty: CrateType) -> bool {
         self.affixes(ty).is_some()
     }

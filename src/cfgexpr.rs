@@ -61,6 +61,7 @@ pub struct Ident {
 
 impl Ident {
     /// A plain (not raw) identifier. The name is not checked.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn new(name: impl Into<String>) -> Ident {
         Ident {
             name: name.into(),
@@ -102,11 +103,13 @@ pub enum Cfg {
 
 impl Cfg {
     /// The cfg `name`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn name(name: impl Into<String>) -> Cfg {
         Cfg::Name(Ident::new(name))
     }
 
     /// The cfg `key = "value"`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn pair(key: impl Into<String>, value: impl Into<String>) -> Cfg {
         Cfg::KeyPair(Ident::new(key), value.into())
     }
@@ -260,6 +263,7 @@ impl Platform {
     /// author wants, the cases cargo warns about: `feature = "..."` and the
     /// cfgs that depend on the profile rather than on the target, none of
     /// which are set when target-specific dependencies are selected.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn warnings(&self) -> Vec<String> {
         fn walk(expr: &CfgExpr, out: &mut Vec<String>) {
             match expr {
@@ -325,6 +329,7 @@ pub struct CfgSet {
 
 impl CfgSet {
     /// A set with no cfg.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn new() -> CfgSet {
         CfgSet::default()
     }
@@ -350,6 +355,7 @@ impl CfgSet {
     }
 
     /// Adds a cfg. Returns whether it was not there yet.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn insert(&mut self, cfg: Cfg) -> bool {
         self.cfgs.insert(cfg)
     }
@@ -360,17 +366,20 @@ impl CfgSet {
     }
 
     /// Whether the name is set, as in `cfg(unix)`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn has_name(&self, name: &str) -> bool {
         self.cfgs.contains(&Cfg::name(name))
     }
 
     /// Whether the key has this value, as in `cfg(target_os = "linux")`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn has_pair(&self, key: &str, value: &str) -> bool {
         self.cfgs.contains(&Cfg::pair(key, value))
     }
 
     /// The values of a key, in no particular order: `target_feature` has
     /// many, `target_os` one.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn values<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         self.cfgs.iter().filter_map(move |cfg| match cfg {
             Cfg::KeyPair(k, value) if k.name == key => Some(value.as_str()),
@@ -379,16 +388,19 @@ impl CfgSet {
     }
 
     /// Every cfg, in no particular order.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn iter(&self) -> impl Iterator<Item = &Cfg> {
         self.cfgs.iter()
     }
 
     /// How many cfgs are set.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn len(&self) -> usize {
         self.cfgs.len()
     }
 
     /// Whether no cfg is set.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn is_empty(&self) -> bool {
         self.cfgs.is_empty()
     }

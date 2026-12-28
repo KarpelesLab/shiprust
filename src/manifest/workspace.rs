@@ -523,6 +523,7 @@ impl Workspace {
     }
 
     /// The member whose manifest is `manifest_path` (absolute, normalized).
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn member_at(&self, manifest_path: &Path) -> Option<&Package> {
         self.members
             .iter()
@@ -530,6 +531,7 @@ impl Workspace {
     }
 
     /// The member named `name`.
+    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn member(&self, name: &str) -> Option<&Package> {
         self.members.iter().find(|p| p.name == name)
     }
