@@ -16,6 +16,7 @@ name = "ship"
 path = "src/main.rs"
 
 [dependencies]
+oscall = "0.1.13"
 toml = "1.2.3"
 
 [target."cfg(unix)".dependencies]
