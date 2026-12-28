@@ -147,21 +147,6 @@ impl Prepared {
     pub fn for_clippy(&mut self, driver: PathBuf) {
         self.workspace_wrapper = Some(driver);
     }
-
-    /// Refuses to run what was built when the configuration names a
-    /// `runner` for its platform. `ship test` and `ship bench` use
-    /// [`runner`] instead; this stays for `ship run` until it does too.
-    #[allow(dead_code)]
-    pub fn no_runner(&self, cfg: &Config) -> Result<(), Failure> {
-        let triple = self.compiler.target.triple.as_str();
-        match runner(cfg, self)? {
-            Some(_) => Err(Failure::new(format!(
-                "a `runner` is configured for `{triple}` (`target.{triple}.runner` or a \
-                 `target.'cfg(..)'.runner`): runners are not supported yet"
-            ))),
-            None => Ok(()),
-        }
-    }
 }
 
 /// The program that runs what `prepared` builds for its target platform,
@@ -170,9 +155,11 @@ impl Prepared {
 /// first `target.'cfg(..)'.runner` that holds for the platform. `None`
 /// when there is none, and the executable is run as it is.
 ///
-/// The value is a list of strings or one string split at spaces. The
-/// program is taken as written (cargo resolves a relative path against the
-/// directory of the configuration file that names it).
+/// The value is a list of strings or one string split at spaces. A program
+/// written with a directory (`tools/run.sh`) and not from the root is, as
+/// for cargo, from the directory that holds the `.cargo` of the file that
+/// names it, or from the current directory when the command line or the
+/// environment names it; a bare name is looked for in `PATH`.
 pub(crate) fn runner(
     cfg: &Config,
     prepared: &Prepared,
@@ -183,10 +170,33 @@ pub(crate) fn runner(
         return Ok(None);
     };
     let mut words = arg_list(&value).into_iter();
-    match words.next() {
-        Some(program) => Ok(Some((PathBuf::from(program), words.collect()))),
-        None => Ok(None),
+    let Some(program) = words.next() else {
+        return Ok(None);
+    };
+    let mut program = PathBuf::from(program);
+    if program.is_relative() && program.components().count() > 1 {
+        // Where it was said: the triple's table, else the `cfg(..)` table
+        // that was taken.
+        let own = cfg.cargo(&format!("target.{triple}.runner")).is_some();
+        let table = match own {
+            true => Some(triple.to_string()),
+            false => cfg
+                .get("target")
+                .and_then(Value::as_table)
+                .and_then(|tables| {
+                    let mut names = tables.iter().filter(|(name, table)| {
+                        name.starts_with("cfg(")
+                            && Platform::parse(name).is_ok_and(|p| p.matches(triple, &cfgs))
+                            && table.get("runner").is_some()
+                    });
+                    names.next().map(|(name, _)| name.clone())
+                }),
+        };
+        if let Some(table) = table {
+            program = cfg.base_dir(&["target", &table, "runner"]).join(program);
+        }
     }
+    Ok(Some((program, words.collect())))
 }
 
 /// The colour choice in force as `rustdoc --test` takes it (`auto`,

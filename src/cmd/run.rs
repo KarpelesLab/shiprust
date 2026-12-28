@@ -16,6 +16,7 @@ use crate::build::{self, Intent, Mode, Selected};
 use crate::cli::RunArgs;
 use crate::manifest::TargetKind;
 use crate::prio::Priority;
+use std::ffi::OsString;
 use std::path::Path;
 
 /// The one target `ship run` builds and runs.
@@ -84,7 +85,7 @@ pub fn display_path(path: &Path, cwd: &Path) -> std::path::PathBuf {
 /// `ship run`.
 pub fn run(session: &mut Session, args: &RunArgs) -> Outcome {
     let prepared = compile::prepare(session, &args.build, Intent::Build)?;
-    prepared.no_runner(&session.ctx.cfg)?;
+    let runner = compile::runner(&session.ctx.cfg, &prepared)?;
     let roots = pick(&prepared.packages, args)?;
     let nice_run = Priority::nice_run(&session.ctx.cfg);
     let lower = if nice_run {
@@ -107,18 +108,33 @@ pub fn run(session: &mut Session, args: &RunArgs) -> Outcome {
         )));
     };
 
-    let shown = display_path(executable, &session.ctx.cwd);
-    session.shell.running(shown.as_os_str(), &args.args);
+    // Through the runner the configuration names for the platform, as
+    // cargo: `runner [args] executable [args]`, the executable by its
+    // whole path.
+    let (program, shown, all_args) = match &runner {
+        Some((program, first)) => {
+            let mut all: Vec<OsString> = first.iter().map(OsString::from).collect();
+            all.push(executable.clone().into());
+            all.extend(args.args.iter().map(OsString::from));
+            (program.clone(), program.clone(), all)
+        }
+        None => {
+            let shown = display_path(executable, &session.ctx.cwd);
+            let all = args.args.iter().map(OsString::from).collect();
+            (executable.clone(), shown, all)
+        }
+    };
+    session.shell.running(shown.as_os_str(), &all_args);
     session.shell.finish_progress();
-    let mut cmd = std::process::Command::new(executable);
-    cmd.args(&args.args);
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&all_args);
     for (name, value) in &artifact.env {
         cmd.env(name, value);
     }
     let describe = |e: std::io::Error| {
         Failure::new(format!(
             "could not execute process `{}` (never executed)\n\nCaused by:\n  {e}",
-            executable.display()
+            program.display()
         ))
     };
     #[cfg(unix)]

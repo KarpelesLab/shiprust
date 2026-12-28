@@ -18,7 +18,9 @@
 //!
 //! - An array that several files set is not concatenated: the nearest file
 //!   wins, as for any other value.
-//! - A relative path in a file is not known to be relative to that file.
+//! - A relative path in a file is not known to be relative to that file,
+//!   except where a reader asks for it ([`Config::base_dir`]: the `runner`
+//!   of a target).
 //! - `include` and the `[env]` and `[alias]` tables are not read.
 
 use std::path::{Path, PathBuf};
@@ -34,6 +36,12 @@ pub struct Config {
     cli: Table,
     /// The files that could not be used, each with why.
     broken: Vec<String>,
+    /// Each file that was read, nearest first, with the directory its
+    /// relative paths start from: the one that holds its `.cargo`.
+    files: Vec<(PathBuf, Table)>,
+    /// The directory the configuration was loaded from, which is where a
+    /// relative path of the command line or the environment starts.
+    cwd: PathBuf,
 }
 
 impl Config {
@@ -50,13 +58,18 @@ impl Config {
         }
         let mut root = Table::new();
         let mut broken = Vec::new();
+        let mut read = Vec::new();
         // Nearest file first: a key already present wins over later files.
         for file in files {
             let table = std::fs::read_to_string(&file)
                 .map_err(|e| e.to_string())
                 .and_then(|text| text.parse::<Table>().map_err(|e| e.to_string()));
             match table {
-                Ok(table) => merge(&mut root, table),
+                Ok(table) => {
+                    let base = file.parent().and_then(Path::parent).unwrap_or(cwd);
+                    read.push((base.to_path_buf(), table.clone()));
+                    merge(&mut root, table);
+                }
                 Err(why) => broken.push(format!(
                     "could not load the configuration file `{}`: {}",
                     file.display(),
@@ -68,7 +81,35 @@ impl Config {
             root,
             cli: Table::new(),
             broken,
+            files: read,
+            cwd: cwd.to_path_buf(),
         }
+    }
+
+    /// The directory a relative path held by the key `keys` (the names
+    /// from the root, one per table: a name may hold dots) starts from, as
+    /// cargo has it: the directory that holds the `.cargo` of the file
+    /// that sets it; the current directory when the command line or the
+    /// environment does.
+    pub fn base_dir(&self, keys: &[&str]) -> PathBuf {
+        let find = |table: &Table| -> bool {
+            let mut keys = keys.iter();
+            let Some(mut value) = keys.next().and_then(|key| table.get(*key)) else {
+                return false;
+            };
+            for key in keys {
+                match value.as_table().and_then(|table| table.get(*key)) {
+                    Some(inner) => value = inner,
+                    None => return false,
+                }
+            }
+            true
+        };
+        if find(&self.cli) || std::env::var_os(env_name(&keys.join("."))).is_some() {
+            return self.cwd.clone();
+        }
+        let file = self.files.iter().find(|(_, table)| find(table));
+        file.map_or_else(|| self.cwd.clone(), |(base, _)| base.clone())
     }
 
     /// The configuration files that were found and could not be used, as
@@ -93,6 +134,8 @@ impl Config {
             root,
             cli,
             broken: self.broken,
+            files: self.files,
+            cwd: self.cwd,
         }
     }
 
@@ -133,6 +176,8 @@ impl Config {
             root: text.parse::<Table>()?,
             cli: Table::new(),
             broken: Vec::new(),
+            files: Vec::new(),
+            cwd: PathBuf::new(),
         })
     }
 
@@ -324,8 +369,7 @@ mod tests {
         merge(&mut near, far);
         let cfg = Config {
             root: near,
-            cli: Table::new(),
-            broken: Vec::new(),
+            ..Config::default()
         };
         assert_eq!(cfg.get("ship.nice").and_then(Value::as_integer), Some(5));
         assert_eq!(cfg.get("ship.ionice").and_then(Value::as_str), Some("idle"));

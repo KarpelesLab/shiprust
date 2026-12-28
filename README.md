@@ -69,7 +69,8 @@ itself.
   `target.<triple>.rustflags`, `target.<triple>.linker`, `build.jobs`,
   `build.target-dir`, `RUSTC_WRAPPER`.
 - `ship run`: cargo's choice of the binary (`--bin`, `--example`,
-  `default-run`), arguments after `--`.
+  `default-run`), arguments after `--`, through `target.<triple>.runner`
+  (or `target.'cfg(..)'.runner`) when there is one.
 - `ship test`: unit and integration tests, then the documentation tests
   (`--doc` for those alone), a test name filter, arguments after `--`,
   `--no-run`, `--no-fail-fast`. Tests and benchmarks run through
@@ -91,13 +92,21 @@ itself.
 - `ship update`: everything, or the packages named; `--recursive`,
   `--precise`, `--workspace`, `--dry-run`. The `Cargo.lock` written is the
   one cargo writes.
+- `ship install` and `ship uninstall`: a package of crates.io
+  (`name[@version]`, `--version`), of a directory (`--path`) or of a git
+  repository (`--git`, `--branch`, `--tag`, `--rev`); `--bin`, `--bins`,
+  `--example`, `--examples`, features, `--locked`, `--profile`, `--debug`,
+  `--target`, `--root`, `--force`, `--no-track`, `--list`. What is
+  installed is recorded in cargo's `.crates.toml` and `.crates2.json`, so
+  cargo and `ship` see each other's installs. A package that is not from a
+  directory is built from a copy in a temporary directory.
 - `ship --version`, `ship --list`, `ship help`, `ship --explain`, `ship gc`.
 
 `ship` builds and tests itself this way.
 
 ## Not supported yet
 
-- Every other cargo command (`install`, `publish`, `add`, `tree`,
+- Every other cargo command (`publish`, `add`, `tree`,
   `metadata`, `fix`, ...): ``ship: `fix` is not supported yet``.
 - `-p` naming a dependency that the selected workspace members do not
   build (an optional one that is off, one for another platform).
@@ -115,8 +124,9 @@ itself.
   environment (`CARGO_PROFILE_<NAME>_PACKAGE_...`).
 - Artifact dependencies, several build scripts in one package, per-package
   targets, `metabuild`, path bases.
-- `target.<triple>.runner` for `ship run` (it refuses to run), the
-  `[alias]` table.
+- `ship install --registry` and `--index`, and installing a package of
+  the current workspace by its name alone (use `--path`).
+- The `[alias]` table.
 
 ## Configuration
 

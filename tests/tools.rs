@@ -161,6 +161,51 @@ fn installs_and_uninstalls_a_package() {
     );
 }
 
+/// `ship run` goes through the runner of the target: one of a file is
+/// from the directory of that file's `.cargo`, wherever `ship` is started.
+#[cfg(unix)]
+#[test]
+fn runs_through_a_runner() {
+    use common::{fails, ok};
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new("runner");
+    sandbox.package("app", "app", "");
+    sandbox.write(
+        "app/src/main.rs",
+        "fn main() {\n    println!(\"app {:?}\", std::env::args().skip(1).collect::<Vec<_>>());\n}\n",
+    );
+    sandbox.write("app/sub/.keep", "");
+    sandbox.write(
+        "app/tools/run.sh",
+        "#!/bin/sh\necho \"runner $1\"\nshift\nexec \"$@\"\n",
+    );
+    let script = sandbox.path("app/tools/run.sh");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    sandbox.write(
+        "app/.cargo/config.toml",
+        "[target.'cfg(unix)']\nrunner = \"tools/run.sh file\"\n",
+    );
+    let said = ok(&mut ship(&sandbox, "app/sub", &["run", "--", "a", "b c"]));
+    assert_eq!(said.stdout, "runner file\napp [\"a\", \"b c\"]\n");
+    let running = format!("     Running `{} file ", script.display());
+    assert!(said.stderr.contains(&running), "{}", said.stderr);
+
+    // One of the command line is from the current directory, and a list.
+    let config = "target.'cfg(all())'.runner=['tools/run.sh', 'cli']";
+    let said = ok(&mut ship(
+        &sandbox,
+        "app",
+        &["run", "-q", "--config", config],
+    ));
+    assert_eq!(said.stdout, "runner cli\napp []\n");
+    fails(
+        &mut ship(&sandbox, "app/sub", &["run", "--config", config]),
+        101,
+        "could not execute process `",
+    );
+}
+
 #[cfg(unix)]
 mod toolchains {
     use super::common::{Sandbox, fails, ok};
