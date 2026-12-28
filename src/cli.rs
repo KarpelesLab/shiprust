@@ -1020,6 +1020,25 @@ const COMMANDS: &[CommandInfo] = {
     ]
 };
 
+/// Where the name of the command is in `args`, after the toolchain and
+/// the global options: what an `[alias]` of the configuration replaces.
+pub fn command_position(args: &[OsString]) -> Option<usize> {
+    let skipped = usize::from(
+        args.first()
+            .and_then(|a| a.to_str())
+            .is_some_and(|first| first.starts_with('+')),
+    );
+    let before = parse_options(
+        &global_options(),
+        &args[skipped..],
+        Mode::Global,
+        SHIP_USAGE,
+    )
+    .ok()?;
+    let position = skipped + before.rest;
+    (position < args.len()).then_some(position)
+}
+
 /// The command of that name or alias, or cargo's "no such command" with
 /// the nearest name.
 fn find_command(name: &OsStr) -> Result<CommandInfo, CliError> {

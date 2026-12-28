@@ -21,7 +21,7 @@
 //! - A relative path in a file is not known to be relative to that file,
 //!   except in the `[patch]` and `[source]` tables, and where a reader
 //!   asks for it ([`Config::base_dir`]: the `runner` of a target).
-//! - `include` and the `[env]` and `[alias]` tables are not read.
+//! - `include` and the `[env]` table are not read.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

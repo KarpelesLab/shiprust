@@ -252,3 +252,36 @@ fn a_patch_of_the_lock_file_needs_no_registry() {
         "`[replace]` sections are not supported yet",
     );
 }
+
+#[test]
+fn aliases_of_the_configuration() {
+    let sandbox = Sandbox::new("deps-alias");
+    sandbox.package("app", "app", "");
+    sandbox.write("app/src/lib.rs", "");
+    sandbox.write(
+        "app/.cargo/config.toml",
+        "[alias]\nwhere = \"locate-project --message-format plain\"\n\
+         ids = [\"pkgid\", \"--offline\"]\nmine = \"where --workspace\"\n\
+         build = \"nonsense\"\nround = \"about\"\nabout = \"round\"\n",
+    );
+    let manifest = sandbox.path("app").join("Cargo.toml").display().to_string();
+    let said = ok(&mut sandbox.ship("app", &["where"]));
+    assert_eq!(said.stdout.trim_end(), manifest);
+    // An alias of an alias, with the arguments that follow.
+    let said = ok(&mut sandbox.ship("app", &["-q", "mine", "--offline"]));
+    assert_eq!(said.stdout.trim_end(), manifest);
+    let said = ok(&mut sandbox.ship("app", &["ids"]));
+    assert!(said.stdout.ends_with("/app#0.1.0\n"), "{}", said.stdout);
+    // A command is not replaced by an alias of its name.
+    ok(&mut sandbox.ship("app", &["build", "--offline"]));
+    fails(
+        &mut sandbox.ship("app", &["round"]),
+        101,
+        "alias round has unresolvable recursive definition: round -> about -> round",
+    );
+    fails(
+        &mut sandbox.ship("app", &["nope"]),
+        101,
+        "no such command: `nope`",
+    );
+}

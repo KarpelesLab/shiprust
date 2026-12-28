@@ -104,10 +104,79 @@ pub struct Session {
     pub global: Global,
 }
 
+/// What an `[alias]` entry of the configuration holds: a string, split
+/// at spaces, or an array of arguments.
+fn alias_of(cfg: &Config, name: &str) -> Option<Vec<String>> {
+    match cfg.cargo(&format!("alias.{name}"))? {
+        toml::Value::String(text) => Some(text.split_whitespace().map(str::to_string).collect()),
+        toml::Value::Array(items) => Some(
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// `args` with the command replaced by what the `[alias]` table of the
+/// configuration (of the current directory, or `CARGO_ALIAS_<NAME>`) says
+/// it stands for, when the command is not one of ship's: cargo's rule,
+/// where a command wins over an alias of its name. An alias may stand for
+/// another; one that comes back to itself is cargo's error. `None` when
+/// the command is no alias.
+fn expand_alias(args: &[OsString]) -> Result<Option<Vec<OsString>>, String> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(None);
+    };
+    let cfg = Config::load(&cwd);
+    let mut args = args.to_vec();
+    let mut seen: Vec<String> = Vec::new();
+    loop {
+        if !matches!(cli::parse(&args), Err(cli::CliError::NoSuchCommand { .. })) {
+            return Ok((!seen.is_empty()).then_some(args));
+        }
+        let Some(position) = cli::command_position(&args) else {
+            return Ok(None);
+        };
+        let name = args[position].to_string_lossy().into_owned();
+        let Some(expansion) = alias_of(&cfg, &name).filter(|words| !words.is_empty()) else {
+            // No such command: said about what was typed, or about what
+            // the alias led to.
+            return Ok((!seen.is_empty()).then_some(args));
+        };
+        if seen.contains(&name) {
+            seen.push(name.clone());
+            return Err(format!(
+                "alias {} has unresolvable recursive definition: {}",
+                seen[0],
+                seen.join(" -> ")
+            ));
+        }
+        seen.push(name);
+        args.splice(
+            position..=position,
+            expansion.into_iter().map(OsString::from),
+        );
+    }
+}
+
 /// Runs `ship` with `args` (the arguments after the program's name) and
 /// gives the exit status of the process.
 pub fn main(args: &[OsString]) -> ExitCode {
-    let cli = match cli::parse(args) {
+    let parsed = match cli::parse(args) {
+        Err(cli::CliError::NoSuchCommand { .. }) => match expand_alias(args) {
+            Ok(Some(expanded)) => cli::parse(&expanded),
+            Ok(None) => cli::parse(args),
+            Err(message) => {
+                let mut shell = Shell::stderr(Verbosity::Normal, None, &Config::default());
+                shell.error(message);
+                return ExitCode::from(101);
+            }
+        },
+        other => other,
+    };
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(error) => {
             let mut shell = Shell::stderr(Verbosity::Normal, None, &Config::default());
