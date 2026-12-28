@@ -3,10 +3,10 @@
 //! A [`Registry`] answers the two questions a build has for crates.io:
 //!
 //! - which versions of a crate exist, and what each depends on
-//!   ([`Registry::query`], [`Registry::query_many`]): the resolver's
+//!   ([`Registry::query_many`]): the resolver's
 //!   question, answered from the sparse index at <https://index.crates.io/>;
-//! - where the source of a version is ([`Registry::download`],
-//!   [`Registry::download_many`]): the `.crate` file is downloaded, checked
+//! - where the source of a version is ([`Registry::download_many`]): the
+//!   `.crate` file is downloaded, checked
 //!   against its SHA-256 and unpacked; the answer is the unpacked directory.
 //!
 //! The second does not need the first: a [`CrateRef`] is a name, a version
@@ -159,6 +159,9 @@ const MAX_CRATE_FILE: u64 = 2 << 30;
 /// How many requests run at once by default (without a proxy: see
 /// [`http::PROXY_CONNECTIONS`]).
 const DEFAULT_CONNECTIONS: usize = 16;
+/// How old the marker of an unpacked source gets before using the source
+/// sets its time again.
+const MARKER_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a batch call stays silent at most: when nothing happened for
 /// this long, its progress callback is called all the same.
 const HEARTBEAT: Duration = Duration::from_millis(200);
@@ -675,7 +678,8 @@ impl Registry {
         self.query_counted(name).map(|(lookup, _)| lookup)
     }
 
-    /// [`Registry::query`], and the bytes received for it.
+    /// The versions of the crate `name` (what [`Registry::query_many`]
+    /// asks for each name), and the bytes received for it.
     fn query_counted(&self, name: &str) -> Result<(Lookup, u64), Error> {
         index::check_name(name)?;
         let key = name.to_ascii_lowercase();
@@ -777,10 +781,28 @@ impl Registry {
 
     /// The unpacked source of `krate`, if it is in the cache. No request,
     /// no lock.
+    ///
+    /// The time of its marker file says when the source was last used,
+    /// for the collection of the cache ([`crate::gc`]): it is set to now
+    /// when it is more than a day old.
     pub fn source_dir(&self, krate: &CrateRef) -> Option<PathBuf> {
         check_crate(krate).ok()?;
         let dir = self.options.root.join("src").join(krate.dir_name());
-        dir.join(source::MARKER).is_file().then_some(dir)
+        let marker = dir.join(source::MARKER);
+        let meta = fs::metadata(&marker).ok().filter(|meta| meta.is_file())?;
+        let now = SystemTime::now();
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > MARKER_REFRESH);
+        if stale {
+            // Best effort: a cache that cannot be written is still read.
+            if let Ok(file) = File::options().write(true).open(&marker) {
+                let _ = file.set_modified(now);
+            }
+        }
+        Some(dir)
     }
 
     /// The directory holding the source of `krate`
@@ -811,7 +833,8 @@ impl Registry {
         )
     }
 
-    /// [`Registry::download`]; `received` is told how many bytes of the
+    /// The source of `krate` (what [`Registry::download_many`] asks for
+    /// each crate); `received` is told how many bytes of the
     /// crate file arrived so far.
     fn download_counted(
         &self,

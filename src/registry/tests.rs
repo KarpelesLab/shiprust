@@ -1646,6 +1646,41 @@ fn follows_the_download_template() {
     assert!(dir.ends_with("Demo-1.0.0") && dir.join("Cargo.toml").is_file());
 }
 
+#[test]
+fn using_a_source_refreshes_its_marker_once_a_day() {
+    let temp = Temp::new("marker");
+    let registry = Registry::with_options(Options::new(temp.0.clone()));
+    let krate = CrateRef {
+        name: "demo".into(),
+        version: "1.0.0".into(),
+        checksum: "0".repeat(64),
+    };
+    assert_eq!(registry.source_dir(&krate), None);
+    let dir = temp.0.join("src").join("demo-1.0.0");
+    fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join(source::MARKER);
+    fs::write(&marker, "").unwrap();
+    let set = |age: u64| {
+        let time = SystemTime::now() - Duration::from_secs(age);
+        File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        time
+    };
+    let modified = || fs::metadata(&marker).unwrap().modified().unwrap();
+    // Used an hour ago: left alone.
+    let hour = set(3600);
+    assert_eq!(registry.source_dir(&krate), Some(dir.clone()));
+    assert!(modified().duration_since(hour).unwrap() < Duration::from_secs(60));
+    // Two days ago: now.
+    set(2 * 24 * 3600);
+    assert_eq!(registry.source_dir(&krate), Some(dir.clone()));
+    assert!(SystemTime::now().duration_since(modified()).unwrap() < Duration::from_secs(600));
+}
+
 // ─── What is not supported ──────────────────────────────────────────────
 
 #[test]
