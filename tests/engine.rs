@@ -713,6 +713,20 @@ fn installs_from_git() {
         "{}",
         said.stderr
     );
+    // The compiler is recorded and not compared, as in cargo 1.101: what
+    // another compiler installed is still installed.
+    let record = root.join(".crates2.json");
+    let text = std::fs::read_to_string(&record).unwrap();
+    assert!(text.contains("\"rustc\":\"rustc 1."), "{text}");
+    let other = text.replace("\"rustc\":\"rustc 1.", "\"rustc\":\"rustc 0.");
+    std::fs::write(&record, &other).unwrap();
+    let said = install(&["--rev", &second, "--debug"]);
+    assert!(
+        said.stderr.contains("is already installed"),
+        "{}",
+        said.stderr
+    );
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), other);
     let said = install(&["--rev", &second, "--profile", "dev", "--features", "loud"]);
     assert!(said.stderr.contains("   Replacing "), "{}", said.stderr);
 

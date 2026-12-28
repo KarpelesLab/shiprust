@@ -39,6 +39,10 @@
 //! too, as `ship` does, and does not compare it.) A package of a
 //! directory is always built again.
 //!
+//! The warnings of the manifest of the package installed are shown
+//! wherever it comes from, a git repository included, as cargo 1.101
+//! shows them: the package is the root of what is built.
+//!
 //! # What differs from cargo
 //!
 //! - `--registry` and `--index` are not supported yet, nor is installing a
