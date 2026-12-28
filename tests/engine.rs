@@ -402,8 +402,11 @@ fn timings_page_is_well_formed() {
 /// Whether `stderr` says that `src/lib.rs` got `count` (`2 fixes`), with
 /// the separator of the platform, as the compiler names the file.
 fn fixed(stderr: &str, count: &str) -> bool {
-    let sep = std::path::MAIN_SEPARATOR;
-    stderr.contains(&format!("Fixed src{sep}lib.rs ({count})"))
+    // The path is the one the compiler names: with the platform's
+    // separator from rustc, as written from the stand-in of one test.
+    ['/', std::path::MAIN_SEPARATOR]
+        .iter()
+        .any(|sep| stderr.contains(&format!("Fixed src{sep}lib.rs ({count})")))
 }
 
 /// `ship fix` writes the compiler's suggestions into the sources, as
