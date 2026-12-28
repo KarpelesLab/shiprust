@@ -811,7 +811,7 @@ fn select_with(
         return Ok(plain_compiler(rustc, "PATH".to_string()));
     }
     let request = Request::Name("stable".to_string());
-    let source = "no toolchain is selected and PATH has no rustc".to_string();
+    let source = "nothing selects a toolchain, and PATH has no compiler to use".to_string();
     env.obtain(&request, source, &none, install)
 }
 
@@ -2071,7 +2071,7 @@ mod tests {
         };
         let err = select_with(&env, None, &mut install).unwrap_err();
         assert!(err.contains("told not to install"), "{err}");
-        assert!(err.contains("PATH has no rustc"), "{err}");
+        assert!(err.contains("nothing selects a toolchain"), "{err}");
         assert!(!s.path("rustup/toolchains").exists());
     }
 
