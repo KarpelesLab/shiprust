@@ -506,6 +506,26 @@ fn info_and_config_get() {
         "error: config value `nosuch` is not set",
     );
 
+    // A registry that stands for crates.io is named, as cargo names it.
+    sandbox.package("mir", "mir", "\n[dependencies]\nfeaty = \"0.2\"\n");
+    sandbox.write("mir/src/lib.rs", "");
+    sandbox.write(
+        "mir/.cargo/config.toml",
+        &format!(
+            "[source.crates-io]\nreplace-with = \"mirror\"\n\n\
+             [source.mirror]\nregistry = \"{}\"\n",
+            registry.index()
+        ),
+    );
+    let said = ok(sandbox
+        .ship("mir", &["generate-lockfile"])
+        .env("CARGO_NET_OFFLINE", "false"));
+    assert!(
+        said.stderr.contains("    Updating `mirror` index\n"),
+        "{}",
+        said.stderr
+    );
+
     for (command, instead) in [
         ("read-manifest", "ship metadata --no-deps"),
         ("verify-project", "ship metadata --no-deps"),

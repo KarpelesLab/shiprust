@@ -1706,6 +1706,12 @@ fn says_what_is_not_supported() {
     )
     .unwrap();
     assert_eq!(mirror.index_url, "https://mirror.example/index");
+    // What stands for crates.io is what `Updating` names, as in cargo.
+    assert_eq!(mirror.index_shown(), "`m` index");
+    assert_eq!(
+        Options::new(PathBuf::from("cache")).index_shown(),
+        "crates.io index"
+    );
     let dir = mirror
         .root
         .file_name()

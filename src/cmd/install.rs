@@ -531,7 +531,9 @@ fn from_registry(
     let offline = options.offline;
     let registry = Registry::with_options(options);
     if !offline {
-        session.shell.status("Updating", "crates.io index");
+        session
+            .shell
+            .status("Updating", registry.options().index_shown());
     }
     let lookup = registry.query_many(&[name], &mut |_| {}).pop();
     let file = match lookup {

@@ -272,6 +272,10 @@ pub struct Options {
     /// `<dir>/index` and its crate files are in `<dir>`. Nothing is asked
     /// of [`Options::index_url`].
     pub local: Option<PathBuf>,
+    /// The name the configuration gives the sparse registry that stands
+    /// for crates.io (`[source.crates-io] replace-with`), which is what
+    /// cargo's `Updating` and `Downloaded` lines then name.
+    pub mirror: Option<String>,
     /// The directory of unpacked packages that replaces crates.io
     /// (`[source.<name>] directory`), for the resolver.
     pub replacement: Option<PathBuf>,
@@ -297,6 +301,7 @@ impl Options {
             patches: Vec::new(),
             registries: Vec::new(),
             local: None,
+            mirror: None,
             replacement: None,
             replaced: Vec::new(),
             credentials: None,
@@ -312,9 +317,20 @@ impl Options {
             root: self.root.with_file_name(cache_dir_name(&index_url)),
             connections: self.connections,
             local: None,
+            mirror: None,
             replacement: None,
             index_url,
             ..self.clone()
+        }
+    }
+
+    /// What `Updating` says of the index these options read when they
+    /// are the session's: `crates.io index`, or the name of the registry
+    /// that stands for crates.io, between backticks.
+    pub fn index_shown(&self) -> String {
+        match &self.mirror {
+            Some(name) => format!("`{name}` index"),
+            None => "crates.io index".to_string(),
         }
     }
 
@@ -470,7 +486,8 @@ impl Options {
         }
         if let Some(name) = replaced {
             match replacement_of(cfg, &options, "crates-io", &name)? {
-                Replacement::Sparse(url) => {
+                Replacement::Sparse(url, name) => {
+                    options.mirror = Some(name);
                     let mirror = options.for_index(&url);
                     options.root = mirror.root;
                     options.index_url = mirror.index_url;
@@ -495,8 +512,9 @@ impl Options {
 
 /// What stands for crates.io.
 enum Replacement {
-    /// A sparse index, without `sparse+`.
-    Sparse(String),
+    /// A sparse index, without `sparse+`, and the name of the source
+    /// that has it.
+    Sparse(String, String),
     /// A `local-registry` directory.
     Local(PathBuf),
     /// A `directory` of unpacked packages.
@@ -528,7 +546,9 @@ fn replacement_of(
         let Some(table) = table else {
             // A registry of `[registries]` can be named as well.
             return match options.registry_index(&name) {
-                Some(index) => sparse_index(&index).map(Replacement::Sparse),
+                Some(index) => {
+                    sparse_index(&index).map(|url| Replacement::Sparse(url, name.clone()))
+                }
                 None => Err(Error::Other(format!(
                     "could not find a configured source with the name `{name}` when attempting \
                      to lookup `{from}` (configuration key `source.{name}`)"
@@ -545,9 +565,8 @@ fn replacement_of(
             .filter(|key| table.contains_key(*key))
             .collect();
         return match kinds.as_slice() {
-            ["registry"] => {
-                sparse_index(text("registry").unwrap_or_default()).map(Replacement::Sparse)
-            }
+            ["registry"] => sparse_index(text("registry").unwrap_or_default())
+                .map(|url| Replacement::Sparse(url, name.clone())),
             ["local-registry"] => Ok(Replacement::Local(PathBuf::from(
                 text("local-registry").unwrap_or_default(),
             ))),

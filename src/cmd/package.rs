@@ -746,9 +746,13 @@ impl Packager<'_> {
             &resolve_options,
             &mut |_| {
                 if !std::mem::replace(&mut announced, true) {
-                    shared
-                        .borrow_mut()
-                        .status("Updating", self.target.index_shown());
+                    // The registry that is asked: crates.io, what stands
+                    // for it, or the one the package is for.
+                    let index = match self.target.is_crates_io() {
+                        true => self.options.index_shown(),
+                        false => self.target.index_shown(),
+                    };
+                    shared.borrow_mut().status("Updating", index);
                 }
             },
         )

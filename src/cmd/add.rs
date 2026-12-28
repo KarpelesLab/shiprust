@@ -547,7 +547,7 @@ impl Index {
         let shell = &mut session.shell;
         let mut answers = registry.query_many(&[name], &mut |_| {
             if !std::mem::replace(announced, true) {
-                shell.status("Updating", "crates.io index");
+                shell.status("Updating", registry.options().index_shown());
             }
         });
         let file = match answers.pop() {

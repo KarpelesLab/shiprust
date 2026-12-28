@@ -230,7 +230,11 @@ pub fn info(session: &mut Session, args: &InfoArgs) -> Outcome {
         }
         None => {
             if !offline {
-                session.shell.status("Updating", target.index_shown());
+                let index = match target.is_crates_io() {
+                    true => registry.options().index_shown(),
+                    false => target.index_shown(),
+                };
+                session.shell.status("Updating", index);
             }
             let toolchain = super::update::rustc_version(session);
             pick(&registry, &target, &wanted, toolchain.as_ref())?

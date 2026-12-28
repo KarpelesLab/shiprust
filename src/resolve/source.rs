@@ -166,7 +166,10 @@ impl<'a> RegistrySource<'a> {
             id: SourceId::crates_io(),
             cache: Some(registry.options().root.join("summaries")),
             told: Told::default(),
-            label: "crates.io".to_string(),
+            label: match &registry.options().mirror {
+                Some(name) => name.clone(),
+                None => "crates.io".to_string(),
+            },
             announced: false,
         }
     }
@@ -199,7 +202,7 @@ impl<'a> RegistrySource<'a> {
                 "Unpacking",
                 format!("{package} (registry `{}`)", dir.display()),
             ),
-            None if self.id.url == SourceId::CRATES_IO => ("Downloaded", package),
+            None if self.label == "crates.io" => ("Downloaded", package),
             None => (
                 "Downloaded",
                 format!("{package} (registry `{}`)", self.label),
