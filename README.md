@@ -220,7 +220,7 @@ rebuild.
 Only directories under the root are cleaned automatically. To clean by hand:
 
 ```
-ship gc [--all] [--max-age <duration>] [--max-size <size>]
+ship gc [--all | --cache] [--max-age <duration>] [--max-size <size>]
         [--target-dir <dir>] [-n|--dry-run] [-q|--quiet]
 ```
 
