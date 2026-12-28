@@ -43,6 +43,10 @@
 //!   them.
 //! - Manifest shapes the editor cannot change faithfully are refused (see
 //!   [`super::tomledit`]).
+//! - A manifest with CRLF line endings keeps them; cargo writes it back
+//!   with LF.
+//! - The lock file is brought up to date as a build does it, with the
+//!   lines a build prints.
 //! - A package name is looked up as given, then with `-` for `_` and `_`
 //!   for `-` throughout; cargo tries every mix.
 
@@ -825,16 +829,22 @@ impl Adder<'_> {
 
     /// The package in the directory `path`.
     fn at_path(&self, path: &Path, name: Option<&str>) -> Result<Summary, Failure> {
-        let package =
-            Package::load(&path.join("Cargo.toml")).map_err(|e| Failure::new(e.to_string()))?;
-        if let Some(name) = name
-            && package.name != name
-        {
-            return Err(Failure::new(format!(
+        let missing = |name: &str| {
+            Failure::new(format!(
                 "the crate `{name}@{}` could not be found at `{}`",
                 path.display(),
                 path.display()
-            )));
+            ))
+        };
+        let manifest_path = path.join("Cargo.toml");
+        if let (Some(name), false) = (name, manifest_path.is_file()) {
+            return Err(missing(name));
+        }
+        let package = Package::load(&manifest_path).map_err(|e| Failure::new(e.to_string()))?;
+        if let Some(name) = name
+            && package.name != name
+        {
+            return Err(missing(name));
         }
         Summary::from_manifest(&package).map_err(Failure::new)
     }
