@@ -672,6 +672,27 @@ impl<'a> Invoker<'a> {
                 DepRole::ScriptExe | DepRole::LinkedScript | DepRole::Doc => {}
             }
         }
+        // A check of an integration test or benchmark builds no binary, but
+        // `env!("CARGO_BIN_EXE_<name>")` must still compile: as in cargo,
+        // it is told where each binary would be.
+        if of.mode.is_check() && matches!(target.kind, TargetKind::Test | TargetKind::Bench) {
+            let base = self.plan.layout.base(self.plan.placement(self.req, unit));
+            for bin in &package.manifest.targets {
+                if bin.kind != TargetKind::Bin {
+                    continue;
+                }
+                let file = self
+                    .info(unit)
+                    .outputs(CrateType::Bin, &bin.name, "")
+                    .and_then(|files| files.into_iter().find(|f| f.kind == FileKind::Primary));
+                if let Some(file) = file {
+                    env.push((
+                        format!("CARGO_BIN_EXE_{}", bin.name),
+                        base.join(file.name).into(),
+                    ));
+                }
+            }
+        }
         if target.proc_macro {
             args.extend(["--extern".into(), "proc_macro".into()]);
         }
@@ -907,8 +928,12 @@ impl<'a> Invoker<'a> {
         args.extend(self.dep_dir_args(unit));
         args.extend(deps.externs);
         // A program's items are all private: cargo always shows them.
+        // `--document-private-items` is about the packages the command
+        // names, as in cargo: the documentation of their dependencies
+        // stays what a plain `ship doc` makes of it.
         let program = target.kind == TargetKind::Bin;
-        if self.req.doc.private_items || program {
+        let asked = self.req.doc.private_items && self.plan.primary.contains(&of.pkg);
+        if asked || program {
             args.push("--document-private-items".into());
             if program {
                 args.push("-Arustdoc::private-intra-doc-links".into());

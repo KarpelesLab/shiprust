@@ -2205,6 +2205,20 @@ fn doc_and_doctest_units() {
         "{text}"
     );
 
+    // With the dependencies' documentation, only the packages the command
+    // names show their private items, as in cargo: the documentation of a
+    // dependency is the same unit with and without the option.
+    let mut private = req.clone();
+    private.doc.private_items = true;
+    let private_plan = Plan::new(&private, &compiler).unwrap();
+    let unit = one(&private_plan, &private, "util", "lib doc");
+    let text = Invoker::new(&private, &private_plan, &compiler)
+        .doc(unit, &none)
+        .unwrap()
+        .args_lossy()
+        .join(" ");
+    assert!(!text.contains("--document-private-items"), "{text}");
+
     // A workspace wrapper is part of what a member's units are, and of
     // nothing else's: what it does not compile is shared.
     let mut wrapped = req.clone();
