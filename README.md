@@ -63,7 +63,9 @@ itself.
   `clippy` and `doc`.
 - Dependencies from crates.io (sparse index, no credentials), from a path,
   and from git (anonymous HTTPS, shallow fetch, submodules; no SSH and no
-  credentials). `Cargo.lock` is read, and written when it changes.
+  credentials). `Cargo.lock` is read, and written when it changes. Two
+  spellings of one git URL (`.git` at the end or not, another case of the
+  host) are one repository, fetched once.
 - `[patch]` tables, of the root manifest and of the configuration: a path,
   a git repository or a registry in place of a package of crates.io, of
   another registry or of a git repository, with cargo's rules, lock file
@@ -72,7 +74,7 @@ itself.
   "sparse+https://..."`, `registry = "<name>"` on a dependency), without
   credentials, and crates.io replaced (`[source.crates-io] replace-with`)
   by a sparse mirror, a `directory` (what `cargo vendor` makes) or a
-  `local-registry`.
+  `local-registry`. The status lines name the registry as cargo's do.
 - `ship tree` (`-e`, `-i`, `--prune`, `--depth`, `--prefix`, `--no-dedupe`,
   `-d`, `--charset`, `-f`, `--target`, package and feature selection),
   `ship metadata --format-version 1` (`--no-deps`, `--filter-platform`,
@@ -80,9 +82,13 @@ itself.
   `ship locate-project`, with cargo's output.
 - `ship add` and `ship remove`: cargo's forms (`name@req`, `--path`,
   `--git`, `--dev`, `--build`, `--target`, `--features`, `--optional`,
-  `--rename`, ...). `Cargo.toml` is edited in place: comments and layout
-  stay.
-- The `[alias]` table of the configuration.
+  `--rename`, ...). `Cargo.toml` is edited in place and comes out as cargo
+  writes it: comments, layout and line endings stay. `ship remove` also
+  takes the package out of the features and of the `[profile]` package
+  overrides that name it.
+- The `[alias]` table of the configuration and `CARGO_ALIAS_<NAME>`. The
+  configuration is the one the command runs with: `-C` and `--config`
+  count.
 - Build scripts, procedural macros, workspaces, incremental compilation.
 - `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `build.rustflags`,
   `target.<triple>.rustflags`, `target.<triple>.linker`, `build.jobs`,
@@ -115,14 +121,16 @@ itself.
   showing when each unit was compiled, how many at once, and when the
   memory gate held jobs back.
 - `ship fmt`: the toolchain's `rustfmt` on the targets of the workspace
-  members, `--check`, `--all`, `-p`, arguments after `--`. Nothing is
+  members, `--check`, `-p`, arguments after `--`. `--all` adds the
+  packages the members depend on by path, as cargo-fmt does. Nothing is
   compiled.
 - `ship clean`: `-p`, `--release`, `--profile`, `--target`, `--doc`,
   `-n`/`--dry-run`. A directory that does not look like a target directory
   is not touched.
 - `ship update`: everything, or the packages named; `--recursive`,
-  `--precise`, `--workspace`, `--dry-run`. The `Cargo.lock` written is the
-  one cargo writes.
+  `--precise` (a version, or for a git dependency a commit id, short or
+  full), `--workspace`, `--dry-run`. The `Cargo.lock` written is the one
+  cargo writes.
 - `ship install` and `ship uninstall`: a package of crates.io
   (`name[@version]`, `--version`), of a directory (`--path`) or of a git
   repository (`--git`, `--branch`, `--tag`, `--rev`); `--bin`, `--bins`,
@@ -136,27 +144,34 @@ itself.
 - `ship new` and `ship init`: `--bin`, `--lib`, `--name`, `--edition`,
   `--vcs git|none`; cargo's files, its checks of the name, and the new
   member added to the workspace above. The git repository is made without
-  `git`, on the branch `main`.
-- `ship --version`, `ship --list`, `ship help`, `ship --explain`, `ship gc`.
+  `git`, on the branch your git configuration names (`init.defaultBranch`),
+  `master` without one.
+- `ship toolchain`, `ship component` and `ship target`: see
+  [Toolchains](#toolchains).
+- `ship gc`: see [Cleanup](#cleanup).
+- `ship version` (`--version`), `ship --list`, `ship help`,
+  `ship --explain`.
 
 `ship` builds and tests itself this way.
 
 ## Not supported yet
 
-- Every other cargo command (`publish`, `vendor`, `miri`, ...):
+- The other cargo commands: `config`, `info`, `login`, `logout`, `miri`,
+  `owner`, `package`, `publish`, `read-manifest`, `report`, `search`,
+  `vendor`, `verify-project`, `yank`. Each is refused:
   ``ship: `miri` is not supported yet``.
 - `-p` naming a dependency that is in the graph but that the selected
   features and platform do not build (one for another platform).
 - `ship rustc --print`, `ship fix --edition` across packages on different
-  editions (and its rewriting of the manifest), `ship fmt --message-format`, `ship update
-  --breaking`, and `ship update --precise` with a short commit id for a git
-  dependency (the full id works).
+  editions (and its rewriting of the manifest), `ship fmt
+  --message-format`, `ship update --breaking`.
 - Registries with a git index, registries that need authentication
   (no token is ever sent), the replacement of a source other than
   crates.io (so a vendored git dependency) or by a git repository.
 - `ship tree` with several `--target` or `-e public`; `ship add
-  --registry`; `ship metadata`'s `build_directory` is always the target
-  directory.
+  --registry`, `--public` and `--base`.
+- `build.build-dir`: `ship metadata` reports it as `build_directory`, and
+  builds do not use it. Everything is built in the target directory.
 - Git dependencies over SSH or with credentials.
 - `[replace]`.
 - `--unit-graph`, `--artifact-dir`, `--future-incompat-report`,
@@ -167,6 +182,30 @@ itself.
 - `ship install --registry` and `--index`, and installing a package of
   the current workspace by its name alone (use `--path`).
 - `ship new --vcs hg|pijul|fossil` and `--registry`.
+
+## Differences from cargo
+
+Besides what the top of this page lists, in small things:
+
+- An alias given with `--config 'alias.x = "..."'` works. cargo reads its
+  aliases before `--config`.
+- `ship add` and `ship remove` refuse the few manifest shapes they cannot
+  edit faithfully: an inline table with dotted keys, adding to an inline
+  table that ends with a comma, removing an entry that shares its line.
+- `ship update --precise` takes one package at a time.
+- `ship fmt -p` takes one package each time (`-p a -p b`).
+- `ship new` does not read the system's git configuration
+  (`/etc/gitconfig`) for the branch, and writes no sample hooks. A package
+  name outside ASCII is checked with a shorter rule than cargo's Unicode
+  table: a few rare characters are judged differently.
+- `ship metadata`: `target_directory` is where `ship` builds;
+  `{workspace-path-hash}` in `build.build-dir` is refused.
+- A git repository that cannot be fetched is reported in cargo's words, but
+  the last line, the cause, is `ship`'s own. `net.git-fetch-with-cli` is
+  not used.
+- `Compiling` lines do not name the registry of a package that is not from
+  crates.io. The `Updating`, `Downloaded` and `Locking` lines do.
+- The caches are `ship`'s own (see [Caches](#caches)).
 
 ## Configuration
 

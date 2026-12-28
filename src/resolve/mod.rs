@@ -77,7 +77,7 @@
 //!
 //! # Not supported yet
 //!
-//! Registries other than crates.io and `[replace]`: each is a
+//! Registries with a git index, and `[replace]`: each is a
 //! [`ResolveError::Unsupported`] naming the dependency or the manifest key.
 
 mod dir_source;
