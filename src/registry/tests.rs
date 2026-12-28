@@ -1186,7 +1186,12 @@ fn fails_fast_when_nothing_listens() {
     let start = Instant::now();
     let error = registry.query("demo").unwrap_err().to_string();
     assert!(error.contains("(3 tries)"), "{error}");
-    assert!(start.elapsed() < Duration::from_secs(2));
+    // Windows does not refuse at once: it tries a closed port again for a
+    // second or two before it reports the refusal, so each try runs into
+    // its time limit there.
+    let limit = Duration::from_secs(if cfg!(windows) { 10 } else { 2 });
+    let elapsed = start.elapsed();
+    assert!(elapsed < limit, "took {elapsed:?}");
 }
 
 #[test]
