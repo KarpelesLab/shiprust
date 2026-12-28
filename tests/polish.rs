@@ -43,3 +43,79 @@ fn local_packages_are_reported_when_the_lock_changes() {
     let said = ok(&mut sandbox.ship("app", &["tree"]));
     assert_eq!(said.stderr, "");
 }
+
+/// `ship add` and `ship remove` write what cargo writes: LF for a CRLF
+/// manifest, a one-key `[dependencies.x]` table as an inline one, an entry
+/// for a table written with dotted keys; and removing a dependency takes
+/// the profile overrides that name no dependency anymore, without a word
+/// about the lock file.
+#[test]
+fn add_and_remove_write_what_cargo_writes() {
+    let sandbox = Sandbox::new("polish-edit");
+    for name in ["dep", "other"] {
+        sandbox.package(name, name, "\n[features]\na = []\n");
+        sandbox.write(&format!("{name}/src/lib.rs"), "");
+    }
+    let head = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let manifest = || std::fs::read_to_string(sandbox.path("app/Cargo.toml")).unwrap();
+    sandbox.write("app/src/lib.rs", "");
+
+    // CRLF in, LF out.
+    let crlf = format!("{head}\n[dependencies]\ndep = {{ path = \"../dep\" }}\n");
+    sandbox.write("app/Cargo.toml", &crlf.replace('\n', "\r\n"));
+    ok(&mut sandbox.ship("app", &["add", "--path", "../other"]));
+    assert_eq!(
+        manifest(),
+        format!("{crlf}other = {{ version = \"0.1.0\", path = \"../other\" }}\n")
+    );
+
+    // A table with a header and one key, and a comment that goes with it.
+    sandbox.write(
+        "app/Cargo.toml",
+        &format!(
+            "{head}\n# about dep\n[dependencies.dep]\npath = \"../dep\"\n\n[features]\nx = []\n"
+        ),
+    );
+    ok(&mut sandbox.ship("app", &["add", "dep", "-F", "a"]));
+    assert_eq!(
+        manifest(),
+        format!(
+            "{head}\n[dependencies]\ndep= {{ path = \"../dep\", features = [\"a\"] }}\n\n\
+             [features]\nx = []\n"
+        )
+    );
+
+    // Dotted keys before any header.
+    let dotted = "dependencies.dep = { path = \"../dep\" }\n";
+    sandbox.write("app/Cargo.toml", &format!("{dotted}\n{head}"));
+    ok(&mut sandbox.ship("app", &["add", "--path", "../other"]));
+    assert_eq!(
+        manifest(),
+        format!(
+            "{dotted}dependencies.other = {{ version = \"0.1.0\", path = \"../other\" }}\n\n{head}"
+        )
+    );
+
+    // Removing: the overrides of what is gone go, the patch stays.
+    let rest = "\n[profile.dev]\nopt-level = 1\n\n[profile.dev.package.dep]\nopt-level = 3\n\n\
+                [profile.release]\n\n[profile.release.package.\"*\"]\nopt-level = 3\n\n\
+                [profile.release.package.other]\nopt-level = 3\n\n\
+                [patch.crates-io]\nother = { path = \"../other\" }\n";
+    sandbox.write(
+        "app/Cargo.toml",
+        &format!(
+            "{head}\n[dependencies]\ndep = {{ path = \"../dep\" }}\n\
+             other = {{ path = \"../other\" }}\n{rest}"
+        ),
+    );
+    let said = ok(&mut sandbox.ship("app", &["remove", "other"]));
+    assert_eq!(said.stderr, "    Removing other from dependencies\n");
+    assert_eq!(
+        manifest(),
+        format!(
+            "{head}\n[dependencies]\ndep = {{ path = \"../dep\" }}\n\n[profile.dev]\nopt-level = 1\n\n\
+             [profile.dev.package.dep]\nopt-level = 3\n\n[profile.release.package.\"*\"]\n\
+             opt-level = 3\n\n[patch.crates-io]\nother = {{ path = \"../other\" }}\n"
+        )
+    );
+}

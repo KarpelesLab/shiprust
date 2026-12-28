@@ -16,15 +16,29 @@
 //! line. They are removed with it; a new entry goes right under the entry
 //! it follows.
 //!
+//! # Tables without a header
+//!
+//! An entry is added to a table however it is written, where cargo puts
+//! it:
+//!
+//! - with a header (`[dependencies]`): a line under it;
+//! - with dotted keys (`dependencies.foo = "1"`, at the top of the file or
+//!   under `[target.x]`): one more such line;
+//! - inline (`dependencies = { foo = "1" }`): one more entry, last;
+//! - known only by its sub-tables (`[dependencies.foo]`): a header of its
+//!   own, above the first of them.
+//!
+//! An inline table that is changed is written again on one line
+//! (`{ a = 1, b = 2 }`), as `toml_edit` formats it for cargo: one that
+//! spanned several lines loses its line breaks and comments, and keeps its
+//! trailing comma with what followed it.
+//!
 //! # Not supported yet
 //!
 //! Each is refused with an error:
 //!
-//! - adding an entry to a table written inline (`dependencies = { .. }`)
-//!   or with dotted keys from another table (`dependencies.foo = "1"` at
-//!   the top of the file);
-//! - changing an inline table whose keys are dotted (`{ a.b = 1 }`) or
-//!   that spans several lines;
+//! - changing an inline table whose keys are dotted (`{ a.b = 1 }`);
+//! - adding an entry to an inline table that ends with a comma;
 //! - removing an entry that shares its line with something else.
 
 use std::ops::Range;
@@ -536,15 +550,193 @@ impl Document {
                 (at..at, format!("{glue}{line}"))
             }
             None => self.new_table(table, &line),
-            Some(node) if node.shape == Shape::Implicit => self.new_table(table, &line),
+            Some(node) if node.shape == Shape::Implicit => {
+                match self.header_above_sections(&node, &line) {
+                    Some(edit) => edit,
+                    None => self.new_table(table, &line),
+                }
+            }
+            Some(node) if node.shape == Shape::Dotted => {
+                let entries: Vec<&(String, Node)> = node.children.iter().collect();
+                let anchor = if sorted {
+                    entries
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name.as_str() <= key[0])
+                } else {
+                    entries.last()
+                };
+                let at = match (anchor, entries.first()) {
+                    (Some((_, entry)), _) => self.line_end(entry.last_end()),
+                    // Before every entry, and what is written above them.
+                    (None, Some((_, first))) => self.prefix_start(first.key.start),
+                    (None, None) => return Err(unsupported("an empty table")),
+                };
+                let glue = if at > 0 && !self.text[..at].ends_with('\n') {
+                    nl
+                } else {
+                    ""
+                };
+                let prefix = self.dotted_prefix(&node)?;
+                (at..at, format!("{glue}{prefix}.{line}"))
+            }
+            Some(node) if node.shape == Shape::Inline => {
+                let entry = format!("{} = {raw}", keys.join("."));
+                let close = node.value.end - 1;
+                match node.children.iter().map(|(_, c)| c.last_end()).max() {
+                    None => (node.value.clone(), format!("{{ {entry} }}")),
+                    Some(last) => {
+                        if comma_at(&self.text[last..close]).is_some() {
+                            return Err(unsupported("an inline table that ends with a comma"));
+                        }
+                        (close..close, format!(", {entry} "))
+                    }
+                }
+            }
             Some(_) => {
-                return Err(unsupported(format_args!(
-                    "the table `{}`, which has no header of its own,",
-                    table.join(".")
-                )));
+                return Err(format!("`{}` is not a table", table.join(".")));
             }
         };
         self.commit(vec![edit], expected)
+    }
+
+    /// Where the first table with a header under `node` starts.
+    fn first_section(node: &Node) -> Option<&Node> {
+        node.children
+            .iter()
+            .filter_map(|(_, child)| match child.shape {
+                Shape::Header => Some(child),
+                Shape::Implicit => Self::first_section(child),
+                _ => None,
+            })
+            .min_by_key(|child| child.value.start)
+    }
+
+    /// The edit that gives the table `node`, known only by its sub-tables,
+    /// a header of its own holding `line`: above the first sub-table, as
+    /// cargo places it, and spelled as that one spells it.
+    fn header_above_sections(&self, node: &Node, line: &str) -> Option<(Range<usize>, String)> {
+        let first = node
+            .children
+            .iter()
+            .filter(|(_, child)| child.shape == Shape::Header)
+            .map(|(_, child)| child)
+            .min_by_key(|child| child.value.start)?;
+        if Self::first_section(node)?.value.start != first.value.start {
+            return None;
+        }
+        let header = self.parent_header(first)?;
+        let at = self.prefix_start(first.value.start);
+        let nl = self.newline();
+        let glue = if at > 0 { nl } else { "" };
+        Some((at..at, format!("{glue}{header}{nl}{line}")))
+    }
+
+    /// `[a.b]` for the table `child` written `[a.b.c]`.
+    fn parent_header(&self, child: &Node) -> Option<String> {
+        if child.key.start <= child.value.start || child.key.end > child.value.end {
+            return None;
+        }
+        let before = self.text[child.value.start..child.key.start].trim_end();
+        let before = before.strip_suffix('.')?.trim_end();
+        (before.starts_with('[') && !before.starts_with("[[")).then(|| format!("{before}]"))
+    }
+
+    /// Writes the table at `path`, which has a header of its own and one
+    /// key, as the inline table `raw` in the table above it: what cargo
+    /// does of such a table when it changes it. The comments of the table
+    /// go; the key is followed by `=` without a space, as `toml_edit`
+    /// leaves it. With `sorted`, see [`Document::insert`].
+    pub fn inline_header(
+        &mut self,
+        path: &[&str],
+        raw: &str,
+        sorted: bool,
+    ) -> Result<(), EditError> {
+        let node = self.need(path)?;
+        let (last, table) = path.split_last().ok_or("no key")?;
+        let parent = self.need(table)?;
+        if node.shape != Shape::Header || node.children.iter().any(|(_, c)| c.is_section()) {
+            return Err(unsupported("this table as an inline one"));
+        }
+        let mut expected = self.value();
+        let target = table_at(&mut expected, table, false).ok_or("not a table")?;
+        target.insert((*last).to_string(), parse_value(raw)?);
+
+        let nl = self.newline();
+        let line = format!("{}= {raw}{nl}", &self.text[node.key.clone()]);
+        let gone = self.prefix_start(node.value.start)..self.line_end(node.last_end());
+        let edits = match parent.shape {
+            Shape::Header => {
+                let entries: Vec<&(String, Node)> = parent
+                    .children
+                    .iter()
+                    .filter(|(_, child)| !child.is_section())
+                    .collect();
+                let anchor = if sorted {
+                    entries
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name.as_str() <= *last)
+                } else {
+                    entries.last()
+                };
+                let after = match anchor {
+                    Some((_, entry)) => entry.last_end(),
+                    None => parent.value.end,
+                };
+                let at = self.line_end(after);
+                let glue = if at > 0 && !self.text[..at].ends_with('\n') {
+                    nl
+                } else {
+                    ""
+                };
+                vec![(at..at, format!("{glue}{line}")), (gone, String::new())]
+            }
+            Shape::Implicit => {
+                let (at, new) = self
+                    .header_above_sections(&parent, &line)
+                    .ok_or_else(|| unsupported("this table as an inline one"))?;
+                if at.start == gone.start {
+                    vec![(gone, new)]
+                } else {
+                    vec![(at, new), (gone, String::new())]
+                }
+            }
+            _ => return Err(unsupported("this table as an inline one")),
+        };
+        self.commit(edits, expected)
+    }
+
+    /// Takes the header of the table at `path` away when the table holds
+    /// nothing of its own: its sub-tables stay, and a table without any
+    /// goes. What `toml_edit` does of a table cargo marks implicit.
+    pub fn hide_header(&mut self, path: &[&str]) -> Result<(), EditError> {
+        let Some(node) = self.find(path)? else {
+            return Ok(());
+        };
+        if node.shape != Shape::Header || node.children.iter().any(|(_, c)| !c.is_section()) {
+            return Ok(());
+        }
+        let mut expected = self.value();
+        if node.children.is_empty() {
+            // Nothing is left of it, nor of what only led to it.
+            for depth in (1..=path.len()).rev() {
+                let Some(up) = table_at(&mut expected, &path[..depth - 1], false) else {
+                    break;
+                };
+                let key = path[depth - 1];
+                let empty = matches!(up.get(key), Some(Value::Table(inner)) if inner.is_empty());
+                let implicit =
+                    depth == path.len() || self.need(&path[..depth])?.shape == Shape::Implicit;
+                if !(empty && implicit) {
+                    break;
+                }
+                up.remove(key);
+            }
+        }
+        let gone = self.prefix_start(node.value.start)..self.line_end(node.value.end);
+        self.commit(vec![(gone, String::new())], expected)
     }
 
     /// The edit that adds, at the end, a table `path` holding `line`.
@@ -629,12 +821,12 @@ impl Document {
         let nl = self.newline();
         let edit = match (node.shape, node.child(key)) {
             (Shape::Inline, _) => {
-                let mut entries = self.inline_entries(&node)?;
+                let (mut entries, tail) = self.inline_entries(&node)?;
                 match entries.iter_mut().find(|(name, _, _)| name == key) {
                     Some(entry) => entry.2 = raw.to_string(),
                     None => entries.push((key.to_string(), key_text(key), raw.to_string())),
                 }
-                (node.value.clone(), inline_text(&entries))
+                (node.value.clone(), inline_text(&entries, tail.as_deref()))
             }
             (Shape::Header | Shape::Dotted, Some(child))
                 if !child.is_section() && child.shape != Shape::Dotted =>
@@ -679,13 +871,12 @@ impl Document {
         }
     }
 
-    /// The entries of the inline table `node`: key, key as written, value
-    /// as written.
-    fn inline_entries(&self, node: &Node) -> Result<Vec<(String, String, String)>, EditError> {
-        if self.text[node.value.clone()].contains('\n') {
-            return Err(unsupported("an inline table on several lines"));
-        }
-        node.children
+    /// The entries of the inline table `node` (key, key as written, value
+    /// as written) and, when a comma follows the last one, what is
+    /// between that comma and the `}`.
+    fn inline_entries(&self, node: &Node) -> Result<(InlineEntries, Option<String>), EditError> {
+        let entries: InlineEntries = node
+            .children
             .iter()
             .map(|(name, child)| {
                 if child.shape == Shape::Dotted {
@@ -697,7 +888,18 @@ impl Document {
                     self.text[child.value.clone()].to_string(),
                 ))
             })
-            .collect()
+            .collect::<Result<_, EditError>>()?;
+        let close = node.value.end - 1;
+        let tail = node
+            .children
+            .iter()
+            .map(|(_, child)| child.value.end)
+            .max()
+            .and_then(|last| {
+                let rest = &self.text[last..close];
+                comma_at(rest).map(|comma| rest[comma + 1..].to_string())
+            });
+        Ok((entries, tail))
     }
 
     /// Removes `key` from the table at `path` (see [`Document::set_key`]),
@@ -712,9 +914,9 @@ impl Document {
         table.remove(key);
         let edits = match node.shape {
             Shape::Inline => {
-                let mut entries = self.inline_entries(&node)?;
+                let (mut entries, tail) = self.inline_entries(&node)?;
                 entries.retain(|(name, _, _)| name != key);
-                vec![(node.value.clone(), inline_text(&entries))]
+                vec![(node.value.clone(), inline_text(&entries, tail.as_deref()))]
             }
             Shape::Header | Shape::Dotted => {
                 let mut ranges = Vec::new();
@@ -726,6 +928,55 @@ impl Document {
         self.commit(edits, expected)
     }
 
+    /// Removes the entry `key` of the inline table `node`, at `path`,
+    /// leaving what is written around the other entries as it is: what
+    /// `toml_edit` does when cargo removes a key without formatting the
+    /// table (`{ a = 1, b = 2 }` without `b` is `{ a = 1}`).
+    fn remove_inline_entry(
+        &mut self,
+        node: &Node,
+        path: &[&str],
+        key: &str,
+    ) -> Result<(), EditError> {
+        let mut expected = self.value();
+        let table = table_at(&mut expected, path, false).ok_or("not a table")?;
+        table.remove(key);
+        if node.children.iter().any(|(_, c)| c.shape == Shape::Dotted) {
+            return Err(unsupported("an inline table with dotted keys"));
+        }
+        let close = node.value.end - 1;
+        let mut kept = Vec::new();
+        let mut at = node.value.start + 1;
+        let mut tail = None;
+        for (index, (name, child)) in node.children.iter().enumerate() {
+            let limit = match node.children.get(index + 1) {
+                Some((_, next)) => next.key.start,
+                None => close,
+            };
+            let comma = comma_at(&self.text[child.value.end..limit]);
+            let end = match comma {
+                Some(comma) => child.value.end + comma,
+                None => limit,
+            };
+            if name != key {
+                kept.push(&self.text[at..end]);
+            }
+            at = match comma {
+                Some(_) => end + 1,
+                None => end,
+            };
+            if index + 1 == node.children.len() && comma.is_some() {
+                tail = Some(&self.text[at..close]);
+            }
+        }
+        let new = match (kept.is_empty(), tail) {
+            (true, _) => "{}".to_string(),
+            (false, Some(tail)) => format!("{{{},{tail}}}", kept.join(",")),
+            (false, None) => format!("{{{}}}", kept.join(",")),
+        };
+        self.commit(vec![(node.value.clone(), new)], expected)
+    }
+
     /// Removes the entry at `path` with the comment lines above it; a
     /// table goes with everything in it. With `prune_empty`, the table it
     /// was in goes too when nothing is left in it.
@@ -734,7 +985,11 @@ impl Document {
         let (last, parent) = path.split_last().ok_or("no key")?;
         let parent_node = self.need(parent)?;
         if parent_node.shape == Shape::Inline {
-            return self.remove_key(parent, last);
+            // An inline table that held nothing else goes with it.
+            if prune_empty && parent_node.children.len() == 1 && !parent.is_empty() {
+                return self.remove(parent, prune_empty);
+            }
+            return self.remove_inline_entry(&parent_node, parent, last);
         }
         let mut expected = self.value();
         let table = table_at(&mut expected, parent, false).ok_or("not a table")?;
@@ -853,9 +1108,14 @@ fn comma_at(text: &str) -> Option<usize> {
     None
 }
 
-/// An inline table of `entries` (key, key as written, value as written),
-/// the way cargo writes one.
-fn inline_text(entries: &[(String, String, String)]) -> String {
+/// The entries of an inline table: key, key as written, value as written.
+type InlineEntries = Vec<(String, String, String)>;
+
+/// An inline table of `entries`, the way cargo writes one: on one line,
+/// and, when a comma followed the last entry, that comma and what was
+/// between it and the `}` (`tail`) after a space, as `toml_edit` leaves
+/// them.
+fn inline_text(entries: &[(String, String, String)], tail: Option<&str>) -> String {
     if entries.is_empty() {
         return "{}".to_string();
     }
@@ -863,7 +1123,10 @@ fn inline_text(entries: &[(String, String, String)]) -> String {
         .iter()
         .map(|(_, key, value)| format!("{key} = {value}"))
         .collect();
-    format!("{{ {} }}", list.join(", "))
+    match tail {
+        Some(tail) => format!("{{ {} ,{tail}}}", list.join(", ")),
+        None => format!("{{ {} }}", list.join(", ")),
+    }
 }
 
 #[cfg(test)]
@@ -1026,32 +1289,134 @@ opt = { version = \"1\", optional = true, package = \"itoa\" }
         );
     }
 
+    // Each of these is what cargo 1.101 writes for the same manifest.
     #[test]
     fn a_table_known_only_by_its_subtables_gets_a_header() {
         let mut d = doc("[dependencies.a]\nversion = \"1\"\n");
         d.insert(&["dependencies"], &["b"], "\"2\"", true).unwrap();
         assert_eq!(
             d.text(),
-            "[dependencies.a]\nversion = \"1\"\n\n[dependencies]\nb = \"2\"\n"
+            "[dependencies]\nb = \"2\"\n[dependencies.a]\nversion = \"1\"\n"
+        );
+        // Above the first of them, and what is written above it.
+        let mut d = doc(
+            "[features]\nx = []\n\n# first\n[target.'cfg(unix)'.dependencies.a]\nversion = \"1\"\n\n[lints]\n",
+        );
+        let table = ["target", "cfg(unix)", "dependencies"];
+        d.insert(&table, &["b"], "\"2\"", true).unwrap();
+        assert_eq!(
+            d.text(),
+            "[features]\nx = []\n\n[target.'cfg(unix)'.dependencies]\nb = \"2\"\n\n# first\n\
+             [target.'cfg(unix)'.dependencies.a]\nversion = \"1\"\n\n[lints]\n"
         );
     }
 
     #[test]
-    fn tables_without_a_header_are_refused() {
-        let text = "dependencies.a = \"1\"\n";
+    fn tables_without_a_header_get_entries_where_cargo_puts_them() {
+        // Dotted keys: one more line, in order, with the same prefix.
+        let text = "dependencies.a = \"1\" # c1\n# c2\ndependencies.z = \"1\"\nlints.x = 1\n";
         let mut d = doc(text);
-        let error = d
-            .insert(&["dependencies"], &["b"], "\"2\"", true)
-            .unwrap_err();
-        assert!(error.contains("not supported yet"), "{error}");
-        assert_eq!(d.text(), text);
-        let text = "dependencies = { a = \"1\" }\n";
+        d.insert(&["dependencies"], &["o"], "\"2\"", true).unwrap();
+        assert_eq!(
+            d.text(),
+            "dependencies.a = \"1\" # c1\ndependencies.o = \"2\"\n# c2\n\
+             dependencies.z = \"1\"\nlints.x = 1\n"
+        );
+        let key = ["w", "workspace"];
+        d.insert(&["dependencies"], &key, "true", false).unwrap();
+        assert!(
+            d.text()
+                .contains("dependencies.z = \"1\"\ndependencies.w.workspace = true\nlints"),
+            "{}",
+            d.text()
+        );
+        let mut d = doc("[target.x]\ndependencies.b = \"1\"\n\n[features]\n");
+        d.insert(&["target", "x", "dependencies"], &["a"], "\"2\"", true)
+            .unwrap();
+        assert_eq!(
+            d.text(),
+            "[target.x]\ndependencies.a = \"2\"\ndependencies.b = \"1\"\n\n[features]\n"
+        );
+
+        // Inline: one more entry, last, the others as they are.
+        let mut d = doc("dependencies = { a = \"1\" }\n");
+        d.insert(&["dependencies"], &["b"], "\"2\"", true).unwrap();
+        assert_eq!(d.text(), "dependencies = { a = \"1\" , b = \"2\" }\n");
+        let mut d = doc("dependencies = {}\n");
+        d.insert(&["dependencies"], &["b"], "\"2\"", true).unwrap();
+        assert_eq!(d.text(), "dependencies = { b = \"2\" }\n");
+        // Removing keeps what is around the others; the last one takes
+        // the table with it when asked to.
+        let two = "dependencies = { a = \"1\", b = \"2\" }\n\n[package]\n";
+        let mut d = doc(two);
+        d.remove(&["dependencies", "b"], true).unwrap();
+        assert_eq!(d.text(), "dependencies = { a = \"1\"}\n\n[package]\n");
+        let mut d = doc(two);
+        d.remove(&["dependencies", "a"], true).unwrap();
+        assert_eq!(d.text(), "dependencies = { b = \"2\" }\n\n[package]\n");
+        d.remove(&["dependencies", "b"], true).unwrap();
+        assert_eq!(d.text(), "\n[package]\n");
+        let mut d = doc("dependencies = { a = \"1\" }\n");
+        d.remove(&["dependencies", "a"], false).unwrap();
+        assert_eq!(d.text(), "dependencies = {}\n");
+        // A comma after the last entry: not guessed at.
+        let text = "dependencies = { a = \"1\", }\n";
         let mut d = doc(text);
         assert!(d.insert(&["dependencies"], &["b"], "\"2\"", true).is_err());
         assert_eq!(d.text(), text);
-        // What can be done there is done.
-        d.remove(&["dependencies", "a"], false).unwrap();
-        assert_eq!(d.text(), "dependencies = {}\n");
+    }
+
+    #[test]
+    fn a_table_of_one_key_becomes_inline() {
+        // Under the header of its parent, sorted when that is.
+        let mut d = doc(
+            "[dependencies]\nother = \"1\"\n\n[features]\nx = []\n\n# about dep\n\
+             [dependencies.dep] # trailing\npath = \"../dep\" # why\n\n[lints]\n",
+        );
+        let raw = "{ path = \"../dep\", features = [\"a\"] }";
+        d.inline_header(&["dependencies", "dep"], raw, true)
+            .unwrap();
+        assert_eq!(
+            d.text(),
+            "[dependencies]\ndep= { path = \"../dep\", features = [\"a\"] }\nother = \"1\"\n\n\
+             [features]\nx = []\n\n[lints]\n"
+        );
+        // In place of its own header when the parent has none.
+        let mut d = doc(
+            "[package]\nname = \"p\"\n\n# about dep\n[dependencies.dep]\npath = \"../dep\"\n\n[features]\n",
+        );
+        d.inline_header(&["dependencies", "dep"], raw, true)
+            .unwrap();
+        assert_eq!(
+            d.text(),
+            "[package]\nname = \"p\"\n\n[dependencies]\ndep= { path = \"../dep\", features = [\"a\"] }\n\n[features]\n"
+        );
+        // Above the first table of the parent when that is another one.
+        let mut d = doc(
+            "[features]\n\n[dependencies.other]\npath = \"../other\"\n\n[lints]\n\n# c\n\
+             [dependencies.dep]\npath = \"../dep\"\n",
+        );
+        d.inline_header(&["dependencies", "dep"], "{ workspace = true }", true)
+            .unwrap();
+        assert_eq!(
+            d.text(),
+            "[features]\n\n[dependencies]\ndep= { workspace = true }\n\n[dependencies.other]\n\
+             path = \"../other\"\n\n[lints]\n"
+        );
+    }
+
+    #[test]
+    fn headers_that_hold_nothing_go() {
+        let mut d = doc("[profile.dev]\nopt-level = 1\n\n# r\n[profile.release]\n\n\
+             [profile.release.package.a]\nopt-level = 3\n\n[replace]\n");
+        d.hide_header(&["profile", "dev"]).unwrap();
+        d.hide_header(&["profile", "release"]).unwrap();
+        d.hide_header(&["profile", "nope"]).unwrap();
+        d.hide_header(&["replace"]).unwrap();
+        assert_eq!(
+            d.text(),
+            "[profile.dev]\nopt-level = 1\n\n[profile.release.package.a]\nopt-level = 3\n"
+        );
     }
 
     #[test]
@@ -1165,10 +1530,21 @@ opt = { version = \"1\", optional = true, package = \"itoa\" }
         assert!(d.set_key(&["a", "b"], "f", "3").is_err());
         assert!(d.remove(&["a", "b", "d", "e"], false).is_err());
         assert_eq!(d.text(), text);
-        let text = "[a]\nb = { c = 1,\n  d = 2 }\n";
-        let mut d = doc(text);
-        assert!(d.set_key(&["a", "b"], "f", "3").is_err());
-        assert_eq!(d.text(), text);
+    }
+
+    /// An inline table on several lines is written on one, as cargo
+    /// (`toml_edit`'s `fmt`) leaves it: comments go, and a comma after the
+    /// last entry stays with what followed it.
+    #[test]
+    fn inline_tables_on_several_lines() {
+        let mut d = doc("[a]\nb = {\n  c = 1, # why\n  d = [2],\n}\n");
+        d.set_key(&["a", "b"], "d", "[2, 3]").unwrap();
+        assert_eq!(d.text(), "[a]\nb = { c = 1, d = [2, 3] ,\n}\n");
+        let mut d = doc("[a]\nb = {\n  c = 1,\n  d = 2\n}\ne = 3\n");
+        d.set_key(&["a", "b"], "f", "true").unwrap();
+        assert_eq!(d.text(), "[a]\nb = { c = 1, d = 2, f = true }\ne = 3\n");
+        d.remove_key(&["a", "b"], "c").unwrap();
+        assert_eq!(d.text(), "[a]\nb = { d = 2, f = true }\ne = 3\n");
     }
 
     #[test]

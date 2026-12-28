@@ -28,25 +28,32 @@
 //!
 //! Removes the entry, the table that held nothing else, what the
 //! `[features]` table says of the dependency (`dep:name`, `name/feature`,
-//! `name?/feature`) when it is gone from every table, and the entries of
-//! `[workspace.dependencies]` that no member inherits anymore.
+//! `name?/feature`) when it is gone from every table, and, in the
+//! workspace's root manifest as cargo does: the entries of
+//! `[workspace.dependencies]` that no member inherits anymore, and the
+//! `[profile.<name>.package.<spec>]` and `[replace]` entries whose
+//! specification matches no dependency of any member (a glob aside). The
+//! headers of the `[profile]` tables that hold nothing of their own go
+//! too. `[patch]` entries stay, as with cargo. The lock file follows
+//! without a word, as with cargo.
+//!
+//! # As cargo writes it
+//!
+//! - A manifest with CRLF line endings is written back with LF.
+//! - A dependency written as a table with a header and a single key
+//!   (`[dependencies.name]`, `path = ".."`) becomes an inline table when
+//!   `ship add` changes it, comments gone, spelled `name= { .. }`.
+//! - An inline table that is changed is written on one line.
 //!
 //! # What differs from cargo
 //!
 //! - `--registry`, `--public`, `--no-public` and `--base` are not
 //!   supported.
-//! - A dependency written as a table with a header
-//!   (`[dependencies.name]`) stays one: cargo turns it into an inline
-//!   table when it holds a single key.
-//! - `ship remove` leaves `[profile.*.package.<name>]`, `[patch]` and
-//!   `[replace]` entries of the removed package alone; cargo removes
-//!   them.
 //! - Manifest shapes the editor cannot change faithfully are refused (see
 //!   [`super::tomledit`]).
-//! - A manifest with CRLF line endings keeps them; cargo writes it back
-//!   with LF.
-//! - The lock file is brought up to date as a build does it, with the
-//!   lines a build prints.
+//! - A `[profile]` table header that holds nothing is only taken away by
+//!   `ship remove` (cargo also does when it rewrites the root manifest for
+//!   another reason).
 //! - A package name is looked up as given, then with `-` for `_` and `_`
 //!   for `-` throughout; cargo tries every mix.
 
@@ -1372,7 +1379,15 @@ fn write_dep(
         _ => None,
     };
     let little = existing.as_ref().is_none_or(|table| table.len() == 1);
-    if little && shape != Shape::Header {
+    if little && shape == Shape::Header {
+        // As cargo: a table of one key is written anew, inline.
+        let raw = match dep.written(crate_root) {
+            Written::Workspace => "{ workspace = true }".to_string(),
+            Written::Value(raw) => raw,
+        };
+        return doc.inline_header(&path, &raw, sorted);
+    }
+    if little {
         // Little to keep: the entry is written anew.
         return match (dep.written(crate_root), shape) {
             (Written::Workspace, _) => doc.rewrite(&path, Some("workspace"), "true"),
@@ -1576,11 +1591,13 @@ fn gc_dep(doc: &mut Document, key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads a manifest to edit.
+/// Reads a manifest to edit: its text as it is, and the document to
+/// change, whose lines end with LF whatever the file has (cargo writes a
+/// manifest back with LF).
 fn read(path: &Path) -> Result<(String, Document), Failure> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| Failure::new(format!("failed to read {}: {e}", path.display())))?;
-    let doc = Document::parse(&text)
+    let doc = Document::parse(&text.replace("\r\n", "\n"))
         .map_err(|e| Failure::new(format!("failed to parse {}: {e}", path.display())))?;
     Ok((text, doc))
 }
@@ -1598,6 +1615,7 @@ fn relock(
     manifest_path: Option<&Path>,
     toolchain: Option<RustVersion>,
     dry_run: bool,
+    quiet: bool,
 ) -> Result<(), Failure> {
     let ws = Workspace::load(&session.ctx.cwd, manifest_path).map_err(Failure::new)?;
     let lock_path = ws.root_dir.join("Cargo.lock");
@@ -1624,7 +1642,10 @@ fn relock(
     };
     let shell = &mut session.shell;
     let shared = std::cell::RefCell::new(&mut *shell);
-    let mut sources = super::compile::sources(&registry, &shared);
+    let mut sources = match quiet {
+        true => resolve::Sources::with_registry(&registry),
+        false => super::compile::sources(&registry, &shared),
+    };
     let resolved = resolve::resolve(
         &ws,
         previous.as_deref(),
@@ -1634,7 +1655,9 @@ fn relock(
     )
     .map_err(Failure::new)?;
     drop(sources);
-    super::update::report_sync(shell, &resolved, false);
+    if !quiet {
+        super::update::report_sync(shell, &resolved, false);
+    }
     if !dry_run {
         resolved.write_lock().map_err(|e| {
             Failure::new(format!(
@@ -1758,6 +1781,7 @@ pub fn add(session: &mut Session, args: &AddArgs) -> Outcome {
         args.manifest_path.as_deref(),
         toolchain,
         args.dry_run,
+        false,
     )?;
     Ok(ExitCode::SUCCESS)
 }
@@ -1810,6 +1834,130 @@ fn gc_workspace(root: &mut Document, members: &[Table]) -> Result<(), String> {
         root.remove(&["workspace", "dependencies", key], true)?;
     }
     Ok(())
+}
+
+/// A dependency as a package ID specification is compared with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Declared {
+    /// The package's name.
+    name: String,
+    /// The version requirement, when one is written.
+    version: Option<String>,
+    /// The URL of its source, when it is known by one: a git repository,
+    /// crates.io.
+    url: Option<String>,
+}
+
+/// The dependencies the manifests `members` declare, what they inherit
+/// taken from `[workspace.dependencies]` of `root`.
+fn declared(root: &Table, members: &[Table]) -> Vec<Declared> {
+    let inherited = root
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"));
+    let mut out = Vec::new();
+    for manifest in members {
+        for (_, table) in sections(manifest) {
+            for (key, item) in table {
+                let item = match item.get("workspace").and_then(Value::as_bool) {
+                    Some(true) => match inherited.and_then(|deps| deps.get(key)) {
+                        Some(item) => item,
+                        None => continue,
+                    },
+                    _ => item,
+                };
+                let text = |name: &str| item.get(name).and_then(Value::as_str);
+                let version = item.as_str().or_else(|| text("version"));
+                let url = match (text("git"), text("path"), text("registry-index")) {
+                    (Some(git), _, _) => Some(git.to_string()),
+                    (None, Some(_), _) => None,
+                    (None, None, Some(index)) => Some(index.to_string()),
+                    (None, None, None) if text("registry").is_none() => {
+                        Some(SourceId::CRATES_IO.to_string())
+                    }
+                    _ => None,
+                };
+                out.push(Declared {
+                    name: text("package").unwrap_or(key).to_string(),
+                    version: version.map(str::to_string),
+                    url,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Whether the package ID specification `spec` (a key of
+/// `[profile.<name>.package]` or of `[replace]`) names one of `deps`, the
+/// way cargo decides it: the name, the version when the specification has
+/// a whole one (a dependency without a requirement then does not match),
+/// the URL when it has one. A specification that cannot be read is taken
+/// to match: it is not for `ship remove` to judge.
+fn spec_has_match(spec: &str, deps: &[Declared]) -> bool {
+    let Ok(spec) = spec::Spec::parse(spec) else {
+        return true;
+    };
+    let version = spec.version().and_then(|v| Version::parse(v).ok());
+    deps.iter().any(|dep| {
+        // Only a URL: nothing here can tell.
+        let Some(name) = spec.name() else {
+            return true;
+        };
+        if name != dep.name {
+            return false;
+        }
+        let version_matches = match (&version, &dep.version) {
+            (Some(version), Some(req)) => {
+                VersionReq::parse(req).is_ok_and(|req| req.matches(version))
+            }
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let trim = |url: &str| url.trim_end_matches('/').to_string();
+        let url_matches = match (spec.url(), &dep.url) {
+            (Some(wanted), Some(have)) => trim(wanted) == trim(have),
+            // A path, another registry: not told apart here.
+            _ => true,
+        };
+        version_matches && url_matches
+    })
+}
+
+/// Removes from the `[profile.<name>.package]` tables and from
+/// `[replace]` of `root` the entries whose specification names no
+/// dependency of the workspace anymore, then the headers of the tables
+/// this (or anything before) left with nothing of their own. `members`
+/// are the manifests of the workspace.
+fn gc_specs(root: &mut Document, members: &[Table]) -> Result<(), String> {
+    let value = root.value();
+    let deps = declared(&value, members);
+    let is_glob = |key: &str| key.contains(['*', '?', '[', ']']);
+    let stale = |table: Option<&Value>| -> Vec<String> {
+        let Some(Value::Table(table)) = table else {
+            return Vec::new();
+        };
+        let keys = table.keys();
+        keys.filter(|key| !is_glob(key) && !spec_has_match(key, &deps))
+            .cloned()
+            .collect()
+    };
+    let profiles: Vec<String> = match value.get("profile") {
+        Some(Value::Table(profiles)) => profiles.keys().cloned().collect(),
+        _ => Vec::new(),
+    };
+    for profile in &profiles {
+        let packages = value["profile"][profile.as_str()].get("package");
+        for key in stale(packages) {
+            root.remove(&["profile", profile, "package", &key], true)?;
+        }
+        root.hide_header(&["profile", profile, "package"])?;
+        root.hide_header(&["profile", profile])?;
+    }
+    root.hide_header(&["profile"])?;
+    for key in stale(value.get("replace")) {
+        root.remove(&["replace", &key], true)?;
+    }
+    root.hide_header(&["replace"])
 }
 
 /// `ship remove`.
@@ -1901,16 +2049,25 @@ pub fn remove(session: &mut Session, args: &RemoveArgs) -> Outcome {
     let root_edit = |e: String| Failure::new(format!("{}: {e}", ws.root_manifest.display()));
     if own_root {
         gc_workspace(&mut doc, &members).map_err(root_edit)?;
+        gc_specs(&mut doc, &members).map_err(root_edit)?;
     } else {
         let (before, mut root) = read(&ws.root_manifest)?;
         gc_workspace(&mut root, &members).map_err(root_edit)?;
+        gc_specs(&mut root, &members).map_err(root_edit)?;
         if root.text() != before {
             write(&ws.root_manifest, &root)?;
         }
     }
     write(&member.manifest_path, &doc)?;
     let toolchain = rustc_version(session);
-    relock(session, args.manifest_path.as_deref(), toolchain, false)?;
+    // As cargo: what removing does to the lock file is not said.
+    relock(
+        session,
+        args.manifest_path.as_deref(),
+        toolchain,
+        false,
+        true,
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 

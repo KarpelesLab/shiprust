@@ -183,6 +183,12 @@ impl Spec {
         self.version.as_deref()
     }
 
+    /// The URL the specification gives, without the kind, the query and
+    /// the fragment.
+    pub fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
     /// Whether `candidate` is what the specification names.
     pub fn matches(&self, candidate: &Candidate<'_>) -> bool {
         let id = candidate.id;
