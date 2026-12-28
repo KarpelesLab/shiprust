@@ -1,0 +1,225 @@
+//! `ship clean`, `update`, `bench`, `clippy` and `fmt`, the profiles of
+//! the configuration and `-p` for a package that is not a member, from end
+//! to end: the `ship` binary on small projects made here, with path
+//! dependencies only, so that nothing is downloaded.
+
+mod common;
+
+use common::{Sandbox, fails, ok, rustc, say};
+
+/// A package `app` that depends on `dep`, a package outside its workspace.
+fn app_and_dep(sandbox: &Sandbox) {
+    sandbox.package(
+        "app",
+        "app",
+        "\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    );
+    sandbox.write(
+        "app/src/lib.rs",
+        "pub fn two() -> u32 {\n    dep::one() + 1\n}\n",
+    );
+    sandbox.package("dep", "dep", "");
+    sandbox.write("dep/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n");
+}
+
+#[test]
+fn config_profiles_package_specs_update_and_clean() {
+    let sandbox = Sandbox::new("cmds");
+    app_and_dep(&sandbox);
+
+    // `update` without a lock file makes one; a dry run does not.
+    let said = ok(&mut sandbox.ship("app", &["update", "--dry-run"]));
+    assert!(
+        said.stderr.contains("not updating lockfile due to dry run"),
+        "{}",
+        said.stderr
+    );
+    assert!(!sandbox.path("app/Cargo.lock").exists());
+    ok(&mut sandbox.ship("app", &["update"]));
+    assert!(sandbox.path("app/Cargo.lock").is_file());
+    fails(
+        &mut sandbox.ship("app", &["update", "dpe"]),
+        101,
+        "package ID specification `dpe` did not match any packages",
+    );
+
+    // A profile of the configuration reaches the compiler, and the
+    // environment goes over it.
+    sandbox.write(
+        "app/.cargo/config.toml",
+        "[profile.dev]\nopt-level = 1\n\n[profile.dev.package.\"*\"]\ndebug = false\n",
+    );
+    let said = ok(&mut sandbox.ship("app", &["build", "-v"]));
+    assert!(said.stderr.contains("-C opt-level=1"), "{}", said.stderr);
+    assert!(
+        !said.stderr.contains("not supported yet"),
+        "{}",
+        said.stderr
+    );
+    let said = ok(sandbox
+        .ship("app", &["build", "-v"])
+        .env("CARGO_PROFILE_DEV_OPT_LEVEL", "2"));
+    assert!(said.stderr.contains("-C opt-level=2"), "{}", said.stderr);
+
+    // `-p` names a dependency, in cargo's forms, and what is not there
+    // is refused with the nearest name.
+    let said = ok(&mut sandbox.ship("app", &["check", "-p", "dep@0.1"]));
+    assert!(
+        said.stderr.contains("Checking dep v0.1.0"),
+        "{}",
+        said.stderr
+    );
+    let said = fails(
+        &mut sandbox.ship("app", &["build", "-p", "dpe"]),
+        101,
+        "package ID specification `dpe` did not match any packages",
+    );
+    assert!(
+        said.stderr
+            .contains("a package with a similar name exists: `dep`"),
+        "{}",
+        said.stderr
+    );
+
+    // `clean -p` removes what was built of a package: it is built again.
+    let said = ok(&mut sandbox.ship("app", &["clean", "-p", "dep"]));
+    assert!(said.stderr.contains("Removed "), "{}", said.stderr);
+    assert!(!said.stderr.contains("Removed 0 files"), "{}", said.stderr);
+    let said = ok(&mut sandbox.ship("app", &["build"]));
+    assert!(
+        said.stderr.contains("Compiling dep v0.1.0"),
+        "{}",
+        said.stderr
+    );
+
+    // A dry run removes nothing; then everything goes.
+    let said = ok(&mut sandbox.ship("app", &["clean", "--dry-run"]));
+    assert!(said.stderr.contains("Summary "), "{}", said.stderr);
+    assert!(
+        said.stderr.contains("no files deleted due to --dry-run"),
+        "{}",
+        said.stderr
+    );
+    let said = ok(&mut sandbox.ship("app", &["build"]));
+    assert!(!said.stderr.contains("Compiling"), "{}", said.stderr);
+    let said = ok(&mut sandbox.ship("app", &["clean"]));
+    assert!(said.stderr.contains("Removed "), "{}", said.stderr);
+    let left: Vec<_> = std::fs::read_dir(sandbox.root())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    let said = ok(&mut sandbox.ship("app", &["clean"]));
+    assert!(said.stderr.contains("Removed 0 files"), "{}", said.stderr);
+
+    // What is not a target directory is left alone.
+    sandbox.write("precious/file.txt", "keep");
+    let precious = sandbox.path("precious");
+    let said = say(sandbox
+        .ship("app", &["clean", "--target-dir"])
+        .arg(&precious));
+    assert_eq!(said.code, Some(101), "{}", said.stderr);
+    assert!(said.stderr.contains("not cleaning"), "{}", said.stderr);
+    assert!(precious.join("file.txt").is_file());
+    #[cfg(unix)]
+    {
+        // A link in a target directory is removed, not followed.
+        let target = sandbox.path("linked-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&precious, target.join("debug")).unwrap();
+        ok(sandbox.ship("app", &["clean", "--target-dir"]).arg(&target));
+        assert!(!target.exists());
+        assert!(precious.join("file.txt").is_file());
+    }
+}
+
+#[test]
+fn bench_builds_and_runs_the_benchmarks() {
+    let sandbox = Sandbox::new("bench");
+    sandbox.package(
+        "b",
+        "b",
+        "\n[lib]\nbench = false\n\n[[bench]]\nname = \"plain\"\nharness = false\n",
+    );
+    sandbox.write("b/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n");
+    sandbox.write(
+        "b/benches/plain.rs",
+        "fn main() {\n    let args: Vec<String> = std::env::args().skip(1).collect();\n    \
+         println!(\"{} {} {}\", b::one(), args.join(\",\"), cfg!(debug_assertions));\n}\n",
+    );
+    let said = ok(&mut sandbox.ship("b", &["bench", "name", "--", "extra"]));
+    assert!(
+        said.stderr.contains("Finished `bench` profile [optimized]"),
+        "{}",
+        said.stderr
+    );
+    assert!(said.stderr.contains("Running benches"), "{}", said.stderr);
+    assert_eq!(said.stdout.trim(), "1 name,extra,--bench false");
+    let said = ok(&mut sandbox.ship("b", &["bench", "--no-run"]));
+    assert!(
+        said.stderr.contains("Executable benches"),
+        "{}",
+        said.stderr
+    );
+    assert_eq!(said.stdout, "");
+}
+
+#[test]
+fn clippy_and_fmt_use_the_toolchains_tools() {
+    let tool = |name: &str| {
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        rustc().with_file_name(file).is_file()
+    };
+    let sandbox = Sandbox::new("lint");
+    sandbox.package("l", "l", "");
+    sandbox.write(
+        "l/src/lib.rs",
+        "pub fn empty(v: &[u8]) -> bool {\n        v.len() == 0\n}\n",
+    );
+
+    if tool("rustfmt") {
+        let said = say(&mut sandbox.ship("l", &["fmt", "--check"]));
+        assert_eq!(said.code, Some(1), "{}{}", said.stdout, said.stderr);
+        ok(&mut sandbox.ship("l", &["fmt"]));
+        ok(&mut sandbox.ship("l", &["fmt", "--check"]));
+        let text = std::fs::read_to_string(sandbox.path("l/src/lib.rs")).unwrap();
+        assert!(text.contains("\n    v.len() == 0\n"), "{text}");
+    } else {
+        eprintln!("skipped: the toolchain has no rustfmt");
+    }
+
+    if tool("clippy-driver") {
+        // What `check` built is not what clippy wants, nor the reverse.
+        ok(&mut sandbox.ship("l", &["check"]));
+        let said = ok(&mut sandbox.ship("l", &["clippy"]));
+        assert!(
+            said.stderr.contains("length comparison to zero"),
+            "{}",
+            said.stderr
+        );
+        let said = say(&mut sandbox.ship("l", &["clippy", "--", "-D", "warnings"]));
+        assert_eq!(said.code, Some(101), "{}", said.stderr);
+        assert!(said.stderr.contains("error: length comparison to zero"));
+        let said = ok(&mut sandbox.ship("l", &["clippy", "--", "-A", "clippy::len_zero"]));
+        assert!(
+            !said.stderr.contains("length comparison"),
+            "{}",
+            said.stderr
+        );
+        let said = ok(&mut sandbox.ship("l", &["check"]));
+        assert!(!said.stderr.contains("Checking"), "{}", said.stderr);
+    } else {
+        eprintln!("skipped: the toolchain has no clippy-driver");
+    }
+    fails(
+        &mut sandbox.ship("l", &["clippy", "--fix"]),
+        101,
+        "`clippy --fix` is not supported yet",
+    );
+}

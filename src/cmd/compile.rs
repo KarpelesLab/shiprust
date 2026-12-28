@@ -79,6 +79,9 @@ pub struct Prepared {
     target: Option<String>,
     /// The extra compiler flags.
     rustflags: Vec<String>,
+    /// The program to compile the workspace members through, when the
+    /// command brings its own (`ship clippy`).
+    workspace_wrapper: Option<PathBuf>,
 }
 
 /// Whose priority to lower for a build.
@@ -92,6 +95,9 @@ pub enum Lower {
     /// started with.
     BuildOnly,
 }
+
+/// The directory, in the target directory, of what `ship clippy` builds.
+pub const CLIPPY_DIR: &str = "clippy";
 
 /// A value of the cargo configuration as text, whatever its type.
 fn text(value: &Value) -> String {
@@ -128,6 +134,15 @@ fn target_setting(cfg: &Config, triple: &str, cfgs: Option<&CfgSet>, key: &str) 
 }
 
 impl Prepared {
+    /// Makes this a build for clippy: the members are compiled through
+    /// `driver`, and everything goes to a directory of its own in the
+    /// target directory, since the build does not tell apart what a
+    /// wrapper made from what the compiler made.
+    pub fn for_clippy(&mut self, driver: PathBuf) {
+        self.workspace_wrapper = Some(driver);
+        self.target_dir.push(CLIPPY_DIR);
+    }
+
     /// Refuses to run what was built when the configuration names a
     /// `runner` for its platform (`target.<triple>.runner`, as for an
     /// emulator): running the program directly instead would not be what
@@ -430,6 +445,7 @@ pub fn prepare(
         profile,
         target,
         rustflags,
+        workspace_wrapper: None,
     })
 }
 
@@ -694,11 +710,13 @@ pub fn build(
                 prepared.toolchain.rustc.with_file_name(name)
             }),
             wrapper: program(cfg, "RUSTC_WRAPPER", "build.rustc-wrapper"),
-            workspace_wrapper: program(
-                cfg,
-                "RUSTC_WORKSPACE_WRAPPER",
-                "build.rustc-workspace-wrapper",
-            ),
+            workspace_wrapper: prepared.workspace_wrapper.clone().or_else(|| {
+                program(
+                    cfg,
+                    "RUSTC_WORKSPACE_WRAPPER",
+                    "build.rustc-workspace-wrapper",
+                )
+            }),
         },
         cargo_exe: None,
         priority,

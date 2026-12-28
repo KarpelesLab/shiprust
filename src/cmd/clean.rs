@@ -318,7 +318,9 @@ pub fn clean(session: &mut Session, args: &CleanArgs) -> Outcome {
             Some(vec![b"doc".to_vec()])
         } else if by_package {
             let targets = targets(&ws, args, session)?;
-            let mut places: Vec<Vec<u8>> = vec![Vec::new()];
+            // The host's directories, and those of what clippy built.
+            let mut places: Vec<Vec<u8>> =
+                vec![Vec::new(), compile::CLIPPY_DIR.as_bytes().to_vec()];
             places.extend(
                 args.targets
                     .iter()

@@ -2,9 +2,10 @@
 //!
 //! [`main`] parses the arguments ([`crate::cli`]) and runs the command:
 //!
-//! - `build`, `check`, `run` and `test` go through [`compile`], the one
-//!   pipeline from a command line to a finished build, then [`run`] and
-//!   [`test`] start what was built;
+//! - `build`, `check`, `run`, `test`, `bench` and `clippy` go through
+//!   [`compile`], the one pipeline from a command line to a finished
+//!   build, then [`run`] and [`test`] start what was built;
+//! - `clean`, `update` and `fmt` are [`clean`], [`update`] and [`fmt`];
 //! - `gc` is [`crate::gc`]'s;
 //! - `--version`, `--list`, `help` and `--explain` are answered here;
 //! - a cargo command `ship` does not have yet is refused by name.
@@ -19,7 +20,9 @@
 //! A build that was interrupted ends with 128 plus the signal's number.
 
 mod clean;
+mod clippy;
 mod compile;
+mod fmt;
 mod profile;
 mod report;
 mod run;
@@ -114,7 +117,8 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Clean(args) => clean::clean(&mut session, &args),
         Command::Update(args) => update::update(&mut session, &args),
         Command::Bench(args) => test::bench(&mut session, &args),
-        Command::Clippy(_) | Command::Fmt(_) => Err(Failure::new("not supported yet")),
+        Command::Clippy(args) => clippy::clippy(&mut session, &args),
+        Command::Fmt(args) => fmt::fmt(&mut session, &args),
         Command::Gc(args) => gc::main(&session.ctx, &args).map_err(Failure::from),
         Command::Unsupported(name) => {
             // Not an `error:` line: the command is right, `ship` is behind.
