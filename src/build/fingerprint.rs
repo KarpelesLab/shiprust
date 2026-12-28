@@ -141,11 +141,16 @@ impl fmt::Display for Dirty {
 /// `NUM_JOBS` and the dynamic library search path, which follow where
 /// `ship` is installed, `-j` and the user's environment, and
 /// `CARGO_PRIMARY_PACKAGE`, which follows the packages the command line
-/// selects (as in cargo, selecting others does not build a unit again).
+/// selects (as in cargo, selecting others does not build a unit again), and
+/// `RUSTC_WORKSPACE_WRAPPER`, which build scripts are told: the units a
+/// workspace wrapper compiles carry it in their own hash, and the others,
+/// build scripts of dependencies among them, are the same with and without
+/// it (so `ship clippy` and `ship build` share them).
 pub fn invocation_hash(invocation: &Invocation, compiler: &str) -> String {
-    const UNHASHED_ENV: [&str; 6] = [
+    const UNHASHED_ENV: [&str; 7] = [
         "CARGO",
         "CARGO_PRIMARY_PACKAGE",
+        "RUSTC_WORKSPACE_WRAPPER",
         "NUM_JOBS",
         "PATH",
         "LD_LIBRARY_PATH",
@@ -667,6 +672,10 @@ mod tests {
         same.env[1].1 = "/elsewhere/ship".into();
         same.env[2].1 = "2".into();
         same.env[3].1 = "/other".into();
+        same.env.push((
+            "RUSTC_WORKSPACE_WRAPPER".to_string(),
+            "clippy-driver".into(),
+        ));
         assert_eq!(invocation_hash(&same, "rustc 1.0"), hash);
         assert_ne!(invocation_hash(&base, "rustc 1.1"), hash);
         let mut arg = base.clone();
