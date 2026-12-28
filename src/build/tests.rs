@@ -745,13 +745,13 @@ fn build_script_failures_and_whole_package_watch() {
     assert_eq!(outcome.rebuilt, Vec::<String>::new());
 
     // The script names no input: any file of the package runs it again.
-    s.write("maker/data.txt", "two\n");
+    s.write("maker/data.txt", "second\n");
     let (outcome, _) = ok_build(&req);
     assert_eq!(
         rebuilt(&outcome),
         set(&["maker build script run", "maker bin \"maker\""])
     );
-    assert_eq!(output_of(&exe), "two");
+    assert_eq!(output_of(&exe), "second");
 
     s.write("maker/data.txt", "fail\n");
     let (outcome, events) = run_build(&req);
@@ -1822,8 +1822,8 @@ fn oracle_dump() {
         };
         Some(Arc::new(BuildOutput::parse(text, "x").unwrap()))
     };
-    for unit in 0..plan.units.len() {
-        let invocation = if plan.units[unit].mode == UnitMode::RunBuildScript {
+    for (unit, of) in plan.units.iter().enumerate() {
+        let invocation = if of.mode == UnitMode::RunBuildScript {
             invoker.run_script(unit, &said).unwrap()
         } else {
             invoker.compile(unit, &said).unwrap()

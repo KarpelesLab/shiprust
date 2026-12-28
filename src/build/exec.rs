@@ -884,8 +884,8 @@ pub fn run(
         sched::Outcome::Interrupted(_) => Status::Interrupted,
     };
     let mut rebuilt = Vec::new();
-    for unit in 0..count {
-        if let Some(job) = unit_job[unit]
+    for (unit, job) in unit_job.iter().enumerate() {
+        if let Some(job) = job
             && report.status[job.index()] == sched::Status::Ok
         {
             rebuilt.push(state.label(unit));
