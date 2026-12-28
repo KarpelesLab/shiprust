@@ -100,6 +100,12 @@ pub struct Prepared {
     /// `ship rustc --crate-type`: the crate types of the one target the
     /// command builds, in place of the manifest's. Empty leaves them.
     pub crate_types: Vec<String>,
+    /// For a package that is built where its source keeps it and is not
+    /// the user's to change (`ship install` from a registry or from git):
+    /// the source its members are of, as package ids write it. They are
+    /// then built as the packages of that source they are, not as local
+    /// ones.
+    foreign: Option<String>,
 }
 
 /// Where the JSON messages of a build go when a command reads them itself
@@ -340,6 +346,31 @@ pub fn prepare(
     args: &BuildArgs,
     intent: Intent,
 ) -> Result<Prepared, Failure> {
+    prepare_from(session, args, intent, None)
+}
+
+/// [`prepare`] for a package of the source `source` (a registry, a git
+/// commit) built from where that source keeps it, as `cargo install` builds
+/// one: nothing is written there. The dependencies are resolved in memory,
+/// from the package's own `Cargo.lock` with `--locked` and afresh
+/// otherwise, and the package is built as a package of its source: its
+/// status lines name the source, its lints are capped, its files are not
+/// watched.
+pub fn prepare_foreign(
+    session: &mut Session,
+    args: &BuildArgs,
+    intent: Intent,
+    source: &str,
+) -> Result<Prepared, Failure> {
+    prepare_from(session, args, intent, Some(source))
+}
+
+fn prepare_from(
+    session: &mut Session,
+    args: &BuildArgs,
+    intent: Intent,
+    foreign: Option<&str>,
+) -> Result<Prepared, Failure> {
     let cfg = &session.ctx.cfg;
     let shell = &mut session.shell;
     if args.artifact_dir.is_some() {
@@ -460,18 +491,10 @@ pub fn prepare(
     let offline = options.offline;
     let registry = Registry::with_options(options);
     let version = &compiler.version;
-    let resolve_options = ResolveOptions {
-        locked: session.global.is_locked(),
-        rust_version_policy: RustVersionPolicy::from_config(cfg),
-        toolchain: Some(RustVersion {
-            major: version.major,
-            minor: version.minor,
-            patch: version.patch,
-        }),
-        ..ResolveOptions::default()
-    };
     let lock_path = ws.root_dir.join("Cargo.lock");
     let previous = match std::fs::read_to_string(&lock_path) {
+        // Not the user's lock file: only `--locked` asks for it.
+        Ok(_) if foreign.is_some() && !session.global.is_locked() => None,
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
@@ -480,6 +503,26 @@ pub fn prepare(
                 lock_path.display()
             )));
         }
+    };
+    if foreign.is_some() && session.global.is_locked() && previous.is_none() {
+        let package = ws.current.map(|index| &ws.members[index]);
+        let shown = match package {
+            Some(package) => format!("{} v{}", package.name, package.version),
+            None => ws.root_dir.display().to_string(),
+        };
+        shell.warning(format_args!("no Cargo.lock file published in {shown}"));
+    }
+    let resolve_options = ResolveOptions {
+        // Without a lock file to hold to, `--locked` has nothing to say
+        // of a package that is not the user's.
+        locked: session.global.is_locked() && (foreign.is_none() || previous.is_some()),
+        rust_version_policy: RustVersionPolicy::from_config(cfg),
+        toolchain: Some(RustVersion {
+            major: version.major,
+            minor: version.minor,
+            patch: version.patch,
+        }),
+        ..ResolveOptions::default()
     };
     let shared = RefCell::new(&mut *shell);
     let mut sources = sources(&registry, &shared);
@@ -503,12 +546,14 @@ pub fn prepare(
         shell.warning(warning);
     }
     report_lock(shell, &resolved);
-    resolved.write_lock().map_err(|e| {
-        Failure::new(format!(
-            "failed to write {}: {e}",
-            resolved.lock_path().display()
-        ))
-    })?;
+    if foreign.is_none() {
+        resolved.write_lock().map_err(|e| {
+            Failure::new(format!(
+                "failed to write {}: {e}",
+                resolved.lock_path().display()
+            ))
+        })?;
+    }
 
     let (ids, scope) = select::packages(&resolved, &ws.root_dir, args, shell)?;
     // The manifest of a selected package that is not local comes with its
@@ -554,6 +599,7 @@ pub fn prepare(
         extra_args: Vec::new(),
         primary_args: Vec::new(),
         crate_types: Vec::new(),
+        foreign: foreign.map(str::to_string),
     })
 }
 
@@ -588,8 +634,14 @@ fn report_lock(shell: &mut ui::Shell, resolved: &Resolve) {
 }
 
 /// The identifier the build engine knows a package by.
-fn build_id(resolved: &Resolve, id: &PackageId) -> build::PackageId {
-    let source = match resolved.get(id).map(|package| &package.summary.location) {
+fn build_id(prepared: &Prepared, id: &PackageId) -> build::PackageId {
+    let package = prepared.resolved.get(id);
+    let source = match package.map(|package| &package.summary.location) {
+        // The package that is built from its source, and what it takes
+        // by path from there (the other packages of a git repository).
+        Some(Location::Path(_)) if prepared.foreign.is_some() => {
+            prepared.foreign.clone().unwrap_or_default()
+        }
         Some(Location::Path(dir)) => format!("path+{}", dir.display()),
         _ => match &id.source {
             Some(source) => source.to_string(),
@@ -643,7 +695,7 @@ pub fn message_ids(prepared: &Prepared) -> Vec<String> {
         .packages
         .members
         .iter()
-        .map(|member| build::message::package_id(&build_id(&prepared.resolved, &member.id)))
+        .map(|member| build::message::package_id(&build_id(prepared, &member.id)))
         .collect()
 }
 
@@ -755,12 +807,12 @@ pub fn build_captured(
                 .iter()
                 .map(|dep| build::Dep {
                     extern_name: dep.extern_name.clone(),
-                    package: build_id(resolved, &dep.id),
+                    package: build_id(prepared, &dep.id),
                     kind: build_dep_kind(dep.kind),
                 })
                 .collect(),
         };
-        let id = build_id(resolved, &active.id);
+        let id = build_id(prepared, &active.id);
         let index = match inputs.iter().position(|input| input.id == id) {
             Some(index) => index,
             None => {
@@ -770,9 +822,12 @@ pub fn build_captured(
                 let manifest = packages.get(&active.id).ok_or_else(|| {
                     Failure::new(format!("package `{}` was not loaded", active.id))
                 })?;
-                let kind = if package.member {
+                let local = package.summary.location.is_path();
+                let kind = if local && prepared.foreign.is_some() {
+                    build::PackageKind::Registry
+                } else if package.member {
                     build::PackageKind::Member
-                } else if package.summary.location.is_path() {
+                } else if local {
                     build::PackageKind::Path
                 } else {
                     build::PackageKind::Registry
@@ -807,7 +862,7 @@ pub fn build_captured(
         }
     }
     for id in selected.iter().filter(|id| !is_member(id)) {
-        let built = build_id(resolved, id);
+        let built = build_id(prepared, id);
         if !inputs.iter().any(|input| input.id == built) {
             return Err(Failure::new(format!(
                 "package `{}` is not used by the workspace with these features on this platform: building it alone is not supported yet",
@@ -838,7 +893,7 @@ pub fn build_captured(
         roots: roots
             .into_iter()
             .map(|(id, targets)| build::Root {
-                package: build_id(resolved, &id),
+                package: build_id(prepared, &id),
                 targets,
             })
             .collect(),

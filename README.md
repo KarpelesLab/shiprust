@@ -129,8 +129,10 @@ itself.
   `--example`, `--examples`, features, `--locked`, `--profile`, `--debug`,
   `--target`, `--root`, `--force`, `--no-track`, `--list`. What is
   installed is recorded in cargo's `.crates.toml` and `.crates2.json`, so
-  cargo and `ship` see each other's installs. A package that is not from a
-  directory is built from a copy in a temporary directory.
+  cargo and `ship` see each other's installs. A package of crates.io or
+  of git is built from the cache, which is not written to, and is
+  installed again only when the version, source, features, profile, target
+  or binaries differ from what is recorded.
 - `ship new` and `ship init`: `--bin`, `--lib`, `--name`, `--edition`,
   `--vcs git|none`; cargo's files, its checks of the name, and the new
   member added to the workspace above. The git repository is made without

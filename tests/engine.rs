@@ -313,3 +313,178 @@ fn fix_applies_suggestions() {
         clippy_fixed
     );
 }
+
+/// A git repository at `dir` holding one program, `tiny`, in two commits:
+/// version 0.1.0 (the tag `v1`), then 0.2.0 (the branch `main`). Returns
+/// its `file://` URL and the id of the second commit.
+fn tiny_repository(dir: &std::path::Path) -> (String, String) {
+    use puregit::object::{Commit, FileMode, ObjectType, Signature, Tree, TreeEntry};
+    use puregit::refs::Reference;
+
+    std::fs::create_dir_all(dir).unwrap();
+    let repo = puregit::Repository::init(dir).unwrap();
+    let blob = |text: &str| {
+        repo.write_object(ObjectType::Blob, text.as_bytes())
+            .unwrap()
+    };
+    let tree = |entries: Vec<(FileMode, &str, puregit::oid::ObjectId)>| {
+        let entries = entries.into_iter().map(|(mode, name, id)| TreeEntry {
+            mode,
+            name: name.as_bytes().to_vec(),
+            id,
+        });
+        let payload = Tree {
+            entries: entries.collect(),
+        }
+        .serialize();
+        repo.write_object(ObjectType::Tree, &payload).unwrap()
+    };
+    let mut parents = Vec::new();
+    for (version, says) in [("0.1.0", "one"), ("0.2.0", "two")] {
+        let manifest = format!(
+            "[package]\nname = \"tiny\"\nversion = \"{version}\"\nedition = \"2021\"\n\n\
+             [features]\nloud = []\n"
+        );
+        let main = format!("fn main() {{\n    println!(\"{says}\");\n}}\n");
+        let src = tree(vec![(FileMode::Regular, "main.rs", blob(&main))]);
+        let root = tree(vec![
+            (FileMode::Regular, "Cargo.toml", blob(&manifest)),
+            (FileMode::Tree, "src", src),
+        ]);
+        let who = Signature {
+            name: b"A Tester".to_vec(),
+            email: b"tester@example.com".to_vec(),
+            time: 1_700_000_000 + parents.len() as i64,
+            tz: b"+0000".to_vec(),
+        };
+        let commit = Commit {
+            tree: root,
+            parents: parents.clone(),
+            author: who.clone(),
+            committer: who,
+            extra_headers: Vec::new(),
+            message: b"a commit\n".to_vec(),
+        };
+        let id = repo
+            .write_object(ObjectType::Commit, &commit.serialize())
+            .unwrap();
+        let name = if parents.is_empty() {
+            "refs/tags/v1"
+        } else {
+            "refs/heads/main"
+        };
+        repo.refs().update(name, &Reference::Direct(id)).unwrap();
+        parents = vec![id];
+    }
+    // `file:///path`, and `file:///C:/path` on Windows.
+    let path = dir.to_str().unwrap().replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path).to_string();
+    let url = format!(
+        "file://{}{path}",
+        if path.starts_with('/') { "" } else { "/" }
+    );
+    (url, parents[0].to_string())
+}
+
+/// Every `Cargo.lock` and `target` under `dir`.
+fn written(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name == "Cargo.lock" || name == "target" {
+            found.push(entry.path());
+        } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            written(&entry.path(), found);
+        }
+    }
+}
+
+/// `ship install --git`: the commit asked for is built where the cache
+/// keeps it, without a thing written there, and what is installed already
+/// is installed again only when it would be built another way.
+#[test]
+fn installs_from_git() {
+    let sandbox = Sandbox::new("install-git");
+    let (url, second) = tiny_repository(&sandbox.path("origin"));
+    let root = sandbox.path("dest");
+    let root_arg = root.to_str().unwrap();
+    let run = || {
+        let exe = format!("tiny{}", std::env::consts::EXE_SUFFIX);
+        let out = std::process::Command::new(root.join("bin").join(exe)).output();
+        String::from_utf8_lossy(&out.unwrap().stdout)
+            .trim()
+            .to_string()
+    };
+    let install = |more: &[&str]| {
+        let mut args = vec!["install", "--git", &url, "--root", root_arg];
+        args.extend_from_slice(more);
+        // The repository is a directory of this machine: nothing else is
+        // fetched.
+        ok(sandbox.ship("", &args).env("CARGO_NET_OFFLINE", "false"))
+    };
+
+    let said = install(&["--tag", "v1"]);
+    let label = format!("tiny v0.1.0 ({url}?tag=v1#");
+    assert!(
+        said.stderr.contains(&format!("  Installing {label}"))
+            && said.stderr.contains(&format!("   Compiling {label}"))
+            && said.stderr.contains("Finished `release` profile"),
+        "{}",
+        said.stderr
+    );
+    assert_eq!(run(), "one");
+    let said = install(&["--tag", "v1"]);
+    assert!(
+        said.stderr.contains("is already installed"),
+        "{}",
+        said.stderr
+    );
+
+    // Another commit, with `--locked`: it has no lock file to hold to.
+    let said = install(&["--rev", &second, "--locked"]);
+    assert!(
+        said.stderr
+            .contains("warning: no Cargo.lock file published in tiny v0.2.0")
+            && said.stderr.contains("   Replacing ")
+            && said.stderr.contains("    Replaced package `tiny v0.1.0 ("),
+        "{}",
+        said.stderr
+    );
+    assert_eq!(run(), "two");
+
+    // The same commit another way is another install; the same way is not.
+    let said = install(&["--rev", &second, "--debug"]);
+    assert!(
+        said.stderr.contains("Finished `dev` profile"),
+        "{}",
+        said.stderr
+    );
+    let host = std::process::Command::new(common::rustc())
+        .arg("-vV")
+        .output()
+        .unwrap();
+    let host = String::from_utf8_lossy(&host.stdout).into_owned();
+    let host = host
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .unwrap();
+    let said = install(&[
+        "--rev",
+        &second,
+        "--profile",
+        "dev",
+        "--target",
+        host.trim(),
+    ]);
+    assert!(
+        said.stderr.contains("is already installed"),
+        "{}",
+        said.stderr
+    );
+    let said = install(&["--rev", &second, "--profile", "dev", "--features", "loud"]);
+    assert!(said.stderr.contains("   Replacing "), "{}", said.stderr);
+
+    // Nothing was written beside the sources.
+    let mut found = Vec::new();
+    written(&sandbox.root(), &mut found);
+    assert!(found.is_empty(), "{found:?}");
+}

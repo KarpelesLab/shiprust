@@ -10,11 +10,14 @@
 //! - `--git <url>` with `--branch`, `--tag` or `--rev`: a repository; the
 //!   package named, or the only one it holds that has binaries.
 //!
-//! A package from crates.io or from git is copied to a temporary directory
-//! and built there, with the same pipeline as `ship build`
+//! The package is built with the same pipeline as `ship build`
 //! ([`super::compile`]), in release mode unless `--debug` or `--profile`
-//! says otherwise. Its `Cargo.lock` is used with `--locked` and left out
-//! otherwise, as cargo does. The binaries (`--bin`, `--bins`, `--example`,
+//! says otherwise. One from crates.io or from git is built where the
+//! cache keeps its sources, which are not written to
+//! ([`compile::prepare_foreign`]): its `Cargo.lock` is used with
+//! `--locked` and its dependencies are resolved afresh otherwise, as
+//! cargo does, and its build goes to a temporary directory unless
+//! `--target-dir` (or `CARGO_TARGET_DIR`) names a place. The binaries (`--bin`, `--bins`, `--example`,
 //! `--examples`; all the binaries by default) are then copied into
 //! `<root>/bin`, each under a temporary name first and renamed into place.
 //!
@@ -29,17 +32,15 @@
 //!
 //! A binary that is already there is replaced when it belongs to the same
 //! package (an upgrade), and otherwise only with `--force`. A package from
-//! crates.io or git that is installed already, in the same version, is
-//! left alone unless `--force`.
+//! crates.io or git that is installed already is left alone unless
+//! `--force`, when it is what would be installed again by cargo's
+//! measure: the same version and source, and in `.crates2.json` the same
+//! features, profile, target and binaries. (Cargo records the compiler
+//! too, as `ship` does, and does not compare it.) A package of a
+//! directory is always built again.
 //!
 //! # What differs from cargo
 //!
-//! - The package is built from a copy in a temporary directory: the build
-//!   shows its path (``Compiling foo v1.0.0 (/tmp/...)``), and nothing is
-//!   kept of it unless `--target-dir` (or `CARGO_TARGET_DIR`) names a
-//!   place.
-//! - Whether an installed package is up to date is judged by its version
-//!   alone, not by the features, profile and compiler it was built with.
 //! - `--registry` and `--index` are not supported yet, nor is installing a
 //!   package of the current directory's workspace by its name alone.
 
@@ -458,7 +459,8 @@ struct Source {
     /// Whether an installed package of this id is this one for sure: not a
     /// path, whose sources may have changed.
     stable: bool,
-    /// The temporary copy it is built from, if any.
+    /// A temporary directory for its build, when it is not built where
+    /// the user keeps it.
     scratch: Option<Scratch>,
 }
 
@@ -500,7 +502,7 @@ fn parse_requirement(text: &str, option: &str) -> Result<VersionReq, Failure> {
     }
 }
 
-/// A new temporary directory for the sources and the build of one package.
+/// A new temporary directory for the build of one package.
 fn scratch() -> Result<Scratch, Failure> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::SystemTime::UNIX_EPOCH)
@@ -513,35 +515,12 @@ fn scratch() -> Result<Scratch, Failure> {
     Ok(Scratch(dir))
 }
 
-/// Copies the tree `from` to `to`, which does not exist: files with their
-/// permissions, symbolic links as links.
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let target = to.join(entry.file_name());
-        if kind.is_dir() {
-            copy_tree(&entry.path(), &target)?;
-        } else if kind.is_symlink() {
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(fs::read_link(entry.path())?, &target)?;
-            #[cfg(not(unix))]
-            fs::copy(entry.path(), &target).map(|_| ())?;
-        } else {
-            fs::copy(entry.path(), &target)?;
-        }
-    }
-    Ok(())
-}
-
 /// The package `name` of crates.io in the newest version `req` allows,
-/// copied to a temporary directory.
+/// where the cache keeps its sources.
 fn from_registry(
     session: &mut Session,
     name: &str,
     req: Option<&VersionReq>,
-    locked: bool,
 ) -> Result<Source, Failure> {
     let mut options = registry::Options::from_config(&session.ctx.cfg).map_err(Failure::new)?;
     options.offline |= session.global.is_offline();
@@ -604,17 +583,10 @@ fn from_registry(
         );
     }
     let scratch = scratch()?;
-    let copy = scratch.0.join(krate.dir_name());
-    copy_tree(&dir, &copy)
-        .map_err(|e| format!("failed to copy the sources of `{}`: {e}", krate.dir_name()))?;
-    let _ = fs::remove_file(copy.join(registry::source::MARKER));
-    if !locked {
-        let _ = fs::remove_file(copy.join("Cargo.lock"));
-    }
     Ok(Source {
         name: krate.name,
         version: krate.version,
-        manifest_path: copy.join("Cargo.toml"),
+        manifest_path: dir.join("Cargo.toml"),
         id: CRATES_IO.to_string(),
         version_req: req.map(|req| req.to_string()),
         stable: true,
@@ -643,13 +615,12 @@ fn has_executables(path: &Path) -> bool {
 }
 
 /// The package `name` (or the only one with binaries) of a git repository,
-/// in a temporary copy of the commit's tree.
+/// in the cache's checkout of the commit.
 fn from_git(
     session: &mut Session,
     args: &InstallArgs,
     url: &str,
     name: Option<&str>,
-    locked: bool,
 ) -> Result<Source, Failure> {
     let (reference, query) = match (&args.branch, &args.tag, &args.rev) {
         (Some(branch), _, _) => (
@@ -703,20 +674,9 @@ fn from_git(
             }
         }
     };
-    // The checkout is shared and not to be written to: the build gets a copy.
+    // The checkout is shared and not to be written to.
     let scratch = scratch()?;
-    let copy = scratch.0.join("repository");
-    copy_tree(&checkout.dir, &copy)
-        .map_err(|e| format!("failed to copy the checkout of {url}: {e}"))?;
-    let relative = chosen
-        .manifest_path
-        .strip_prefix(&checkout.dir)
-        .map_err(|_| "a package was found outside its checkout".to_string())?;
-    let manifest_path = copy.join(relative);
-    if !locked {
-        let _ = fs::remove_file(copy.join("Cargo.lock"));
-        let _ = fs::remove_file(manifest_path.with_file_name("Cargo.lock"));
-    }
+    let manifest_path = chosen.manifest_path.clone();
     let ws = Workspace::load(&session.ctx.cwd, Some(&manifest_path)).map_err(Failure::new)?;
     let package = ws
         .current
@@ -856,20 +816,6 @@ fn install_one(
     let key = source.key();
     let bin_dir = root.join("bin");
 
-    // What is there already, before anything is built.
-    if source.stable && !args.force && !args.no_track {
-        let record = Locked::open(root)?;
-        if let Some(bins) = record.tracker.v1.get(&key)
-            && !bins.is_empty()
-            && bins.iter().all(|bin| exists(&bin_dir.join(bin)))
-        {
-            session.shell.status(
-                "Ignored",
-                format_args!("package `{shown}` is already installed, use --force to override"),
-            );
-            return Ok(Installed::Ignored);
-        }
-    }
     // The build: the one package, its binaries unless told otherwise.
     let mut build_args = args.build.clone();
     build_args.manifest_path = Some(source.manifest_path.clone());
@@ -921,18 +867,66 @@ fn install_one(
     {
         expected.insert(exe_name(name));
     }
+    let profile = match build_args.profile_name() {
+        Some("dev") | None => "debug",
+        Some(name) => name,
+    };
     {
         let record = match args.no_track {
             true => None,
             false => Some(Locked::open(root)?),
         };
         let tracker = record.as_ref().map(|record| &record.tracker);
+        // What is there already, before anything is built: the same
+        // package, built the same way, with the same binaries.
+        if let Some(tracker) = tracker
+            && source.stable
+            && !args.force
+            && let Some(bins) = tracker.v1.get(&key)
+            && !bins.is_empty()
+            && bins.iter().all(|bin| exists(&bin_dir.join(bin)))
+        {
+            // What only `.crates.toml` knows was installed as cargo
+            // installs by default.
+            let default = Info {
+                bins: bins.clone(),
+                profile: "release".to_string(),
+                ..Info::default()
+            };
+            let info = tracker.v2.get(&key).unwrap_or(&default);
+            let wanted_target = match &build_args.target {
+                Some(target) => target.clone(),
+                None => match session.ctx.cfg.cargo("build.target") {
+                    Some(toml::Value::String(target)) => target,
+                    _ => crate::toolchain::host_triple().to_string(),
+                },
+            };
+            let same = info.features == build_args.features.iter().cloned().collect()
+                && info.all_features == build_args.all_features
+                && info.no_default_features == build_args.no_default_features
+                && info.profile == profile
+                && info
+                    .target
+                    .as_ref()
+                    .is_none_or(|target| *target == wanted_target)
+                && info.bins == expected;
+            if same {
+                session.shell.status(
+                    "Ignored",
+                    format_args!("package `{shown}` is already installed, use --force to override"),
+                );
+                return Ok(Installed::Ignored);
+            }
+        }
         check_destination(args, source, &bin_dir, tracker, &expected)?;
     }
     session.shell.status("Installing", &shown);
 
     let failed = || Failure::new(format!("failed to compile `{shown}`"));
-    let prepared = compile::prepare(session, &build_args, Intent::Build)?;
+    let prepared = match &source.scratch {
+        Some(_) => compile::prepare_foreign(session, &build_args, Intent::Build, &source.id)?,
+        None => compile::prepare(session, &build_args, Intent::Build)?,
+    };
     let roots = select::targets(&prepared.packages, &build_args.targets, Intent::Build)?;
     let outcome = compile::build(session, &prepared, &build_args, roots, Lower::Everything)?;
     if outcome.status != build::Status::Success {
@@ -1040,10 +1034,6 @@ fn install_one(
             .or_default()
             .extend(names.iter().cloned());
         let bins = tracker.v1[&key].clone();
-        let profile = match build_args.profile_name() {
-            Some("dev") | None => "debug",
-            Some(name) => name,
-        };
         tracker.v2.insert(
             key.clone(),
             Info {
@@ -1154,7 +1144,6 @@ pub fn install(session: &mut Session, args: &InstallArgs) -> Outcome {
         wanted.push((None, None));
     }
 
-    let locked = session.global.is_locked();
     let many = wanted.len() > 1;
     let mut succeeded = Vec::new();
     let mut failed = Vec::new();
@@ -1164,8 +1153,8 @@ pub fn install(session: &mut Session, args: &InstallArgs) -> Outcome {
         let name = name.as_deref();
         let source = match (&args.path, &args.git) {
             (Some(path), _) => from_path(session, path, name),
-            (None, Some(url)) => from_git(session, args, url, name, locked),
-            (None, None) => from_registry(session, name.unwrap_or_default(), req.as_ref(), locked),
+            (None, Some(url)) => from_git(session, args, url, name),
+            (None, None) => from_registry(session, name.unwrap_or_default(), req.as_ref()),
         };
         let result = source.and_then(|source| install_one(session, args, &root, &source));
         session.shell.finish_progress();
