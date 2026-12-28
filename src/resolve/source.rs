@@ -196,7 +196,7 @@ pub struct Sources<'a> {
     /// that it is reported, once, when the package is needed.
     locals: HashMap<PathBuf, Result<Local, ResolveError>>,
     /// The git repositories, when git dependencies can be resolved.
-    git: Option<GitSources>,
+    git: Option<GitSources<'a>>,
 }
 
 impl<'a> Sources<'a> {
@@ -229,6 +229,15 @@ impl<'a> Sources<'a> {
     /// [`git::Options::offline`] is `--offline` for them.
     pub fn enable_git(&mut self, cache: Option<git::Cache>, options: git::Options) {
         self.git = Some(GitSources::new(cache, options));
+    }
+
+    /// Has `notify` told the URL of each git repository that is about to
+    /// be fetched, in place of the line the git cache prints itself. For
+    /// after [`Sources::enable_git`].
+    pub fn on_git_fetch(&mut self, notify: Box<dyn FnMut(&str) + 'a>) {
+        if let Some(git) = &mut self.git {
+            git.on_fetch(notify);
+        }
     }
 
     /// Tells the git source `id` names to use the commit `id` is locked

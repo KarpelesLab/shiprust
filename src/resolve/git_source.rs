@@ -49,6 +49,7 @@ use crate::lock::{PackageId, SourceId, SourceKind};
 use crate::manifest;
 use crate::registry::Progress;
 use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -97,13 +98,19 @@ fn lock_url(url: &str) -> String {
 }
 
 /// What the git sources of a resolution share.
-struct Shared {
+struct Shared<'a> {
     /// The cache, opened when the first git dependency is met.
     cache: OnceCell<Result<Cache, String>>,
     options: git::Options,
+    /// Told the URL of a repository that is about to be fetched; the
+    /// cache then stays silent.
+    notify: RefCell<Option<Notify<'a>>>,
 }
 
-impl Shared {
+/// What is told that a repository is fetched.
+pub(super) type Notify<'a> = Box<dyn FnMut(&str) + 'a>;
+
+impl Shared<'_> {
     fn cache(&self) -> Result<&Cache, ResolveError> {
         self.cache
             .get_or_init(Cache::open)
@@ -114,15 +121,21 @@ impl Shared {
 
 /// The git sources of one resolution: one [`GitSource`] per repository and
 /// reference, made when a dependency first names it.
-pub(super) struct GitSources {
-    shared: Rc<Shared>,
-    sources: Vec<GitSource>,
+pub(super) struct GitSources<'a> {
+    shared: Rc<Shared<'a>>,
+    sources: Vec<GitSource<'a>>,
 }
 
-impl GitSources {
+impl<'a> GitSources<'a> {
+    /// Has `notify` told, in place of the cache's own line, when a
+    /// repository is fetched.
+    pub(super) fn on_fetch(&mut self, notify: Notify<'a>) {
+        *self.shared.notify.borrow_mut() = Some(notify);
+    }
+
     /// Sources that fetch into and check out from `cache` (`None`: ship's
     /// own, [`Cache::open`], opened when first needed).
-    pub(super) fn new(cache: Option<Cache>, options: git::Options) -> GitSources {
+    pub(super) fn new(cache: Option<Cache>, options: git::Options) -> GitSources<'a> {
         let cell = OnceCell::new();
         if let Some(cache) = cache {
             let _ = cell.set(Ok(cache));
@@ -131,13 +144,14 @@ impl GitSources {
             shared: Rc::new(Shared {
                 cache: cell,
                 options,
+                notify: RefCell::new(None),
             }),
             sources: Vec::new(),
         }
     }
 
     /// The source `id` names; its locked commit plays no part.
-    pub(super) fn source(&mut self, id: &SourceId) -> &mut GitSource {
+    pub(super) fn source(&mut self, id: &SourceId) -> &mut GitSource<'a> {
         let index = match self.sources.iter().position(|s| same_source(&s.id, id)) {
             Some(index) => index,
             None => {
@@ -167,10 +181,10 @@ impl GitSources {
 }
 
 /// One repository and what is followed in it.
-pub(super) struct GitSource {
+pub(super) struct GitSource<'a> {
     /// Without a locked commit.
     id: SourceId,
-    shared: Rc<Shared>,
+    shared: Rc<Shared<'a>>,
     /// The commit the lock file has for this source.
     pinned: Option<String>,
     /// The commit this resolution uses, once it is known; a failure is
@@ -252,7 +266,7 @@ impl Repo {
     }
 }
 
-impl GitSource {
+impl GitSource<'_> {
     fn reference(&self) -> GitReference {
         match &self.id.kind {
             SourceKind::Git(reference) => reference.clone(),
@@ -271,9 +285,19 @@ impl GitSource {
         }
         let reference = self.reference();
         let cache = self.shared.cache()?;
-        let options = &self.shared.options;
+        let mut options = self.shared.options;
+        if let Some(notify) = self.shared.notify.borrow_mut().as_mut() {
+            // A locked commit that is checked out already needs no fetch.
+            let have = precise
+                .as_deref()
+                .is_some_and(|commit| cache.cached(&self.id.url, commit).is_some());
+            if !have && !options.offline {
+                notify(&self.id.url);
+            }
+            options.quiet = true;
+        }
         let checkout = cache
-            .checkout(&self.id.url, &reference, precise.as_deref(), options)
+            .checkout(&self.id.url, &reference, precise.as_deref(), &options)
             .map_err(|error| self.failed(error, precise.as_deref()))?;
         if !self.repos.contains_key(&checkout.commit) {
             let found = git::packages(&checkout.dir).map_err(ResolveError::Graph)?;
@@ -332,7 +356,7 @@ impl GitSource {
     }
 }
 
-impl Source for GitSource {
+impl Source for GitSource<'_> {
     fn id(&self) -> &SourceId {
         &self.id
     }

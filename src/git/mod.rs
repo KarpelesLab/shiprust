@@ -212,7 +212,6 @@ impl Cache {
 
     /// The checkout of the commit `commit` (a full id) of the repository at
     /// `url`, if it is in the cache. Nothing is fetched or written.
-    #[cfg(test)]
     pub fn cached(&self, url: &str, commit: &str) -> Option<PathBuf> {
         self.ready(&ident(url), &parse_commit(commit).ok()?)
     }

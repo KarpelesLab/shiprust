@@ -52,6 +52,7 @@ use crate::resolve::{
 use crate::rustc::flags::{self, Tool};
 use crate::ui::{self, Verbosity};
 use crate::{gc, mem, sched, target, toolchain};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -221,15 +222,20 @@ fn program(cfg: &Config, var: &str, key: &str) -> Option<PathBuf> {
 }
 
 /// Where packages come from: crates.io through `registry`, and git
-/// repositories through ship's git cache, which says what it fetches
-/// unless `quiet`.
-fn sources(registry: &Registry, quiet: bool) -> Sources<'_> {
+/// repositories through ship's git cache, whose fetches are said on
+/// `shell` as cargo says them.
+pub fn sources<'a>(registry: &'a Registry, shell: &'a RefCell<&mut ui::Shell>) -> Sources<'a> {
     let mut sources = Sources::with_registry(registry);
     let options = crate::git::Options {
         offline: registry.options().offline,
-        quiet,
+        quiet: true,
     };
     sources.enable_git(None, options);
+    sources.on_git_fetch(Box::new(move |url| {
+        shell
+            .borrow_mut()
+            .status("Updating", format_args!("git repository `{url}`"));
+    }));
     sources
 }
 
@@ -385,8 +391,8 @@ pub fn prepare(
             )));
         }
     };
-    let quiet = shell.verbosity() == Verbosity::Quiet;
-    let mut sources = sources(&registry, quiet);
+    let shared = RefCell::new(&mut *shell);
+    let mut sources = sources(&registry, &shared);
     let mut announced = offline;
     let resolved = resolve::resolve(
         &ws,
@@ -395,7 +401,7 @@ pub fn prepare(
         &resolve_options,
         &mut |_| {
             if !std::mem::replace(&mut announced, true) {
-                shell.status("Updating", "crates.io index");
+                shared.borrow_mut().status("Updating", "crates.io index");
             }
         },
     )
@@ -420,7 +426,8 @@ pub fn prepare(
     let fetched = if remote.is_empty() {
         None
     } else {
-        let mut sources = self::sources(&registry, quiet);
+        let shared = RefCell::new(&mut *shell);
+        let mut sources = self::sources(&registry, &shared);
         let loaded = resolve::load_packages(&resolved, &remote, &mut sources, &mut |_| {});
         Some(loaded.map_err(Failure::new)?)
     };
@@ -452,7 +459,7 @@ pub fn prepare(
 /// Says what changed in the lock file, as cargo does.
 fn report_lock(shell: &mut ui::Shell, resolved: &Resolve) {
     let remote = |id: &&PackageId| id.source.is_some();
-    let label = |id: &PackageId| format!("{} v{}", id.name, id.version);
+    let label = super::update::shown;
     match resolved.lock_status() {
         LockStatus::Unchanged => {}
         LockStatus::Created => {
@@ -466,16 +473,14 @@ fn report_lock(shell: &mut ui::Shell, resolved: &Resolve) {
             }
         }
         LockStatus::Updated => {
-            let (added, removed) = resolved.lock_changes();
+            // What left the lock file is not said, as in cargo.
+            let (added, _) = resolved.lock_changes();
             let count = added.iter().filter(remote).count();
             if count > 0 {
                 super::update::locking(shell, count);
             }
             for id in added {
                 shell.status("Adding", label(id));
-            }
-            for id in removed {
-                shell.status("Removing", label(id));
             }
         }
     }
@@ -561,12 +566,13 @@ pub fn build(
     let mut from: Vec<PackageId> = members.clone();
     from.extend(selected.iter().filter(|id| !is_member(id)).cloned());
     let needed = resolved.reachable(&from, dev, &[target, host]);
-    let quiet = shell.verbosity() == Verbosity::Quiet;
-    let mut sources = sources(&prepared.registry, quiet);
+    let shared = RefCell::new(&mut *shell);
+    let mut sources = sources(&prepared.registry, &shared);
     let before = prepared.registry.stats();
     let started = Instant::now();
     let mut announced = false;
     let loaded = resolve::load_packages(resolved, &needed, &mut sources, &mut |progress| {
+        let mut shell = shared.borrow_mut();
         if progress.bytes > 0 && !std::mem::replace(&mut announced, true) {
             shell.status("Downloading", "crates ...");
         }
@@ -574,6 +580,7 @@ pub fn build(
             shell.download_progress(progress.done, progress.total, progress.bytes);
         }
     });
+    drop(sources);
     shell.finish_progress();
     let packages = loaded.map_err(Failure::new)?;
     let after = prepared.registry.stats();

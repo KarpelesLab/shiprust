@@ -36,7 +36,7 @@ use crate::lock::{Lockfile, PackageId};
 use crate::manifest::Workspace;
 use crate::registry::{self, Registry};
 use crate::resolve::{
-    self, LockStatus, Resolve, ResolveOptions, RustVersion, RustVersionPolicy, Sources, Unlock,
+    self, LockStatus, Resolve, ResolveOptions, RustVersion, RustVersionPolicy, Unlock,
 };
 use crate::ui::{Shell, Verbosity};
 use crate::{rustc, toolchain};
@@ -51,6 +51,26 @@ struct Line {
     text: String,
     /// The name it sorts by, then the version.
     key: (String, crate::semver::Version),
+}
+
+/// The first eight characters of the commit a git package is locked to.
+fn commit(id: &PackageId) -> String {
+    let precise = id.source.as_ref().and_then(|s| s.precise.as_deref());
+    precise.unwrap_or_default().chars().take(8).collect()
+}
+
+/// A package as cargo shows it: `name v1.2.3`, and for one from a git
+/// repository ` (https://host/repo?tag=v1#01234567)`.
+pub fn shown(id: &PackageId) -> String {
+    match &id.source {
+        Some(source) if source.is_git() => {
+            let text = source.to_string();
+            let text = text.strip_prefix("git+").unwrap_or(&text);
+            let place = text.split('#').next().unwrap_or(text);
+            format!("{} v{} ({place}#{})", id.name, id.version, commit(id))
+        }
+        _ => format!("{} v{}", id.name, id.version),
+    }
 }
 
 /// The lines saying what became of the packages of `before` in
@@ -95,46 +115,25 @@ fn report(
             Some(index) => {
                 let old = removed.remove(index);
                 let git = new.source.as_ref().is_some_and(|s| s.is_git());
-                let (verb, text) = if git && old.version == new.version {
-                    let commit = |id: &PackageId| {
-                        let precise = id.source.as_ref().and_then(|s| s.precise.clone());
-                        precise
-                            .unwrap_or_default()
-                            .chars()
-                            .take(8)
-                            .collect::<String>()
-                    };
-                    (
-                        "Updating",
-                        format!(
-                            "{} v{} ({}#{}) -> #{}",
-                            new.name,
-                            new.version,
-                            new.source.as_ref().map_or("", |s| s.url.as_str()),
-                            commit(old),
-                            commit(new)
-                        ),
-                    )
+                let verb = if new.version < old.version {
+                    "Downgrading"
                 } else {
-                    let verb = if new.version < old.version {
-                        "Downgrading"
-                    } else {
-                        "Updating"
-                    };
-                    (
-                        verb,
-                        format!(
-                            "{} v{} -> v{}{}",
-                            new.name,
-                            old.version,
-                            new.version,
-                            // Where `--precise` put it is where it was wanted.
-                            if precise {
-                                String::new()
-                            } else {
-                                available(new)
-                            }
-                        ),
+                    "Updating"
+                };
+                let text = if git {
+                    // A git package goes from a commit to another.
+                    format!("{} -> #{}", shown(old), commit(new))
+                } else {
+                    format!(
+                        "{} -> v{}{}",
+                        shown(old),
+                        new.version,
+                        // Where `--precise` put it is where it was wanted.
+                        if precise {
+                            String::new()
+                        } else {
+                            available(new)
+                        }
                     )
                 };
                 lines.push(Line {
@@ -149,14 +148,14 @@ fn report(
     for id in alone {
         lines.push(Line {
             verb: "Adding",
-            text: format!("{} v{}{}", id.name, id.version, available(id)),
+            text: format!("{}{}", shown(id), available(id)),
             key: (id.name.clone(), id.version.clone()),
         });
     }
     for id in removed {
         lines.push(Line {
             verb: "Removing",
-            text: format!("{} v{}", id.name, id.version),
+            text: shown(id),
             key: (id.name.clone(), id.version.clone()),
         });
     }
@@ -282,9 +281,8 @@ pub fn update(session: &mut Session, args: &UpdateArgs) -> Outcome {
         toolchain: rustc_version(session),
     };
     let shell = &mut session.shell;
-    let quiet = shell.verbosity() == Verbosity::Quiet;
-    let mut sources = Sources::with_registry(&registry);
-    sources.enable_git(None, crate::git::Options { offline, quiet });
+    let shared = std::cell::RefCell::new(&mut *shell);
+    let mut sources = super::compile::sources(&registry, &shared);
     let mut announced = offline;
     let resolved = resolve::resolve(
         &ws,
@@ -293,7 +291,7 @@ pub fn update(session: &mut Session, args: &UpdateArgs) -> Outcome {
         &resolve_options,
         &mut |_| {
             if !std::mem::replace(&mut announced, true) {
-                shell.status("Updating", "crates.io index");
+                shared.borrow_mut().status("Updating", "crates.io index");
             }
         },
     )

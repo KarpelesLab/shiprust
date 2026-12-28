@@ -223,3 +223,57 @@ fn clippy_and_fmt_use_the_toolchains_tools() {
         "`clippy --fix` is not supported yet",
     );
 }
+
+/// A git dependency from the network, by tag: resolved, checked out, built
+/// and run, then built again from the lock file and the cache alone.
+///
+/// Ignored: it needs github.com. Run it with
+/// `cargo test --test cmds -- --ignored git_dependency`.
+#[test]
+#[ignore = "needs the network"]
+fn git_dependency_by_tag() {
+    let sandbox = Sandbox::new("git-dep");
+    sandbox.package(
+        "app",
+        "app",
+        "\n[dependencies]\ncfg-if = { git = \"https://github.com/rust-lang/cfg-if\", tag = \"v1.0.4\" }\n",
+    );
+    sandbox.write(
+        "app/src/main.rs",
+        "cfg_if::cfg_if! {\n    if #[cfg(debug_assertions)] {\n        const KIND: &str = \"debug\";\n    } \
+         else {\n        const KIND: &str = \"release\";\n    }\n}\n\nfn main() {\n    println!(\"{KIND}\");\n}\n",
+    );
+    let said = ok(sandbox
+        .ship("app", &["run"])
+        .env("CARGO_NET_OFFLINE", "false"));
+    assert!(
+        said.stderr
+            .contains("Updating git repository `https://github.com/rust-lang/cfg-if`"),
+        "{}",
+        said.stderr
+    );
+    assert!(
+        said.stderr.contains("Compiling cfg-if v1.0.4"),
+        "{}",
+        said.stderr
+    );
+    assert_eq!(said.stdout.trim(), "debug");
+    let lock = std::fs::read_to_string(sandbox.path("app/Cargo.lock")).unwrap();
+    assert!(
+        lock.contains(
+            "source = \"git+https://github.com/rust-lang/cfg-if?tag=v1.0.4#3510ca6abea34cbbc702509a4e50ea9709925eda\""
+        ),
+        "{lock}"
+    );
+
+    // Again from nothing built, without the network.
+    ok(&mut sandbox.ship("app", &["clean"]));
+    let said = ok(&mut sandbox.ship("app", &["run", "--offline", "--locked"]));
+    assert!(!said.stderr.contains("Updating"), "{}", said.stderr);
+    assert!(
+        said.stderr.contains("Compiling cfg-if v1.0.4"),
+        "{}",
+        said.stderr
+    );
+    assert_eq!(said.stdout.trim(), "debug");
+}
