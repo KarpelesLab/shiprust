@@ -54,12 +54,15 @@
 //!
 //! - Fewer requests run at once: half as many, down to one; one more after
 //!   as many answers in a row as run at once.
-//! - No attempt starts for a moment: a second, then twice as long each
-//!   time, up to 8 seconds, until something answers. What does not answer
-//!   is not helped by being asked more.
+//! - No attempt starts for a moment: until a second after the start of the
+//!   one that failed, then twice as long each time, up to 8 seconds, until
+//!   something answers. What does not answer is not helped by being asked
+//!   more.
 //! - The limit of the attempts that follow is the next longer one (5, 8,
 //!   then 12 seconds): the network may just be that slow. It comes down
-//!   again with answers that would have fitted in the shorter one.
+//!   again with answers that would have fitted in the shorter one, and it
+//!   never goes more than one above what an answer needed: a registry that
+//!   answered within 3 seconds is not waited for 12.
 //!
 //! When [`GIVE_UP_AFTER`] attempts in a row got no answer, over as long as
 //! the patience of a request, the registry is taken to be unreachable: the
@@ -115,8 +118,9 @@ pub struct Timeouts {
     /// The pause before the second attempt of a request; it grows with the
     /// square of the attempts made, up to a second.
     pub pause: Duration,
-    /// How long no attempt starts after one that got no answer; twice as
-    /// long each time, up to eight times, until something answers.
+    /// How long no attempt starts after the start of one that got no
+    /// answer; twice as long each time, up to eight times, until something
+    /// answers.
     pub rest: Duration,
 }
 
@@ -267,8 +271,9 @@ struct PaceState {
     /// first of them started.
     unanswered: u32,
     since: Option<Instant>,
-    /// Whether anything ever answered.
-    answered: bool,
+    /// The longest limit an answer needed so far (as an index), if
+    /// anything ever answered.
+    needed: Option<usize>,
     /// No attempt starts before this time, and how long the last rest was.
     rest_until: Option<Instant>,
     rest: Duration,
@@ -289,7 +294,7 @@ impl Pace {
                 answers: 0,
                 unanswered: 0,
                 since: None,
-                answered: false,
+                needed: None,
                 rest_until: None,
                 rest: Duration::ZERO,
                 down: false,
@@ -312,7 +317,7 @@ impl Pace {
     }
 
     fn patience_of(&self, state: &PaceState) -> Duration {
-        if state.answered {
+        if state.needed.is_some() {
             self.patience * PATIENCE_ONCE_ANSWERED
         } else {
             self.patience
@@ -354,7 +359,9 @@ impl Pace {
         let mut state = self.state();
         state.active -= 1;
         if let Some(took) = answered {
-            state.answered = true;
+            let needed = self.limits.iter().position(|limit| took < *limit);
+            let needed = needed.unwrap_or(self.limits.len() - 1);
+            state.needed = Some(state.needed.map_or(needed, |n| n.max(needed)));
             state.unanswered = 0;
             state.since = None;
             state.rest_until = None;
@@ -377,10 +384,11 @@ impl Pace {
             }
             if place.epoch == state.epoch {
                 state.rest = (state.rest * 2).clamp(self.rest, self.rest * 8);
-                state.rest_until = Some(Instant::now() + state.rest);
+                state.rest_until = Some(started + state.rest);
                 state.epoch += 1;
                 state.limit = (state.limit / 2).max(1);
-                state.level = (state.level + 1).min(self.limits.len() - 1);
+                let highest = state.needed.map_or(usize::MAX, |needed| needed + 1);
+                state.level = (state.level + 1).min(highest).min(self.limits.len() - 1);
                 state.answers = 0;
             }
         }

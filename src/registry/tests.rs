@@ -1039,7 +1039,7 @@ fn waits_for_a_registry_that_stops_answering_for_a_while() {
     assert!(elapsed >= Duration::from_millis(3200), "took {elapsed:?}");
     assert!(elapsed < Duration::from_secs(12), "took {elapsed:?}");
     // Meanwhile it was asked less and less often: 4 at once, then 2, then
-    // 1 at a time, with rests of 0.1, 0.2, 0.4, then 0.8 s.
+    // 1 at a time, each given half a second, then one every 0.8 s.
     let attempts = attempts.lock().unwrap();
     let during = attempts
         .iter()
