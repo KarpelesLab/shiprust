@@ -1,6 +1,7 @@
 //! The commands that do not build a workspace, through the `ship` binary:
 //! toolchains and their components (against a rustup home made here and a
-//! distribution server on the loopback interface).
+//! distribution server on the loopback interface), and installing a
+//! package's binaries.
 
 mod common;
 
@@ -16,6 +17,148 @@ fn ship(sandbox: &Sandbox, cwd: &str, args: &[&str]) -> Command {
         .env_remove("CARGO_INSTALL_ROOT")
         .env_remove("RUSTUP_DIST_SERVER");
     cmd
+}
+
+/// A package is installed from a directory, recorded as cargo records it,
+/// replaced, refused where a file is in the way, and removed.
+#[test]
+fn installs_and_uninstalls_a_package() {
+    use common::{fails, ok};
+    use std::env::consts::EXE_SUFFIX;
+    use std::fs;
+
+    let sandbox = Sandbox::new("install");
+    sandbox.package("tiny", "tiny", "[features]\nloud = []\n");
+    sandbox.write(
+        "tiny/src/main.rs",
+        "fn main() {\n    println!(\"tiny\");\n}\n",
+    );
+    sandbox.write("tiny/src/bin/second.rs", "fn main() {}\n");
+    let root = sandbox.path("dest");
+    let root_arg = root.to_str().unwrap();
+    let bin = |name: &str| root.join("bin").join(format!("{name}{EXE_SUFFIX}"));
+    let install = ["install", "--path", ".", "--root", root_arg];
+
+    let said = ok(&mut ship(&sandbox, "tiny", &install));
+    assert!(
+        said.stderr.contains("  Installing tiny v0.1.0 (")
+            && said
+                .stderr
+                .contains("Finished `release` profile [optimized]")
+            && said
+                .stderr
+                .contains(&format!("  Installing {}", bin("second").display()))
+            && said.stderr.contains(")` (executables `second`, `tiny`)")
+            && said.stderr.contains("warning: be sure to add `"),
+        "{}",
+        said.stderr
+    );
+    let run = Command::new(bin("tiny")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "tiny");
+
+    // The record is cargo's, in cargo's two files.
+    let v1 = fs::read_to_string(root.join(".crates.toml")).unwrap();
+    assert!(
+        v1.starts_with("[v1]\n\"tiny 0.1.0 (path+file://")
+            && v1.ends_with(&format!(
+                ")\" = [\n    \"second{EXE_SUFFIX}\",\n    \"tiny{EXE_SUFFIX}\",\n]\n"
+            )),
+        "{v1}"
+    );
+    let v2 = fs::read_to_string(root.join(".crates2.json")).unwrap();
+    assert!(
+        v2.starts_with("{\"installs\":{\"tiny 0.1.0 (path+file://")
+            && v2.contains(&format!(
+                "\":{{\"version_req\":null,\"bins\":[\"second{EXE_SUFFIX}\",\"tiny{EXE_SUFFIX}\"],\
+                 \"features\":[],\"all_features\":false,\"no_default_features\":false,\
+                 \"profile\":\"release\",\"target\":\""
+            ))
+            && v2.contains("\"rustc\":\"rustc ")
+            && v2.ends_with("\"}}}"),
+        "{v2}"
+    );
+    let said = ok(&mut ship(
+        &sandbox,
+        "",
+        &["install", "--list", "--root", root_arg],
+    ));
+    assert!(
+        said.stdout.starts_with("tiny v0.1.0 (")
+            && said.stdout.ends_with(&format!(
+                "):\n    second{EXE_SUFFIX}\n    tiny{EXE_SUFFIX}\n"
+            )),
+        "{}",
+        said.stdout
+    );
+
+    // Again: its own binaries are replaced.
+    let said = ok(&mut ship(&sandbox, "tiny", &install));
+    assert!(
+        said.stderr
+            .contains(&format!("   Replacing {}", bin("tiny").display()))
+            && said.stderr.contains("    Replaced package `tiny v0.1.0 ("),
+        "{}",
+        said.stderr
+    );
+
+    // A file nobody recorded is in the way, unless forced.
+    let other = sandbox.path("other");
+    let other_arg = other.to_str().unwrap();
+    sandbox.write(&format!("other/bin/tiny{EXE_SUFFIX}"), "not a program");
+    let blocked = [
+        "install", "--path", ".", "--root", other_arg, "--bin", "tiny",
+    ];
+    fails(
+        &mut ship(&sandbox, "tiny", &blocked),
+        101,
+        "error: binary `tiny` already exists in destination\nAdd --force to overwrite",
+    );
+    let mut forced = blocked.to_vec();
+    forced.extend(["--force", "--debug", "--features", "loud"]);
+    ok(&mut ship(&sandbox, "tiny", &forced));
+    let v2 = fs::read_to_string(other.join(".crates2.json")).unwrap();
+    assert!(
+        v2.contains("\"features\":[\"loud\"]") && v2.contains("\"profile\":\"debug\""),
+        "{v2}"
+    );
+
+    // Out again: one binary, then the package of the current directory.
+    fails(
+        &mut ship(&sandbox, "", &["uninstall", "nope", "--root", root_arg]),
+        101,
+        "error: package ID specification `nope` did not match any packages",
+    );
+    let said = ok(&mut ship(
+        &sandbox,
+        "",
+        &["uninstall", "tiny", "--bin", "second", "--root", root_arg],
+    ));
+    assert!(
+        said.stderr
+            .contains(&format!("    Removing {}", bin("second").display())),
+        "{}",
+        said.stderr
+    );
+    assert!(!bin("second").exists() && bin("tiny").exists());
+    ok(&mut ship(
+        &sandbox,
+        "tiny",
+        &["uninstall", "--root", root_arg],
+    ));
+    assert!(!bin("tiny").exists());
+    assert_eq!(
+        fs::read_to_string(root.join(".crates.toml")).unwrap(),
+        "[v1]\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join(".crates2.json")).unwrap(),
+        "{\"installs\":{}}"
+    );
+    fails(
+        &mut ship(&sandbox, "tiny", &["install"]),
+        101,
+        "use `ship install --path .` instead",
+    );
 }
 
 #[cfg(unix)]
