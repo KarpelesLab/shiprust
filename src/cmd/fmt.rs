@@ -5,9 +5,11 @@
 //! binaries, the examples, the tests, the benchmarks and the build
 //! script): rustfmt follows the modules from there. They are those of the
 //! current package, or of every member when run from the workspace root,
-//! with `--all`, or of the members `-p` names. rustfmt is run once per
-//! edition, with `--edition`, `--check` when asked, and the arguments
-//! after `--`. The exit status is rustfmt's.
+//! or of the members `-p` names. `--all` is every member and, as with
+//! cargo-fmt, the packages they depend on by `path`, and those of these,
+//! wherever they are; it wins over `-p`. rustfmt is run once per edition,
+//! with `--edition`, `--check` when asked, and the arguments after `--`.
+//! The exit status is rustfmt's.
 //!
 //! Nothing is compiled, resolved or downloaded, but rustfmt itself when
 //! the toolchain has none and `ship` can add it (see
@@ -15,17 +17,18 @@
 //!
 //! # What differs from cargo-fmt
 //!
-//! - `--all` formats the workspace members; cargo-fmt adds the path
-//!   dependencies outside the workspace.
-//! - `-p` takes one package each time (`-p a -p b`).
+//! - `-p` takes one package each time (`-p a -p b`); cargo-fmt takes
+//!   several after one (`-p a b`).
+//! - A package `-p` does not find is an error line; cargo-fmt prints its
+//!   usage after the same words.
 //! - `--message-format` is not supported yet.
 
 use super::{Failure, Outcome, Session, exit_code_of};
 use crate::cli::FmtArgs;
-use crate::manifest::{Package, Workspace};
+use crate::manifest::{DepSource, Package, Workspace};
 use crate::toolchain;
 use crate::ui::Verbosity;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -41,9 +44,33 @@ pub fn missing_component(selected: &toolchain::Selected, tool: &str, component: 
     )
 }
 
-/// The packages to format.
+/// The packages outside the workspace that its members depend on by
+/// `path`, and those these depend on: what `--all` adds to the members.
+fn path_dependencies(ws: &Workspace) -> Result<Vec<Package>, Failure> {
+    let mut seen: BTreeSet<PathBuf> = ws.members.iter().map(|m| m.dir.clone()).collect();
+    let mut found: Vec<Package> = Vec::new();
+    let paths = |package: &Package| -> Vec<PathBuf> {
+        let path = |dep: &crate::manifest::Dependency| match &dep.source {
+            DepSource::Path(dir) => Some(dir.clone()),
+            _ => None,
+        };
+        package.dependencies.iter().filter_map(path).collect()
+    };
+    let mut queue: Vec<PathBuf> = ws.members.iter().flat_map(paths).collect();
+    while let Some(dir) = queue.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        let package = Package::load(&dir.join("Cargo.toml")).map_err(Failure::new)?;
+        queue.extend(paths(&package));
+        found.push(package);
+    }
+    Ok(found)
+}
+
+/// The members to format.
 fn packages<'a>(ws: &'a Workspace, args: &FmtArgs) -> Result<Vec<&'a Package>, Failure> {
-    if !args.packages.is_empty() {
+    if !args.packages.is_empty() && !args.all {
         let mut found = Vec::new();
         for name in &args.packages {
             match ws.members.iter().find(|member| member.name == *name) {
@@ -87,7 +114,11 @@ pub fn fmt(session: &mut Session, args: &FmtArgs) -> Outcome {
         Workspace::load(&session.ctx.cwd, args.manifest_path.as_deref()).map_err(Failure::new)?;
     // The files of each edition, once each, in a stable order.
     let mut by_edition: BTreeMap<&'static str, Vec<PathBuf>> = BTreeMap::new();
-    for package in packages(&ws, args)? {
+    let outside = match args.all {
+        true => path_dependencies(&ws)?,
+        false => Vec::new(),
+    };
+    for package in packages(&ws, args)?.into_iter().chain(&outside) {
         for target in &package.targets {
             let file = package.dir.join(&target.path);
             let files = by_edition.entry(target.edition.as_str()).or_default();

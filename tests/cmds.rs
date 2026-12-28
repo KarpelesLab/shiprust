@@ -190,6 +190,33 @@ fn clippy_and_fmt_use_the_toolchains_tools() {
         ok(&mut sandbox.ship("l", &["fmt", "--check"]));
         let text = std::fs::read_to_string(sandbox.path("l/src/lib.rs")).unwrap();
         assert!(text.contains("\n    v.len() == 0\n"), "{text}");
+
+        // `--all`: the members and what they depend on by path, outside
+        // the workspace too; `-p` knows the members alone.
+        sandbox.package("l", "l", "\n[dependencies]\nout = { path = \"../out\" }\n");
+        sandbox.package(
+            "out",
+            "out",
+            "\n[dependencies]\nfar = { path = \"../far\" }\n",
+        );
+        sandbox.package("far", "far", "");
+        sandbox.write("out/src/lib.rs", "pub fn  out( ) { }\n");
+        sandbox.write("far/src/lib.rs", "pub fn  far( ) { }\n");
+        ok(&mut sandbox.ship("l", &["fmt", "--check"]));
+        let said = say(&mut sandbox.ship("l", &["fmt", "--all", "--", "--check", "-l"]));
+        assert_eq!(said.code, Some(1), "{}{}", said.stdout, said.stderr);
+        let listed: Vec<&str> = said.stdout.lines().collect();
+        assert_eq!(listed.len(), 2, "{}", said.stdout);
+        assert!(
+            listed[0].contains("far") && listed[1].contains("out"),
+            "{}",
+            said.stdout
+        );
+        fails(
+            &mut sandbox.ship("l", &["fmt", "-p", "out"]),
+            101,
+            "package `out` is not a member of the workspace",
+        );
     } else {
         eprintln!("skipped: the toolchain has no rustfmt");
     }
