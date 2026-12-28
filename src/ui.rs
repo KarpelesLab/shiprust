@@ -378,6 +378,14 @@ impl Shell {
         }
     }
 
+    /// `info: message`, the word in bold, as rustup says what it does. Not
+    /// when quiet.
+    pub fn info(&mut self, message: impl Display) {
+        if self.verbosity != Verbosity::Quiet {
+            self.labelled("info", "\x1b[1m", &message);
+        }
+    }
+
     /// Prints text made elsewhere as it is: the diagnostics of a compiler
     /// run, already rendered with or without colour (see
     /// [`Shell::color`]), or what a build script wrote. A newline is added

@@ -1,0 +1,324 @@
+//! The commands that do not build a workspace, through the `ship` binary:
+//! toolchains and their components (against a rustup home made here and a
+//! distribution server on the loopback interface).
+
+mod common;
+
+use common::Sandbox;
+use std::process::Command;
+
+/// `ship` with everything it may write to inside the sandbox.
+fn ship(sandbox: &Sandbox, cwd: &str, args: &[&str]) -> Command {
+    std::fs::create_dir_all(sandbox.path("tmp")).unwrap();
+    let mut cmd = sandbox.ship(cwd, args);
+    cmd.env("RUSTUP_HOME", sandbox.path("rustup"))
+        .env("TMPDIR", sandbox.path("tmp"))
+        .env_remove("CARGO_INSTALL_ROOT")
+        .env_remove("RUSTUP_DIST_SERVER");
+    cmd
+}
+
+#[cfg(unix)]
+mod toolchains {
+    use super::common::{Sandbox, fails, ok};
+    use super::ship;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The triple the toolchain of the test says it runs on.
+    const HOST: &str = "x86_64-unknown-linux-gnu";
+
+    /// A rust-installer tarball (gzip) of one component with one file.
+    fn tarball(top: &str, component: &str, path: &str, mode: u32, content: &str) -> Vec<u8> {
+        let mut tar = Vec::new();
+        let mut file = |name: String, mode: u32, data: &[u8]| {
+            let mut block = [0u8; 512];
+            assert!(name.len() <= 100, "{name}");
+            block[..name.len()].copy_from_slice(name.as_bytes());
+            block[100..108].copy_from_slice(format!("{mode:07o}\0").as_bytes());
+            block[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+            block[156] = b'0';
+            block[257..263].copy_from_slice(b"ustar\0");
+            block[263..265].copy_from_slice(b"00");
+            block[148..156].fill(b' ');
+            let sum: u32 = block.iter().map(|&b| b as u32).sum();
+            block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&block);
+            tar.extend_from_slice(data);
+            tar.resize(tar.len().next_multiple_of(512), 0);
+        };
+        file(
+            format!("{top}/components"),
+            0o644,
+            format!("{component}\n").as_bytes(),
+        );
+        file(format!("{top}/rust-installer-version"), 0o644, b"3\n");
+        file(
+            format!("{top}/{component}/{path}"),
+            mode,
+            content.as_bytes(),
+        );
+        file(
+            format!("{top}/{component}/manifest.in"),
+            0o644,
+            format!("file:{path}\n").as_bytes(),
+        );
+        tar.extend_from_slice(&[0u8; 1024]);
+        let mut writer = compcol::io::EncoderWriter::new(Vec::new(), compcol::gzip::Encoder::new());
+        writer.write_all(&tar).unwrap();
+        writer.finish().unwrap()
+    }
+
+    /// Serves `files` on the loopback interface; the URL of the server.
+    fn serve(files: HashMap<String, Vec<u8>>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match stream.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or("");
+                let _ = match files.get(path) {
+                    Some(body) => stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .and_then(|()| stream.write_all(body)),
+                    None => stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    ),
+                };
+            }
+        });
+        url
+    }
+
+    /// A toolchain `stub` installed "from a channel": a compiler that is a
+    /// script, and the channel manifest it came from, which offers rustfmt
+    /// and the standard library of another target. Returns the files of
+    /// the distribution server.
+    fn stub_toolchain(sandbox: &Sandbox) -> HashMap<String, Vec<u8>> {
+        let hex = |bytes: &[u8]| -> String {
+            purecrypto::hash::sha256(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let mut files = HashMap::new();
+        let mut manifest = String::from(
+            "manifest-version = \"2\"\ndate = \"2026-04-16\"\n\n[pkg.rust]\nversion = \"1.95.0 (59807616e 2026-04-14)\"\n",
+        );
+        let mut offer = |pkg: &str, target: &str, body: Vec<u8>| {
+            let path = format!("/dist/2026-04-16/{pkg}-1.95.0-{target}.tar.gz");
+            manifest.push_str(&format!(
+                "\n[pkg.{pkg}.target.{target}]\navailable = true\nurl = \"https://static.rust-lang.org{path}\"\nhash = \"{}\"\n",
+                hex(&body)
+            ));
+            files.insert(path, body);
+        };
+        offer("rustc", HOST, Vec::new());
+        offer(
+            "rustfmt-preview",
+            HOST,
+            tarball(
+                &format!("rustfmt-1.95.0-{HOST}"),
+                "rustfmt-preview",
+                "bin/rustfmt",
+                0o755,
+                "#!/bin/sh\necho rustfmt 9.9.9-stub\n",
+            ),
+        );
+        offer(
+            "rust-std",
+            "wasm32-unknown-unknown",
+            tarball(
+                "std",
+                "rust-std-wasm32-unknown-unknown",
+                "lib/rustlib/wasm32-unknown-unknown/lib/libstd.rlib",
+                0o644,
+                "std",
+            ),
+        );
+        manifest.push_str("\n[renames.rustfmt]\nto = \"rustfmt-preview\"\n");
+
+        let toolchain = "rustup/toolchains/stub";
+        sandbox.write(&format!("{toolchain}/bin/rustc"), "#!/bin/sh\necho stub\n");
+        let rustc = sandbox.path(&format!("{toolchain}/bin/rustc"));
+        fs::set_permissions(rustc, fs::Permissions::from_mode(0o755)).unwrap();
+        let rustlib = format!("{toolchain}/lib/rustlib");
+        sandbox.write(&format!("{rustlib}/components"), &format!("rustc-{HOST}\n"));
+        sandbox.write(
+            &format!("{rustlib}/manifest-rustc-{HOST}"),
+            "file:bin/rustc\n",
+        );
+        sandbox.write(
+            &format!("{rustlib}/multirust-channel-manifest.toml"),
+            &manifest,
+        );
+        sandbox.write(
+            &format!("{rustlib}/multirust-config.toml"),
+            &format!(
+                "config_version = \"1\"\n\n[[components]]\npkg = \"rustc\"\ntarget = \"{HOST}\"\n"
+            ),
+        );
+        files
+    }
+
+    /// `ship fmt` installs rustfmt into a toolchain that lacks it, when it
+    /// may; `component`, `target` and `toolchain` list and change what a
+    /// toolchain holds, and leave it as rustup records it.
+    #[test]
+    fn components_are_added_on_demand_and_on_request() {
+        let sandbox = Sandbox::new("components");
+        let server = serve(stub_toolchain(&sandbox));
+        sandbox.package("p", "p", "");
+        sandbox.write("p/src/lib.rs", "");
+        let toolchain = sandbox.path("rustup/toolchains/stub");
+        let run = |args: &[&str]| {
+            let mut cmd = ship(&sandbox, "p", args);
+            cmd.env_remove("SHIP_RUSTC")
+                .env("RUSTUP_DIST_SERVER", &server);
+            cmd
+        };
+
+        // Not allowed to install: what is missing, and how to get it.
+        let said = fails(&mut run(&["+stub", "fmt", "--version"]), 101, "rustfmt");
+        assert!(
+            said.stderr
+                .contains("its `rustfmt` component is not installed")
+                && said.stderr.contains("auto-install")
+                && said.stderr.contains("ship component add rustfmt"),
+            "{}",
+            said.stderr
+        );
+        let said = fails(
+            &mut run(&["+stub", "check", "--target", "wasm32-unknown-unknown"]),
+            101,
+            "has no standard library for the target `wasm32-unknown-unknown`",
+        );
+        assert!(said.stderr.contains("ship target add"), "{}", said.stderr);
+        assert!(!toolchain.join("bin/rustfmt").exists());
+
+        // Allowed: installed, then run.
+        let said = ok(run(&["+stub", "fmt", "--version"]).env("SHIP_AUTO_INSTALL", "true"));
+        assert_eq!(said.stdout, "rustfmt 9.9.9-stub\n");
+        assert!(
+            said.stderr
+                .contains("ship: installing rustfmt into toolchain stub"),
+            "{}",
+            said.stderr
+        );
+        let rustlib = toolchain.join("lib/rustlib");
+        let read = |name: &str| fs::read_to_string(rustlib.join(name)).unwrap();
+        assert_eq!(
+            read("components"),
+            format!("rustc-{HOST}\nrustfmt-preview-{HOST}\n")
+        );
+        assert_eq!(
+            read(&format!("manifest-rustfmt-preview-{HOST}")),
+            "file:bin/rustfmt\n"
+        );
+        assert!(read("multirust-config.toml").contains("pkg = \"rustfmt-preview\""));
+
+        // The lists, as rustup prints them.
+        let said = ok(&mut run(&["+stub", "component", "list"]));
+        assert_eq!(
+            said.stdout,
+            format!(
+                "rust-std-wasm32-unknown-unknown\nrustc-{HOST} (installed)\nrustfmt-{HOST} (installed)\n"
+            )
+        );
+        let said = ok(&mut run(&["target", "list", "--toolchain", "stub"]));
+        assert_eq!(said.stdout, "wasm32-unknown-unknown\n");
+        let said = ok(&mut run(&["toolchain", "list"]));
+        assert_eq!(said.stdout, "stub\n");
+        let said = ok(&mut run(&["+stub", "toolchain", "list"]));
+        assert_eq!(said.stdout, "stub (active)\n");
+
+        // On request, whatever auto-install says.
+        let said = ok(&mut run(&[
+            "target",
+            "add",
+            "wasm32-unknown-unknown",
+            "--toolchain",
+            "stub",
+        ]));
+        assert!(
+            said.stderr
+                .contains("info: installing component 'rust-std' for 'wasm32-unknown-unknown'"),
+            "{}",
+            said.stderr
+        );
+        assert!(
+            rustlib
+                .join("wasm32-unknown-unknown/lib/libstd.rlib")
+                .is_file()
+        );
+        let said = ok(&mut run(&["+stub", "target", "list", "--installed"]));
+        assert_eq!(said.stdout, "wasm32-unknown-unknown\n");
+        let said = ok(&mut run(&["+stub", "component", "add", "rustfmt"]));
+        assert!(
+            said.stderr.contains(&format!(
+                "info: component 'rustfmt' for target '{HOST}' is up to date"
+            )),
+            "{}",
+            said.stderr
+        );
+        fails(
+            &mut run(&["+stub", "target", "add", "mips-unknown-none"]),
+            101,
+            "toolchain 'stub' does not support target 'mips-unknown-none'",
+        );
+
+        // Removing.
+        let said = ok(&mut run(&["+stub", "component", "remove", "rustfmt"]));
+        assert!(
+            said.stderr.contains("info: removing component 'rustfmt'"),
+            "{}",
+            said.stderr
+        );
+        ok(&mut run(&[
+            "+stub",
+            "target",
+            "remove",
+            "wasm32-unknown-unknown",
+        ]));
+        assert!(!toolchain.join("bin/rustfmt").exists());
+        assert!(!rustlib.join("wasm32-unknown-unknown").exists());
+        assert_eq!(read("components"), format!("rustc-{HOST}\n"));
+        fails(
+            &mut run(&["+stub", "component", "remove", "rustc"]),
+            101,
+            "is required for toolchain 'stub' and cannot be removed",
+        );
+
+        // And the toolchain itself.
+        let said = ok(&mut run(&["toolchain", "uninstall", "stub", "nope"]));
+        assert!(
+            said.stderr.contains("info: toolchain 'stub' uninstalled")
+                && said
+                    .stderr
+                    .contains("info: no toolchain installed for 'nope'"),
+            "{}",
+            said.stderr
+        );
+        assert!(!toolchain.exists());
+        let said = ok(&mut run(&["toolchain", "list"]));
+        assert_eq!(said.stdout, "no installed toolchains\n");
+    }
+}

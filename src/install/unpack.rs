@@ -208,3 +208,47 @@ pub fn unpack<R: Read>(reader: R, dest: &Dir) -> Result<(Vec<(String, bool)>, R)
     }
     Ok((written, archive.into_inner()))
 }
+
+/// Removes `name` (a clean path) from under `dir`: a file, a link (not
+/// followed) or a directory and everything in it. Something that is not
+/// there is removed already.
+pub fn remove_tree(dir: &Dir, name: &str) -> Result<(), String> {
+    let gone = |e: &toctou::Error| e.kind() == ErrorKind::NotFound;
+    let fail = |e: toctou::Error| format!("cannot remove {name}: {e}");
+    let meta = match dir.symlink_metadata(name) {
+        Ok(meta) => meta,
+        Err(e) if gone(&e) => return Ok(()),
+        Err(e) => return Err(fail(e)),
+    };
+    if !meta.is_dir() {
+        return match dir.remove_file(name) {
+            Ok(()) => Ok(()),
+            Err(e) if gone(&e) => Ok(()),
+            // A link to a directory is a directory to some systems.
+            Err(_) => dir.remove_dir(name).map_err(fail),
+        };
+    }
+    let inner = match dir.open_dir(name) {
+        Ok(inner) => inner,
+        Err(e) if gone(&e) => return Ok(()),
+        Err(e) => return Err(fail(e)),
+    };
+    let mut names = Vec::new();
+    let mut listing = inner.list().map_err(fail)?;
+    while let Some(entry) = listing
+        .next()
+        .map_err(|e| format!("cannot remove {name}: {e}"))?
+    {
+        names.push(String::from_utf8_lossy(entry.name()).into_owned());
+    }
+    drop(listing);
+    for entry in names {
+        remove_tree(&inner, &entry).map_err(|e| format!("{e} (in {name})"))?;
+    }
+    drop(inner);
+    match dir.remove_dir(name) {
+        Ok(()) => Ok(()),
+        Err(e) if gone(&e) => Ok(()),
+        Err(e) => Err(fail(e)),
+    }
+}

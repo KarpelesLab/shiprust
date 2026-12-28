@@ -451,7 +451,7 @@ fn manifest_selection() {
         let components: Vec<String> = components.iter().map(|c| c.to_string()).collect();
         let targets: Vec<String> = targets.iter().map(|c| c.to_string()).collect();
         manifest
-            .select(profile, HOST, &components, &targets)
+            .select(profile, None, HOST, &components, &targets)
             .unwrap()
             .iter()
             .map(|p| p.component_name())
@@ -496,7 +496,7 @@ fn manifest_selection() {
     let select = |components: &[&str], targets: &[&str], host: &str| {
         let components: Vec<String> = components.iter().map(|c| c.to_string()).collect();
         let targets: Vec<String> = targets.iter().map(|c| c.to_string()).collect();
-        manifest.select(Profile::Minimal, host, &components, &targets)
+        manifest.select(Profile::Minimal, None, host, &components, &targets)
     };
     assert!(select(&["miri"], &[], HOST).unwrap_err().contains("miri"));
     assert!(
@@ -1115,4 +1115,400 @@ fn real_install() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from ship\n");
+}
+
+// ─── Components ─────────────────────────────────────────────────────────
+
+#[test]
+fn chosen_components_replace_the_profile() {
+    let manifest = Manifest::parse(&dist().manifest).unwrap();
+    let only = |names: &[&str]| -> Result<Vec<String>, String> {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let packages = manifest.select(Profile::Default, Some(&names), HOST, &[], &[])?;
+        Ok(packages.iter().map(|p| p.component_name()).collect())
+    };
+    // No cargo: ship does not need it.
+    assert_eq!(
+        only(&["rustc", "rust-std", "clippy"]).unwrap(),
+        [
+            format!("rustc-{HOST}"),
+            format!("rust-std-{HOST}"),
+            format!("clippy-preview-{HOST}")
+        ]
+    );
+    assert!(
+        only(&["rustc"])
+            .unwrap_err()
+            .contains("must include `rust-std`")
+    );
+    assert!(
+        only(&["rustc", "rust-std", "miri"])
+            .unwrap_err()
+            .contains("miri")
+    );
+
+    let cfg = Config::from_toml("[ship]\ntoolchain-components = ['rustc', 'rust-std']\n").unwrap();
+    if std::env::var_os("SHIP_TOOLCHAIN_COMPONENTS").is_none() {
+        let options = Options::from_config(&cfg).unwrap();
+        assert_eq!(options.only, Some(vec!["rustc".into(), "rust-std".into()]));
+        let bad = Config::from_toml("[ship]\ntoolchain-components = 3\n").unwrap();
+        assert!(Options::from_config(&bad).is_err());
+    }
+}
+
+#[test]
+fn adds_and_removes_components() {
+    use super::component::{self, Managed};
+    let temp = Temp::new("components");
+    let home = temp.0.join("rustup");
+    let server = dist().serve("/dist/channel-rust-1.95.toml");
+    let options = Options {
+        profile: Profile::Minimal,
+        ..options(&server)
+    };
+    let dir = install_with(&options, "1.95", HOST, &home).unwrap();
+    let name = format!("1.95-{HOST}");
+    let toolchain = Managed::open(&home, &name).unwrap();
+    assert_eq!(toolchain.host, HOST);
+    let rustlib = dir.join("lib/rustlib");
+    let before = server.requests.lock().unwrap().len();
+
+    // What can be installed, and what is.
+    let rows: Vec<(String, bool)> = toolchain
+        .offered()
+        .iter()
+        .map(|(package, installed)| (component::shown(package), *installed))
+        .collect();
+    assert!(rows.contains(&(format!("rustc-{HOST}"), true)), "{rows:?}");
+    assert!(
+        rows.contains(&(format!("clippy-{HOST}"), false)),
+        "{rows:?}"
+    );
+    assert!(rows.contains(&("rust-src".to_string(), false)), "{rows:?}");
+    assert!(rows.contains(&("rust-std-wasm32-unknown-unknown".to_string(), false)));
+
+    // A component, by rustup's short name; and the standard library of
+    // another target, which lands in the lib/rustlib rustc brought.
+    let clippy = toolchain.package("clippy", None).unwrap();
+    let wasm = toolchain
+        .package("rust-std", Some("wasm32-unknown-unknown"))
+        .unwrap();
+    assert_eq!(
+        toolchain
+            .package("rust-std-wasm32-unknown-unknown", None)
+            .unwrap(),
+        wasm
+    );
+    let added =
+        component::add(&options, &toolchain, &[clippy.clone(), wasm.clone()], false).unwrap();
+    assert_eq!(added.len(), 2);
+    assert_eq!(server.requests.lock().unwrap().len(), before + 2);
+    assert_eq!(read(&dir.join("bin/cargo-clippy")), "clippy");
+    assert_eq!(
+        read(&rustlib.join("wasm32-unknown-unknown/lib/libstd.rlib")),
+        "wasm std"
+    );
+    assert_eq!(
+        read(&rustlib.join("components")),
+        format!(
+            "rustc-{HOST}\ncargo-{HOST}\nrust-std-{HOST}\nclippy-preview-{HOST}\nrust-std-wasm32-unknown-unknown\n"
+        )
+    );
+    assert_eq!(
+        read(&rustlib.join(format!("manifest-clippy-preview-{HOST}"))),
+        "file:bin/cargo-clippy\n"
+    );
+    // Merged into a directory of another component: its files are listed.
+    assert_eq!(
+        read(&rustlib.join("manifest-rust-std-wasm32-unknown-unknown")),
+        "file:lib/rustlib/wasm32-unknown-unknown/lib/libstd.rlib\n"
+    );
+    let config: toml::Table = read(&rustlib.join("multirust-config.toml"))
+        .parse()
+        .unwrap();
+    let components = config["components"].as_array().unwrap();
+    assert_eq!(components.len(), 5);
+    assert_eq!(components[4]["pkg"].as_str(), Some("rust-std"));
+    assert_eq!(
+        components[4]["target"].as_str(),
+        Some("wasm32-unknown-unknown")
+    );
+
+    // There already: nothing is downloaded.
+    let again = component::add(&options, &toolchain, std::slice::from_ref(&clippy), false).unwrap();
+    assert!(again.is_empty());
+    assert_eq!(server.requests.lock().unwrap().len(), before + 2);
+
+    // Removing takes the component's files and nothing else.
+    component::remove(true, &toolchain, &[wasm.clone(), clippy.clone()]).unwrap();
+    assert!(!dir.join("bin/cargo-clippy").exists());
+    assert!(!rustlib.join("wasm32-unknown-unknown").exists());
+    assert!(
+        !rustlib
+            .join("manifest-rust-std-wasm32-unknown-unknown")
+            .exists()
+    );
+    assert_eq!(
+        read(&rustlib.join(format!("{HOST}/lib/libstd.rlib"))),
+        "std"
+    );
+    assert_eq!(read(&rustlib.join(format!("{HOST}/bin/rust-lld"))), "lld");
+    assert_eq!(
+        read(&rustlib.join("components")),
+        format!("rustc-{HOST}\ncargo-{HOST}\nrust-std-{HOST}\n")
+    );
+    let config: toml::Table = read(&rustlib.join("multirust-config.toml"))
+        .parse()
+        .unwrap();
+    assert_eq!(config["components"].as_array().unwrap().len(), 3);
+
+    // What is not there, and what a toolchain cannot do without.
+    let err = component::remove(true, &toolchain, &[clippy]).unwrap_err();
+    assert!(err.contains("does not have component 'clippy'"), "{err}");
+    let rustc = toolchain.package("rustc", None).unwrap();
+    let err = component::remove(true, &toolchain, &[rustc]).unwrap_err();
+    assert!(err.contains("is required"), "{err}");
+    let err = toolchain.package("miri", None).unwrap_err();
+    assert!(err.contains("no component 'miri'"), "{err}");
+    // cargo is not required: ship never runs it.
+    let cargo = toolchain.package("cargo", None).unwrap();
+    component::remove(true, &toolchain, &[cargo]).unwrap();
+    assert!(!dir.join("bin/cargo").exists());
+    assert!(dir.join("bin/rustc").exists());
+
+    // A toolchain that was not installed from a channel is left alone.
+    fs::create_dir_all(home.join("toolchains/custom/bin")).unwrap();
+    let err = Managed::open(&home, "custom").unwrap_err();
+    assert!(err.contains("cannot change the components"), "{err}");
+    assert!(
+        Managed::open(&home, "nope")
+            .unwrap_err()
+            .contains("not installed")
+    );
+
+    // Uninstalling removes the toolchain and its update hash.
+    assert!(component::uninstall(&home, &name, true).unwrap());
+    assert!(!component::uninstall(&home, &name, true).unwrap());
+    assert_eq!(listing(&home.join("toolchains")), ["custom"]);
+    assert_eq!(listing(&home.join("update-hashes")), Vec::<String>::new());
+    assert_eq!(
+        listing(&home.join("tmp")),
+        [format!("ship-install-{name}.lock")]
+    );
+    assert!(component::uninstall(&home, "../x", true).is_err());
+}
+
+// ─── A network in trouble ───────────────────────────────────────────────
+
+/// A server on the loopback interface whose connections `serve` handles,
+/// each with the request it sent and its number, from 0.
+fn serve_with(
+    serve: impl Fn(usize, &str, &mut std::net::TcpStream) + Send + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for (number, stream) in listener.incoming().enumerate() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => request.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            seen.lock().unwrap().push(request.clone());
+            serve(number, &request, &mut stream);
+        }
+    });
+    (url, requests)
+}
+
+fn short_patience() -> download::Patience {
+    download::Patience {
+        limits: vec![Duration::from_millis(300), Duration::from_millis(500)],
+        pause: Duration::from_millis(10),
+    }
+}
+
+#[test]
+fn a_download_goes_on_from_where_it_stopped() {
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let expected = sha256(&body);
+    let whole = body.clone();
+    let (url, requests) = serve_with(move |number, request, stream| {
+        let range = request
+            .lines()
+            .find_map(|l| l.strip_prefix("Range: bytes="))
+            .and_then(|r| r.trim_end_matches('-').parse::<usize>().ok());
+        let _ = match (number, range) {
+            // The first answer stops half way.
+            (0, _) => stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                        whole.len()
+                    )
+                    .as_bytes(),
+                )
+                .and_then(|()| stream.write_all(&whole[..70_000])),
+            // The second says nothing at all, for longer than is waited.
+            (1, _) => {
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(())
+            }
+            (_, Some(from)) => stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\nConnection: close\r\n\r\n",
+                        whole.len() - from,
+                        whole.len() - 1,
+                        whole.len()
+                    )
+                    .as_bytes(),
+                )
+                .and_then(|()| stream.write_all(&whole[from..])),
+            (_, None) => stream.write_all(b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n"),
+        };
+    });
+    let mut data = Vec::new();
+    let mut resets = 0;
+    let patience = download::Patience {
+        limits: vec![Duration::from_millis(300), Duration::from_secs(20)],
+        pause: Duration::from_millis(10),
+    };
+    let hash = download::fetch_with(
+        &patience,
+        &format!("{url}/big"),
+        &mut data,
+        1 << 20,
+        &mut |data: &mut Vec<u8>| {
+            resets += 1;
+            data.clear();
+            Ok(())
+        },
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(hash, expected);
+    assert_eq!(data, body);
+    assert_eq!(resets, 0);
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    assert!(!requests[0].contains("Range:"));
+    for request in &requests[1..] {
+        assert!(request.contains("Range: bytes=70000-\r\n"), "{request}");
+        assert!(request.contains("If-Range: \"v1\"\r\n"), "{request}");
+    }
+}
+
+#[test]
+fn a_download_starts_again_when_the_server_does_not_do_ranges() {
+    let body = b"all of it, twice".to_vec();
+    let whole = body.clone();
+    let (url, requests) = serve_with(move |number, _, stream| {
+        let cut = if number == 0 { 5 } else { whole.len() };
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            whole.len()
+        );
+        let _ = stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(&whole[..cut]));
+    });
+    let mut data = Vec::new();
+    let mut resets = 0;
+    let hash = download::fetch_with(
+        &short_patience(),
+        &format!("{url}/small"),
+        &mut data,
+        1 << 20,
+        &mut |data: &mut Vec<u8>| {
+            resets += 1;
+            data.clear();
+            Ok(())
+        },
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!((hash, data, resets), (sha256(&body), body, 1));
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| !r.contains("Range:"))
+    );
+}
+
+#[test]
+fn a_server_that_says_nothing_is_given_up() {
+    // Accepts, reads the request, and never answers.
+    let (url, requests) = serve_with(|_, _, _| std::thread::sleep(Duration::from_secs(5)));
+    let started = Instant::now();
+    let err = download::fetch_with(
+        &short_patience(),
+        &format!("{url}/x"),
+        &mut Vec::new(),
+        1 << 20,
+        &mut |_| Ok(()),
+        &mut |_, _| {},
+    )
+    .unwrap_err()
+    .message("URL");
+    // Two attempts, 300 ms then 500 ms; lenient for a loaded machine.
+    assert!(err.contains("no answer for 500ms (2 tries)"), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(requests);
+
+    // Nothing listens: refused at once (Windows takes some two seconds to
+    // say so, each time).
+    let free = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/x", listener.local_addr().unwrap())
+    };
+    let started = Instant::now();
+    let err = download::fetch_with(
+        &short_patience(),
+        &free,
+        &mut Vec::new(),
+        1 << 20,
+        &mut |_| Ok(()),
+        &mut |_, _| {},
+    )
+    .unwrap_err()
+    .message(&free);
+    assert!(
+        err.contains("cannot download") && err.contains("(2 tries)"),
+        "{err}"
+    );
+    let bound = if cfg!(windows) { 15 } else { 4 };
+    assert!(
+        started.elapsed() < Duration::from_secs(bound),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // 404 is final, and said as such.
+    let (url, requests) = serve_with(|_, _, stream| {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    });
+    let result = download::fetch_with(
+        &short_patience(),
+        &format!("{url}/x"),
+        &mut Vec::new(),
+        1 << 20,
+        &mut |_| Ok(()),
+        &mut |_, _| {},
+    );
+    assert!(matches!(result, Err(download::Error::NotFound)));
+    assert_eq!(requests.lock().unwrap().len(), 1);
 }

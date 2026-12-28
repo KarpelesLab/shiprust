@@ -7,6 +7,11 @@ use toml::{Table, Value};
 /// for the host cannot be installed.
 const REQUIRED: &[&str] = &["rustc", "cargo", "rust-std"];
 
+/// The components a toolchain cannot do without, whatever the user chose
+/// (`[ship] toolchain-components`): a compiler and its standard library.
+/// cargo is not one of them: `ship` never runs it.
+pub const ESSENTIAL: &[&str] = &["rustc", "rust-std"];
+
 /// How much of a toolchain to install: `[ship] toolchain-profile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Profile {
@@ -121,6 +126,15 @@ impl Manifest {
         Some(if short.contains('-') { full } else { short })
     }
 
+    /// What the compiler of the release says it is, after `rustc `:
+    /// `1.95.0 (59807616e 2026-04-14)`.
+    pub fn rustc_version(&self) -> Option<&str> {
+        self.pkg("rustc")
+            .or_else(|| self.pkg("rust"))?
+            .get("version")?
+            .as_str()
+    }
+
     fn pkg(&self, name: &str) -> Option<&Table> {
         self.root.get("pkg")?.as_table()?.get(name)?.as_table()
     }
@@ -209,9 +223,12 @@ impl Manifest {
     /// What to download for `host`: the profile's components (those the
     /// manifest has for the host; never `rust-docs`), then `components` for
     /// the host and `rust-std` for each of `targets`, which must all exist.
+    /// With `only`, those components (which must exist too, and include
+    /// [`ESSENTIAL`]) take the place of the profile's.
     pub fn select(
         &self,
         profile: Profile,
+        only: Option<&[String]>,
         host: &str,
         components: &[String],
         targets: &[String],
@@ -225,7 +242,12 @@ impl Manifest {
                 packages.push(package);
             }
         };
-        for name in self.profile(profile) {
+        let base = match only {
+            Some(_) => Vec::new(),
+            None => self.profile(profile),
+        };
+        let required = if only.is_some() { ESSENTIAL } else { REQUIRED };
+        for name in base {
             // The documentation is some 20000 files that a build never
             // reads; ask for `rust-docs` as a component to have it.
             if name == "rust-docs" {
@@ -240,7 +262,7 @@ impl Manifest {
                 None => {}
             }
         }
-        for name in components {
+        for name in only.unwrap_or_default().iter().chain(components) {
             match self.package(name, host)? {
                 Some(package) => add(package),
                 None => {
@@ -256,12 +278,61 @@ impl Manifest {
                 None => return Err(format!("this toolchain has no rust-std for {target}")),
             }
         }
-        for name in REQUIRED {
+        for name in required {
             let pkg = self.canonical(name);
             if !packages.iter().any(|p| p.pkg == pkg) {
-                return Err(format!("this toolchain has no {name} for {host}"));
+                return Err(match only {
+                    Some(_) => format!(
+                        "[ship] toolchain-components must include `{name}`: a toolchain cannot do without it"
+                    ),
+                    None => format!("this toolchain has no {name} for {host}"),
+                });
             }
         }
         Ok(packages)
+    }
+
+    /// What can be installed for a toolchain of `host`, as `(package,
+    /// target)` in the manifest's order: the components and extensions the
+    /// manifest lists for the `rust` package of that host; when it lists
+    /// none (an old or a reduced manifest), every package it has for the
+    /// host, for every target (`*`), and every `rust-std`.
+    pub fn offered(&self, host: &str) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = Vec::new();
+        let add = |found: &mut Vec<(String, String)>, pkg: &str, target: &str| {
+            let pair = (pkg.to_string(), target.to_string());
+            if !found.contains(&pair) {
+                found.push(pair);
+            }
+        };
+        let rust = self
+            .pkg("rust")
+            .and_then(|p| p.get("target")?.get(host)?.as_table());
+        for key in ["components", "extensions"] {
+            let listed = rust.and_then(|r| r.get(key)?.as_array());
+            for entry in listed.into_iter().flatten() {
+                if let (Some(pkg), Some(target)) = (
+                    entry.get("pkg").and_then(Value::as_str),
+                    entry.get("target").and_then(Value::as_str),
+                ) {
+                    add(&mut found, pkg, target);
+                }
+            }
+        }
+        if found.is_empty() {
+            let pkgs = self.root.get("pkg").and_then(Value::as_table);
+            for (pkg, entry) in pkgs.into_iter().flatten() {
+                let targets = entry.get("target").and_then(Value::as_table);
+                for (target, _) in targets.into_iter().flatten() {
+                    if pkg != "rust" && (target == host || target == "*" || pkg == "rust-std") {
+                        add(&mut found, pkg, target);
+                    }
+                }
+            }
+        }
+        found
+            .into_iter()
+            .filter(|(pkg, target)| matches!(self.package(pkg, target), Ok(Some(_))))
+            .collect()
     }
 }

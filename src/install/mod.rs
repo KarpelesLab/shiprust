@@ -33,10 +33,26 @@
 //! - `toolchain-profile` (`default`): `minimal` installs rustc, cargo and the
 //!   standard library; `default` adds clippy and rustfmt. The documentation
 //!   (`rust-docs`, part of rustup's `default` profile) is never installed.
+//! - `toolchain-components` (unset): the components to install in the place
+//!   of the profile's, as a list (`["rustc", "rust-std", "clippy"]`; in
+//!   `SHIP_TOOLCHAIN_COMPONENTS`, separated by commas). It must name `rustc`
+//!   and `rust-std`. `cargo` is part of both profiles, as it is of rustup's,
+//!   although `ship` never runs it: a toolchain without it is one rustup
+//!   still loads, but whose `cargo` rustup's users would miss. This is how
+//!   to leave it out.
+//!
+//! # Components
+//!
+//! What a toolchain lacks can be added to it later ([`component`]): a
+//! component (`clippy`, `rustfmt`, `rust-src`, `rust-docs`, ...) or the
+//! standard library of another target. `ship` does it when a command needs
+//! one (`ship clippy`, `ship fmt`, `--target`), and on request
+//! (`ship component add`, `ship target add`).
 //!
 //! The `RUSTUP_DIST_SERVER` environment variable names another distribution
 //! server, as it does for rustup.
 
+pub mod component;
 pub mod download;
 pub mod manifest;
 pub mod tar;
@@ -69,6 +85,9 @@ pub struct Options {
     /// The distribution server, without a trailing `/`.
     pub dist_server: String,
     pub profile: Profile,
+    /// `[ship] toolchain-components`: the components to install in the
+    /// place of the profile's.
+    pub only: Option<Vec<String>>,
     /// Components to install besides the profile's, for the host (as a
     /// `rust-toolchain.toml` lists them: `rust-src`, `llvm-tools`).
     pub components: Vec<String>,
@@ -85,6 +104,7 @@ impl Default for Options {
         Options {
             dist_server: DEFAULT_DIST_SERVER.to_string(),
             profile: Profile::Default,
+            only: None,
             components: Vec::new(),
             targets: Vec::new(),
             auto_install: true,
@@ -104,6 +124,20 @@ impl Options {
         }
         if let Some(profile) = cfg.ship_str("toolchain-profile") {
             options.profile = Profile::parse(&profile)?;
+        }
+        match cfg.ship("toolchain-components") {
+            None => {}
+            Some(toml::Value::Array(names)) => {
+                let names = names.iter().map(|name| name.as_str().map(str::to_string));
+                let names: Option<Vec<String>> = names.collect();
+                options.only =
+                    Some(names.ok_or("[ship] toolchain-components must be a list of names")?);
+            }
+            Some(toml::Value::String(names)) => {
+                let names = names.split(',').map(str::trim).filter(|n| !n.is_empty());
+                options.only = Some(names.map(str::to_string).collect());
+            }
+            Some(_) => return Err("[ship] toolchain-components must be a list of names".into()),
         }
         if cfg.ship("auto-install").is_some() {
             options.auto_install = cfg
@@ -258,25 +292,8 @@ pub fn install_with(
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
 
-    // One installation of this toolchain at a time. The lock file stays: it
-    // cannot be removed without a race between two waiting processes.
     let stem = format!("ship-install-{name}.");
-    let lock_path = tmp_path.join(format!("{stem}lock"));
-    let lock = File::create(&lock_path)
-        .map_err(|e| format!("cannot create {}: {e}", lock_path.display()))?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
-            if !options.quiet {
-                eprintln!("ship: waiting for another ship that is installing toolchain {name}");
-            }
-            lock.lock()
-                .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
-        }
-        Err(fs::TryLockError::Error(e)) => {
-            return Err(format!("cannot lock {}: {e}", lock_path.display()));
-        }
-    }
+    let lock = lock_toolchain(&tmp_path, &name, options.quiet)?;
     let toolchains = unpack::open_dir(&toolchains_path)?;
     // The other ship may have installed it while this one waited.
     match toolchains.symlink_metadata(name.as_str()) {
@@ -322,7 +339,13 @@ pub fn install_with(
         .map_err(|_| format!("{manifest_url} is not valid UTF-8"))?;
     let manifest = Manifest::parse(&manifest_text)?;
     let packages = manifest
-        .select(options.profile, host, &options.components, &options.targets)
+        .select(
+            options.profile,
+            options.only.as_deref(),
+            host,
+            &options.components,
+            &options.targets,
+        )
         .map_err(|e| format!("cannot install toolchain '{}': {e}", spec.short()))?;
 
     let mut ui = Ui::new(options.quiet);
@@ -337,10 +360,7 @@ pub fn install_with(
 
     // Everything is built in a directory of its own next to `toolchains`
     // (same filesystem), removed whatever happens.
-    let unique = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let work = Scratch(tmp_path.join(format!("{stem}{}-{unique:09}", std::process::id())));
+    let work = Scratch(tmp_path.join(format!("{stem}{}", unique())));
     fs::create_dir(&work.0).map_err(|e| format!("cannot create {}: {e}", work.0.display()))?;
     let work_dir = unpack::open_dir(&work.0)?;
     work_dir
@@ -414,6 +434,38 @@ pub fn install_with(
     }
     drop(lock);
     Ok(final_path)
+}
+
+/// Takes the lock of the toolchain `name`: one `ship` at a time installs it
+/// or changes what it holds. The lock file (in `tmp_path`, which must
+/// exist) stays: it cannot be removed without a race between two waiting
+/// processes.
+fn lock_toolchain(tmp_path: &Path, name: &str, quiet: bool) -> Result<File, String> {
+    let lock_path = tmp_path.join(format!("ship-install-{name}.lock"));
+    let lock = File::create(&lock_path)
+        .map_err(|e| format!("cannot create {}: {e}", lock_path.display()))?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            if !quiet {
+                eprintln!("ship: waiting for another ship that is working on toolchain {name}");
+            }
+            lock.lock()
+                .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+        }
+        Err(fs::TryLockError::Error(e)) => {
+            return Err(format!("cannot lock {}: {e}", lock_path.display()));
+        }
+    }
+    Ok(lock)
+}
+
+/// A name for a scratch directory of this process, different each time.
+fn unique() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!("{}-{nanos:09}", std::process::id())
 }
 
 /// Whether anything has this name, a dangling link included.
@@ -598,7 +650,9 @@ fn install_components(
                     // The usual case: the directory moves as a whole.
                     Err(e) if e.kind() == ErrorKind::NotFound => move_one(&from, &path, made)?,
                     Err(e) => return Err(format!("cannot check {path}: {e}")),
-                    // Another component has files there: merge.
+                    // Another component has files there: merge, and record
+                    // the files, so that removing this component does not
+                    // take the other's along.
                     Ok(_) => {
                         let prefix = format!("{from}/");
                         for (entry, is_dir) in entries {
@@ -610,8 +664,10 @@ fn install_components(
                                 unpack::make_dirs(toolchain, &to, made)?;
                             } else {
                                 move_one(entry, &to, made)?;
+                                lines.push(format!("file:{to}"));
                             }
                         }
+                        continue;
                     }
                 }
                 lines.push(format!("dir:{path}"));

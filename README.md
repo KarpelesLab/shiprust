@@ -143,6 +143,7 @@ gc-max-size = "200G"
 | `rustc` | unset | Path of the compiler to use, instead of selecting a toolchain. |
 | `auto-install` | `true` | Download a toolchain that is asked for and is not installed. |
 | `toolchain-profile` | `"default"` | What to install: `minimal` is rustc, cargo and rust-std; `default` adds clippy and rustfmt. |
+| `toolchain-components` | unset | The components to install instead of the profile's, such as `["rustc", "rust-std", "clippy", "rustfmt"]` to leave cargo out. Must name `rustc` and `rust-std`. |
 | `registry-connections` | `16` | How many requests to crates.io run at once (1 to 256). |
 | `nice` | `10` | CPU niceness (0 to 19); `false` leaves it alone. |
 | `ionice` | `"idle"` | I/O priority: `"idle"`, `"best-effort"` or `"best-effort:N"` (0 to 7); `false` leaves it alone. |
@@ -239,8 +240,32 @@ the SHA-256 published in the channel manifest, and installed. An installed
 `stable`, `beta` or `nightly` is used as it is: `ship` does not update it.
 
 `ship clippy` and `ship fmt` use the `clippy-driver` and the `rustfmt` of
-the selected toolchain. A toolchain installed with `toolchain-profile =
-"minimal"` has neither; `ship` then says which component is missing.
+the selected toolchain, and `--target <triple>` its standard library for
+that target. When the toolchain lacks one of them, `ship` adds the
+component to it first (`clippy`, `rustfmt`, `rust-std` for the target),
+unless `auto-install` is `false` or the toolchain is not one it can change
+(a custom or linked toolchain, a distribution's compiler): then it says
+what is missing and how to get it.
+
+What rustup's commands of the same names do, without rustup:
+
+```sh
+ship toolchain list
+ship toolchain install 1.95 nightly-2026-01-01 --profile minimal -c rust-src -t wasm32-unknown-unknown
+ship toolchain uninstall 1.95
+ship component list [--installed]            # of the toolchain selected here
+ship component add rust-src rust-docs [--toolchain 1.95]
+ship component remove clippy
+ship target list [--installed]
+ship target add wasm32-unknown-unknown [--toolchain nightly]
+ship target remove wasm32-unknown-unknown
+```
+
+Components are recorded the way rustup records them, so a toolchain stays
+one rustup can use and change. The toolchains `ship` installs include the
+`cargo` component although `ship` never runs it, because rustup's users
+would miss it; `toolchain-components` leaves it out. There is no `toolchain
+update`, `link`, `default` or `override` yet.
 
 `ship -vV` shows the compiler that was selected and why.
 

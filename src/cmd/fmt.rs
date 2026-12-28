@@ -9,7 +9,9 @@
 //! edition, with `--edition`, `--check` when asked, and the arguments
 //! after `--`. The exit status is rustfmt's.
 //!
-//! Nothing is compiled, resolved or downloaded.
+//! Nothing is compiled, resolved or downloaded, but rustfmt itself when
+//! the toolchain has none and `ship` can add it (see
+//! [`crate::toolchain`]).
 //!
 //! # What differs from cargo-fmt
 //!
@@ -28,25 +30,13 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
-/// The toolchain's rustfmt, or why there is none.
-fn rustfmt(selected: &toolchain::Selected) -> Result<PathBuf, Failure> {
-    let name = format!("rustfmt{}", std::env::consts::EXE_SUFFIX);
-    let path = selected.rustc.with_file_name(name);
-    if path.is_file() {
-        return Ok(path);
-    }
-    Err(Failure::new(missing_component(
-        selected, "rustfmt", "rustfmt",
-    )))
-}
-
 /// The message for a tool the toolchain lacks: the component it comes
 /// with and how to get it.
 pub fn missing_component(selected: &toolchain::Selected, tool: &str, component: &str) -> String {
     format!(
         "the toolchain `{}` has no `{tool}`: its `{component}` component is not installed\n\
-         help: install it with `rustup component add {component}`; the toolchains ship installs \
-         itself have it unless `[ship] toolchain-profile` is `minimal`",
+         help: install it with `ship component add {component}` or `rustup component add \
+         {component}`",
         selected.name
     )
 }
@@ -81,7 +71,8 @@ pub fn fmt(session: &mut Session, args: &FmtArgs) -> Outcome {
     for warning in &selected.warnings {
         session.shell.warning(warning);
     }
-    let rustfmt = rustfmt(&selected)?;
+    // The toolchain's rustfmt, added to it when it has none.
+    let rustfmt = toolchain::provide_component(&session.ctx, &selected, "rustfmt", "rustfmt")?;
     let run = |cmd: &mut Command| {
         selected.apply_env(cmd);
         cmd.status()

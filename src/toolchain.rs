@@ -65,6 +65,16 @@
 //! to it, and a target of the file without a standard library there is
 //! reported in [`Selected::warnings`].
 //!
+//! # A component that is not installed
+//!
+//! A command that needs something the selected toolchain lacks has it
+//! added ([`provide_component`], [`provide_target`]): `clippy` for `ship
+//! clippy`, `rustfmt` for `ship fmt`, the standard library of the target
+//! for `--target <triple>`. That takes a toolchain `ship` can change (one
+//! in `$RUSTUP_HOME/toolchains` that was installed from a channel, by
+//! rustup or by `ship`) and `[ship] auto-install`; otherwise the command
+//! fails, saying what is missing and how to get it.
+//!
 //! # How a toolchain is run
 //!
 //! The compiler returned is always a real one, `<toolchain>/bin/rustc`,
@@ -433,6 +443,153 @@ pub fn select(ctx: &Ctx) -> Result<Selected, String> {
         crate::install::install_with(&options, want.spec, want.host, want.rustup_home)
     };
     select_with(&env, ctx.toolchain.as_deref(), &mut install)
+}
+
+/// The names of the installed toolchains, sorted.
+pub fn installed() -> Vec<String> {
+    Env {
+        rustup_home: rustup_home(),
+        ..Env::default()
+    }
+    .installed()
+}
+
+/// The installed toolchain `spec` names, as after `+`.
+pub fn find_installed(spec: &str) -> Option<String> {
+    let installed = installed();
+    resolve(spec, &installed, &host_triples(host_triple())).map(str::to_string)
+}
+
+/// The directory name rustup gives the toolchain `spec`: `1.95` is
+/// `1.95-<host>`; a name that has a triple, or that is not a channel's
+/// (a custom toolchain), is itself.
+pub fn full_name(spec: &str) -> String {
+    match parse_name(spec) {
+        Some(name) if name.triple.is_empty() => format!("{spec}-{}", host_triple()),
+        _ => spec.to_string(),
+    }
+}
+
+/// rustup's default toolchain, if one is set.
+pub fn default_name() -> Option<String> {
+    let env = Env {
+        rustup_home: rustup_home(),
+        ..Env::default()
+    };
+    let settings = env.settings()?;
+    let name = settings.get("default_toolchain")?.as_str()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The toolchain a build here would use, when it is installed: nothing is
+/// installed to answer.
+pub fn active(ctx: &Ctx) -> Option<Selected> {
+    let env = Env::from_process(ctx);
+    let mut refuse = |_: &Install<'_>| Err(String::new());
+    select_with(&env, ctx.toolchain.as_deref(), &mut refuse).ok()
+}
+
+/// The toolchain of `selected` as one `ship` can change, or why it cannot.
+fn managed(selected: &Selected) -> Result<crate::install::component::Managed, String> {
+    let home = rustup_home().ok_or("there is no rustup home")?;
+    let inside = selected
+        .dir
+        .as_deref()
+        .is_some_and(|dir| dir.parent() == Some(home.join("toolchains").as_path()));
+    if !inside {
+        return Err(format!(
+            "`{}` is not a toolchain of {}",
+            selected.name,
+            home.join("toolchains").display()
+        ));
+    }
+    crate::install::component::Managed::open(&home, &selected.name)
+}
+
+/// Adds the component `name` (for `target`, the host when `None`) to the
+/// selected toolchain. `what` says what is missing, for the error.
+fn provide(
+    ctx: &Ctx,
+    selected: &Selected,
+    what: &str,
+    name: &str,
+    target: Option<&str>,
+    help: &str,
+) -> Result<(), String> {
+    let add = || -> Result<(), String> {
+        let toolchain = managed(selected)?;
+        let package = toolchain.package(name, target)?;
+        let options = crate::install::Options::from_config(&ctx.cfg)?;
+        if !options.auto_install {
+            return Err(
+                "ship is told not to install anything (`[ship] auto-install`, SHIP_AUTO_INSTALL)"
+                    .to_string(),
+            );
+        }
+        crate::install::component::add(&options, &toolchain, &[package], true).map(|_| ())
+    };
+    add().map_err(|why| {
+        format!(
+            "the toolchain `{}` has no {what}, and ship could not add it: {why}
+help: {help}",
+            selected.name
+        )
+    })
+}
+
+/// Makes sure the selected toolchain has the program `tool` of the
+/// component `component` (`clippy-driver` of `clippy`), installing the
+/// component when it can be; the path of the program.
+pub fn provide_component(
+    ctx: &Ctx,
+    selected: &Selected,
+    tool: &str,
+    component: &str,
+) -> Result<PathBuf, String> {
+    let path = selected.rustc.with_file_name(format!("{tool}{EXE_SUFFIX}"));
+    if path.is_file() {
+        return Ok(path);
+    }
+    let what = format!("`{tool}` (its `{component}` component is not installed)");
+    let help = format!(
+        "install it with `ship component add {component}` or `rustup component add {component}`"
+    );
+    provide(ctx, selected, &what, component, None, &help)?;
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "the component `{component}` of the toolchain `{}` has no `{tool}`",
+            selected.name
+        ))
+    }
+}
+
+/// Makes sure the selected toolchain has the standard library for
+/// `target`, installing it when it can be. A target given as a file, and
+/// a compiler whose libraries are not where a toolchain keeps them, are
+/// left to the compiler.
+pub fn provide_target(ctx: &Ctx, selected: &Selected, target: &str) -> Result<(), String> {
+    if target.ends_with(".json") {
+        return Ok(());
+    }
+    let sysroot = match &selected.dir {
+        Some(dir) => dir.clone(),
+        None => match selected.rustc.parent().and_then(Path::parent) {
+            Some(dir) => dir.to_path_buf(),
+            None => return Ok(()),
+        },
+    };
+    let rustlib = sysroot.join("lib").join("rustlib");
+    if !rustlib.is_dir() || rustlib.join(target).join("lib").is_dir() {
+        return Ok(());
+    }
+    let what = format!("standard library for the target `{target}`");
+    let help = format!(
+        "install it with `ship target add {target}` or `rustup target add {target}`; `ship \
+         target list` shows the targets of the toolchain"
+    );
+    provide(ctx, selected, &what, "rust-std", Some(target), &help)
 }
 
 /// A toolchain to install: what [`select_with`] asks of its installer, which

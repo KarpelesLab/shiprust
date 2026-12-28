@@ -8,6 +8,10 @@
 //! - `doc` is [`doc`], which builds through [`compile`] too;
 //! - `clean`, `update` and `fmt` are [`clean`], [`update`] and [`fmt`];
 //! - `gc` is [`crate::gc`]'s;
+//! - `install` and `uninstall` are [`install`], `new` and `init` are
+//!   [`new`], and `toolchain`, `component` and `target` are [`toolchains`],
+//!   which also gives a build the component or the standard library its
+//!   toolchain lacks;
 //! - `--version`, `--list`, `help` and `--explain` are answered here;
 //! - a cargo command `ship` does not have yet is refused by name.
 //!
@@ -25,15 +29,20 @@ mod clippy;
 mod compile;
 mod doc;
 mod fmt;
+mod install;
+mod new;
 mod profile;
 mod report;
 mod run;
 mod select;
 mod spec;
 mod test;
+// (`toolchain` is the crate's, used here.)
+#[path = "toolchain.rs"]
+mod toolchains;
 mod update;
 
-use crate::cli::{self, Cli, Command, Global};
+use crate::cli::{self, Cli, Command, Global, ToolCommand};
 use crate::config::Config;
 use crate::ui::{Shell, Verbosity};
 use crate::{Ctx, gc, toolchain};
@@ -111,7 +120,10 @@ pub fn main(args: &[OsString]) -> ExitCode {
             return ExitCode::from(101);
         }
     };
+    // What the toolchain lacks for this command, installed first.
+    let provided = toolchains::provide(&mut session, &command);
     let result = match command {
+        _ if provided.is_err() => provided.map(|()| ExitCode::SUCCESS),
         Command::Build(args) => compile::build_command(&mut session, &args, false),
         Command::Check(args) => compile::build_command(&mut session, &args, true),
         Command::Run(args) => run::run(&mut session, &args),
@@ -123,6 +135,13 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Doc(args) => doc::doc(&mut session, &args),
         Command::Fmt(args) => fmt::fmt(&mut session, &args),
         Command::Gc(args) => gc::main(&session.ctx, &args).map_err(Failure::from),
+        Command::Tool(ToolCommand::Install(args)) => install::install(&mut session, &args),
+        Command::Tool(ToolCommand::Uninstall(args)) => install::uninstall(&mut session, &args),
+        Command::Tool(ToolCommand::New(args)) => new::new(&mut session, &args, false),
+        Command::Tool(ToolCommand::Init(args)) => new::new(&mut session, &args, true),
+        Command::Tool(ToolCommand::Toolchain(args)) => toolchains::toolchain(&mut session, &args),
+        Command::Tool(ToolCommand::Component(args)) => toolchains::component(&mut session, &args),
+        Command::Tool(ToolCommand::Target(args)) => toolchains::target(&mut session, &args),
         Command::Unsupported(name) => {
             // Not an `error:` line: the command is right, `ship` is behind.
             session

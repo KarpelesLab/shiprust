@@ -37,6 +37,10 @@
 //!   not supported: a name that is not a command is "no such command",
 //!   whatever is on `PATH`.
 
+mod tools;
+
+pub use tools::{Action, InstallArgs, NewArgs, RustupArgs, Tool, ToolCommand, UninstallArgs};
+
 use crate::rustc::color::ColorChoice;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -113,6 +117,9 @@ pub enum Command {
     Update(UpdateArgs),
     /// `ship gc`, with everything after `gc` untouched: it parses its own.
     Gc(Vec<OsString>),
+    /// `ship install`, `uninstall`, `new`, `init`, `toolchain`, `component`
+    /// and `target`.
+    Tool(ToolCommand),
     /// A cargo command `ship` does not have yet, by its name (`doc` for
     /// `d`); its arguments were not looked at. To be answered with
     /// ``ship: `doc` is not supported yet``.
@@ -198,6 +205,8 @@ pub enum HelpTopic {
     Command(Subcommand),
     /// `ship gc`, which writes its own help (`ship gc --help`).
     Gc,
+    /// One of the commands that do not build a workspace.
+    Tool(Tool),
 }
 
 /// `-j`/`--jobs`.
@@ -670,6 +679,7 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                 info => match info.kind {
                     CommandKind::Build(sub) => Command::Help(HelpTopic::Command(sub)),
                     CommandKind::Gc => Command::Help(HelpTopic::Gc),
+                    CommandKind::Tool(tool) => Command::Help(HelpTopic::Tool(tool)),
                     _ => Command::Help(HelpTopic::Ship),
                 },
             },
@@ -678,6 +688,7 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
             verbose: global.verbose > 0,
         },
         CommandKind::Gc => Command::Gc(rest.to_vec()),
+        CommandKind::Tool(tool) => return tools::parse(tool, rest, global, unstable, cli),
         CommandKind::NotYet => {
             let info = find_command(name)?;
             Command::Unsupported(info.name.to_string())
@@ -818,6 +829,8 @@ enum CommandKind {
     Build(Subcommand),
     /// `ship`'s own `gc`.
     Gc,
+    /// A command that does not build a workspace.
+    Tool(Tool),
     /// `help`.
     Help,
     /// `version`.
@@ -855,6 +868,7 @@ const COMMANDS: &[CommandInfo] = {
     use CommandKind::{Build, Gc, Help, NotYet, Version};
     // `doc` is with the commands that work, after `clippy`.
     use Subcommand as S;
+    use CommandKind::Tool as T;
     &[
         command("build", Some("b"), Build(S::Build), "Compile a local package and all of its dependencies"),
         command("check", Some("c"), Build(S::Check), "Check a local package and all of its dependencies for errors"),
@@ -867,6 +881,13 @@ const COMMANDS: &[CommandInfo] = {
         command("fmt", None, Build(S::Fmt), "Formats all bin and lib files of the current crate using rustfmt"),
         command("update", None, Build(S::Update), "Update dependencies as recorded in the local lock file"),
         command("gc", None, Gc, "Remove old build artifacts"),
+        command("install", None, T(Tool::Install), "Install a Rust binary"),
+        command("uninstall", None, T(Tool::Uninstall), "Remove a Rust binary"),
+        command("new", None, T(Tool::New), "Create a new package"),
+        command("init", None, T(Tool::Init), "Create a new package in an existing directory"),
+        command("toolchain", None, T(Tool::Toolchain), "List, install or uninstall Rust toolchains"),
+        command("component", None, T(Tool::Component), "List, add or remove the components of a toolchain"),
+        command("target", None, T(Tool::Target), "List, add or remove the standard libraries of a toolchain"),
         command("help", None, Help, "Displays help for a ship command"),
         command("version", None, Version, "Show version information"),
         command("add", None, NotYet, "Add dependencies to a Cargo.toml manifest file"),
@@ -875,14 +896,11 @@ const COMMANDS: &[CommandInfo] = {
         command("fix", None, NotYet, "Automatically fix lint warnings reported by rustc"),
         command("generate-lockfile", None, NotYet, "Generate the lockfile for a package"),
         command("info", None, NotYet, "Display information about a package"),
-        command("init", None, NotYet, "Create a new package in an existing directory"),
-        command("install", None, NotYet, "Install a Rust binary"),
         command("locate-project", None, NotYet, "Print the location of a Cargo.toml file"),
         command("login", None, NotYet, "Log in to a registry"),
         command("logout", None, NotYet, "Remove an API token from the registry locally"),
         command("metadata", None, NotYet, "Output the resolved dependencies of a package"),
         command("miri", None, NotYet, "Run a package under the Miri interpreter"),
-        command("new", None, NotYet, "Create a new package"),
         command("owner", None, NotYet, "Manage the owners of a crate on the registry"),
         command("package", None, NotYet, "Assemble the local package into a tarball"),
         command("pkgid", None, NotYet, "Print a fully qualified package specification"),
@@ -894,7 +912,6 @@ const COMMANDS: &[CommandInfo] = {
         command("rustdoc", None, NotYet, "Build a package's documentation, using specified custom flags"),
         command("search", None, NotYet, "Search packages in the registry"),
         command("tree", None, NotYet, "Display a tree visualization of a dependency graph"),
-        command("uninstall", None, NotYet, "Remove a Rust binary"),
         command("vendor", None, NotYet, "Vendor all dependencies for a project locally"),
         command("verify-project", None, NotYet, "Check correctness of crate manifest"),
         command("yank", None, NotYet, "Remove a pushed crate from the index"),
@@ -1022,6 +1039,23 @@ enum Id {
     FmtCheck,
     FmtAll,
     FmtVersion,
+    Git,
+    Branch,
+    Tag,
+    Rev,
+    Path,
+    Root,
+    Force,
+    NoTrack,
+    Debug,
+    Registry,
+    Index,
+    Vcs,
+    Edition,
+    Name,
+    Toolchain,
+    Installed,
+    Component,
 }
 
 /// What follows an option.
@@ -2481,6 +2515,7 @@ pub fn help(topic: HelpTopic) -> String {
         HelpTopic::Gc => {
             "Remove old build artifacts\n\nRun `ship gc --help` for its options.\n".to_string()
         }
+        HelpTopic::Tool(tool) => tools::help(tool),
     }
 }
 
@@ -2516,7 +2551,7 @@ fn ship_help() -> String {
         match info.kind {
             CommandKind::NotYet => not_yet.push(info.name),
             CommandKind::Help | CommandKind::Version => {}
-            CommandKind::Build(_) | CommandKind::Gc => {
+            CommandKind::Build(_) | CommandKind::Gc | CommandKind::Tool(_) => {
                 let names = match info.alias {
                     Some(alias) => format!("{}, {alias}", info.name),
                     None => info.name.to_string(),
@@ -3509,12 +3544,9 @@ mod tests {
             ("fix", "fix"),
             ("rm", "remove"),
             ("add", "add"),
-            ("install", "install"),
             ("publish", "publish"),
             ("tree", "tree"),
             ("metadata", "metadata"),
-            ("new", "new"),
-            ("init", "init"),
             ("rm", "remove"),
         ] {
             assert_eq!(
@@ -3810,7 +3842,7 @@ Manifest Options:
     fn help_of_ship() {
         let text = help(HelpTopic::Ship);
         assert!(text.starts_with(
-            "A replacement for cargo, with improvements\n\nUsage: ship [+toolchain] [OPTIONS] [COMMAND]\n\nOptions:\n  -V, --version                  Print version info and exit\n      --list                     List commands\n      --explain <CODE>           Provide a detailed explanation of a rustc error message\n  -v, --verbose...               Use verbose output (-vv very verbose/build.rs output)\n  -q, --quiet                    Do not print ship log messages\n      --color <WHEN>             Coloring [possible values: auto, always, never]\n  -C <DIRECTORY>                 Change to DIRECTORY before doing anything\n      --locked                   Assert that `Cargo.lock` will remain unchanged\n      --offline                  Run without accessing the network\n      --frozen                   Equivalent to specifying both --locked and --offline\n      --config <KEY=VALUE|PATH>  Override a configuration value\n  -Z <FLAG>                      Unstable flags of cargo: ship has none and refuses them\n  -h, --help                     Print help\n\nCommands:\n    build, b    Compile a local package and all of its dependencies\n    check, c    Check a local package and all of its dependencies for errors\n    run, r      Run a binary or example of the local package\n    test, t     Execute all unit and integration tests and build examples of a local package\n    bench       Execute all benchmarks of a local package\n    clean       Remove artifacts that ship has generated in the past\n    clippy      Checks a package to catch common mistakes and improve your Rust code\n    doc, d      Build a package's documentation\n    fmt         Formats all bin and lib files of the current crate using rustfmt\n    update      Update dependencies as recorded in the local lock file\n    gc          Remove old build artifacts\n\nNot supported yet:\n    add, config, fetch, fix, generate-lockfile, info, init, install, locate-project, login, logout,\n    metadata,"
+            "A replacement for cargo, with improvements\n\nUsage: ship [+toolchain] [OPTIONS] [COMMAND]\n\nOptions:\n  -V, --version                  Print version info and exit\n      --list                     List commands\n      --explain <CODE>           Provide a detailed explanation of a rustc error message\n  -v, --verbose...               Use verbose output (-vv very verbose/build.rs output)\n  -q, --quiet                    Do not print ship log messages\n      --color <WHEN>             Coloring [possible values: auto, always, never]\n  -C <DIRECTORY>                 Change to DIRECTORY before doing anything\n      --locked                   Assert that `Cargo.lock` will remain unchanged\n      --offline                  Run without accessing the network\n      --frozen                   Equivalent to specifying both --locked and --offline\n      --config <KEY=VALUE|PATH>  Override a configuration value\n  -Z <FLAG>                      Unstable flags of cargo: ship has none and refuses them\n  -h, --help                     Print help\n\nCommands:\n    build, b    Compile a local package and all of its dependencies\n    check, c    Check a local package and all of its dependencies for errors\n    run, r      Run a binary or example of the local package\n    test, t     Execute all unit and integration tests and build examples of a local package\n    bench       Execute all benchmarks of a local package\n    clean       Remove artifacts that ship has generated in the past\n    clippy      Checks a package to catch common mistakes and improve your Rust code\n    doc, d      Build a package's documentation\n    fmt         Formats all bin and lib files of the current crate using rustfmt\n    update      Update dependencies as recorded in the local lock file\n    gc          Remove old build artifacts\n    install     Install a Rust binary\n    uninstall   Remove a Rust binary\n    new         Create a new package\n    init        Create a new package in an existing directory\n    toolchain   List, install or uninstall Rust toolchains\n    component   List, add or remove the components of a toolchain\n    target      List, add or remove the standard libraries of a toolchain\n\nNot supported yet:\n    add, config, fetch, fix, generate-lockfile, info, locate-project, login, logout,"
         ), "{text}");
         assert!(text.ends_with(
             "\nSee 'ship help <command>' for more information on a specific command.\n"
