@@ -21,8 +21,10 @@
 //!   dependencies;
 //! - a crate that does not compile is left alone, unless `--broken-code`;
 //! - a crate that compiled before its fixes and no longer does afterwards
-//!   gets its files back as they were, with cargo's warning and the
-//!   compiler's errors, unless `--broken-code`;
+//!   gets its files back as they were, with cargo's message (`errors
+//!   present after applying fixes to crate ...`) and the diagnostics of
+//!   before the fixes; the command still succeeds. With `--broken-code`
+//!   the files stay as fixed;
 //! - nothing is touched when the working directory has uncommitted
 //!   changes, or is in no git repository: `--allow-dirty`,
 //!   `--allow-staged` and `--allow-no-vcs` say otherwise.
@@ -44,6 +46,10 @@
 //!   (cargo renames the keys the 2024 edition no longer reads, such as
 //!   `dev_dependencies`): the selected packages must all be on the same
 //!   edition.
+//! - With `--broken-code`, fixes that break a crate are kept and the last
+//!   check shows the errors of the files as they now are, and fails;
+//!   cargo keeps them too, but shows the diagnostics of before the fixes
+//!   and succeeds.
 //! - Only git is looked for as version control.
 
 use super::compile::{self, Capture, Lower, Prepared};
@@ -424,35 +430,54 @@ fn edition_args(
     Ok(args)
 }
 
-/// Says that the fixes of a crate were taken back, as cargo does.
-fn report_failure(session: &mut Session, name: &str, files: &[String], errors: &[String]) {
+/// The files a rendered diagnostic points at: its ` --> file:line:column`
+/// lines.
+fn pointed_at(rendered: &str) -> Vec<String> {
+    crate::rustc::diag::strip_ansi(rendered)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("--> "))
+        .filter_map(|place| {
+            let mut parts = place.rsplitn(3, ':');
+            let numbers = [parts.next()?, parts.next()?];
+            let file = parts.next()?;
+            numbers
+                .iter()
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| file.to_string())
+        })
+        .collect()
+}
+
+/// The message of cargo for fixes that broke a crate: `files` are the ones
+/// the compiler's errors are in, `errors` everything the compiler said, as
+/// it rendered it.
+fn failure_text(name: &str, files: &[String], errors: &[String]) -> String {
     let mut text = format!(
-        "failed to automatically apply fixes suggested by rustc to crate `{}`\n\n\
-         after fixes were automatically applied the compiler reported errors within these \
-         files:\n\n",
+        "errors present after applying fixes to crate `{}`\n",
         name.replace('-', "_")
     );
     for file in files {
-        text.push_str(&format!("  * {file}\n"));
+        text.push_str(&format!(" --> {file}\n"));
     }
-    text.push_str(
-        "\nThis likely indicates a bug in either rustc or ship itself,\n\
-         and we would appreciate a bug report! You're likely to see\n\
-         a number of compiler warnings after this message which ship\n\
-         attempted to fix but failed. If you could open an issue at\n\
-         https://github.com/rust-lang/rust/issues\n\
-         quoting the full output of this command we'd be very appreciative!\n\
-         Note that you may be able to make some more progress in the near-term\n\
-         fixing code with the `--broken-code` flag\n\n\
-         The following errors were reported:",
+    // One cause, its lines below one another (also the empty ones, as
+    // cargo's renderer leaves them).
+    let cause = errors.join("\n");
+    let cause = cause.trim_end().replace('\n', "\n           ");
+    text.push_str(&format!("  = cause: {cause}"));
+    text
+}
+
+/// Says that the fixes of a crate broke it, as cargo does.
+fn report_failure(session: &mut Session, name: &str, files: &[String], errors: &[String]) {
+    session.shell.error(failure_text(name, files, errors));
+    session.shell.help(
+        "to report this as a bug, open an issue at https://github.com/rust-lang/rust/issues, \
+         quoting the full output of this command",
     );
-    session.shell.warning(text);
-    for error in errors {
-        session.shell.diagnostics(error);
-    }
     session
         .shell
-        .diagnostics("Original diagnostics will follow.\n\n");
+        .help("to possibly apply more fixes, pass in the `--broken-code` flag");
+    session.shell.note("original diagnostics will follow:");
 }
 
 /// `ship fix`.
@@ -531,12 +556,35 @@ pub fn run(
                         })?;
                     }
                 }
-                let errors: Vec<String> = found
+                // Everything the compiler said of the crate, and the files
+                // it points at: what cargo takes from the compiler's output.
+                let said: Vec<&Diagnostic> = found
                     .iter()
-                    .filter(|message| message.of == *of && message.diagnostic.is_error())
-                    .map(|message| message.diagnostic.text(color))
+                    .filter(|message| message.of == *of)
+                    .map(|message| &message.diagnostic)
                     .collect();
-                report_failure(session, &of.1, &files, &errors);
+                let mut errors: Vec<String> = said.iter().map(|d| d.text(color)).collect();
+                // The compiler's own count, which a build leaves out of
+                // its messages, goes where the compiler puts it: before
+                // its closing notes.
+                let count = |n: usize, noun: &str| crate::ui::plural(n, noun);
+                let failed = said.iter().filter(|d| d.is_error()).count();
+                let warned = said.iter().filter(|d| d.is_warning()).count();
+                let mut summary =
+                    format!("error: aborting due to {}", count(failed, "previous error"));
+                if warned > 0 {
+                    summary.push_str(&format!("; {} emitted", count(warned, "warning")));
+                }
+                summary.push_str("\n\n");
+                let at = said
+                    .iter()
+                    .position(|d| d.level == "failure-note")
+                    .unwrap_or(errors.len());
+                errors.insert(at, summary);
+                let places: BTreeSet<String> =
+                    errors.iter().flat_map(|text| pointed_at(text)).collect();
+                let places: Vec<String> = places.into_iter().collect();
+                report_failure(session, &of.1, &places, &errors);
                 given_up.insert(of.clone());
                 reverted = true;
             }

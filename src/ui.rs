@@ -384,6 +384,14 @@ impl Shell {
         }
     }
 
+    /// `help: message`, the word in bold cyan, as cargo writes the advice
+    /// below an error or a warning. Not when quiet.
+    pub fn help(&mut self, message: impl Display) {
+        if self.verbosity != Verbosity::Quiet {
+            self.labelled("help", CYAN, &message);
+        }
+    }
+
     /// `info: message`, the word in bold, as rustup says what it does. Not
     /// when quiet.
     pub fn info(&mut self, message: impl Display) {

@@ -309,6 +309,90 @@ fn fix_applies_suggestions() {
     );
 }
 
+/// A stand-in compiler: the real one (`REAL_RUSTC`), which also says,
+/// while `src/lib.rs` is the one line `pub fn marker() {}`, that the
+/// function is to get a body that does not compile, as a fix to apply
+/// without looking.
+const LYING_COMPILER: &str = r##"
+use std::process::{Command, exit};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let json = args.iter().any(|a| a.starts_with("--error-format=json"));
+    let ours = args.windows(2).any(|w| w[0] == "--crate-name" && w[1] == "p");
+    let text = std::fs::read_to_string("src/lib.rs").unwrap_or_default();
+    if json && ours && text.trim_end() == "pub fn marker() {}" {
+        eprintln!("{}", r#"{"$message_type":"diagnostic","message":"fake lint","code":{"code":"fake","explanation":null},"level":"warning","spans":[],"children":[{"message":"break it","code":null,"level":"help","spans":[{"file_name":"src/lib.rs","byte_start":17,"byte_end":17,"line_start":1,"line_end":1,"column_start":18,"column_end":18,"is_primary":true,"text":[],"label":null,"suggested_replacement":" let x: u32 = \"\"; ","suggestion_applicability":"MachineApplicable","expansion":null}],"children":[],"rendered":null}],"rendered":"warning: fake lint\n\n"}"#);
+    }
+    let status = Command::new(std::env::var_os("REAL_RUSTC").unwrap())
+        .args(&args)
+        .status()
+        .unwrap();
+    exit(status.code().unwrap_or(1));
+}
+"##;
+
+/// A fix that breaks the crate is taken back, with cargo's message, and
+/// the command succeeds as `cargo fix` 1.101 does; `--broken-code` keeps
+/// it.
+#[test]
+fn fix_takes_back_what_breaks() {
+    let sandbox = Sandbox::new("fixbroken");
+    sandbox.write("liar.rs", LYING_COMPILER);
+    let liar = sandbox.path(&format!("liar{}", std::env::consts::EXE_SUFFIX));
+    let built = std::process::Command::new(common::rustc())
+        .arg(sandbox.path("liar.rs"))
+        .arg("-o")
+        .arg(&liar)
+        .current_dir(&sandbox.0)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    sandbox.package("p", "p", "");
+    let before = "pub fn marker() {}\n";
+    sandbox.write("p/src/lib.rs", before);
+    let fix = |args: &[&str]| {
+        let mut cmd = sandbox.ship("p", args);
+        cmd.env("SHIP_RUSTC", &liar)
+            .env("REAL_RUSTC", common::rustc());
+        cmd
+    };
+
+    let said = ok(&mut fix(&["fix", "--allow-no-vcs"]));
+    assert_eq!(
+        std::fs::read_to_string(sandbox.path("p/src/lib.rs")).unwrap(),
+        before
+    );
+    let sep = std::path::MAIN_SEPARATOR;
+    for needle in [
+        format!(
+            "error: errors present after applying fixes to crate `p`\n --> src{sep}lib.rs\n  \
+             = cause: error[E0308]: mismatched types\n            --> src{sep}lib.rs:1:32\n"
+        ),
+        "\n           error: aborting due to 1 previous error\n".to_string(),
+        "\nhelp: to report this as a bug, open an issue at \
+         https://github.com/rust-lang/rust/issues, quoting the full output of this command\n\
+         help: to possibly apply more fixes, pass in the `--broken-code` flag\n\
+         note: original diagnostics will follow:\nwarning: fake lint\n"
+            .to_string(),
+        "warning: `p` (lib) generated 1 warning".to_string(),
+    ] {
+        assert!(said.stderr.contains(&needle), "{needle:?}\n{}", said.stderr);
+    }
+    assert!(!said.stderr.contains("Fixed"), "{}", said.stderr);
+
+    let said = fails(
+        &mut fix(&["fix", "--allow-no-vcs", "--broken-code"]),
+        101,
+        "error[E0308]",
+    );
+    assert!(fixed(&said.stderr, "1 fix"), "{}", said.stderr);
+    assert_eq!(
+        std::fs::read_to_string(sandbox.path("p/src/lib.rs")).unwrap(),
+        "pub fn marker() { let x: u32 = \"\"; }\n"
+    );
+}
+
 /// A git repository at `dir` holding one program, `tiny`, in two commits:
 /// version 0.1.0 (the tag `v1`), then 0.2.0 (the branch `main`). Returns
 /// its `file://` URL and the id of the second commit.
