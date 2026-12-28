@@ -227,18 +227,14 @@ impl Spec {
                 if self.kind.as_deref().is_some_and(|kind| kind != "path") {
                     return false;
                 }
-                let Some(path) = url.strip_prefix("file://") else {
+                if !url.starts_with("file://") {
                     return false;
-                };
-                // `file:///C:/dir` on Windows.
-                let path = if cfg!(windows) {
-                    path.trim_start_matches('/')
-                } else {
-                    path
-                };
-                let same_dir = Path::new(path) == dir
-                    || std::fs::canonicalize(path)
-                        .is_ok_and(|real| std::fs::canonicalize(dir).is_ok_and(|d| d == real));
+                }
+                let same_dir = same_file_url(url, dir, cfg!(windows))
+                    || file_url_path(url, cfg!(windows)).is_some_and(|path| {
+                        std::fs::canonicalize(path)
+                            .is_ok_and(|real| std::fs::canonicalize(dir).is_ok_and(|d| d == real))
+                    });
                 let named = !self.text.contains('#') || self.fragment_is_version();
                 same_dir && (named || self.name.as_deref() == Some(id.name.as_str()))
             }
@@ -284,7 +280,7 @@ impl Spec {
                             format!("{}#{short}", source.without_precise())
                         }
                         (None, false) => match candidate.dir {
-                            Some(dir) => format!("path+file://{}#{short}", dir.display()),
+                            Some(dir) => format!("path+{}#{short}", super::deps::file_url(dir)),
                             None => short,
                         },
                     };
@@ -293,6 +289,36 @@ impl Spec {
                 Err(message)
             }
         }
+    }
+}
+
+/// Whether the `file://` URL `url` is the one of the directory `dir`, as
+/// [`super::deps::file_url`] writes it (`file:///C:/dir` on Windows, where
+/// neither the case of the drive letter nor of the rest counts).
+fn same_file_url(url: &str, dir: &Path, windows: bool) -> bool {
+    let own = super::deps::file_url(dir);
+    let (a, b) = (url.trim_end_matches('/'), own.trim_end_matches('/'));
+    if windows {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// The path a `file://` URL names, when it holds nothing encoded:
+/// `file:///C:/dir` is `C:/dir` on Windows, `file:///dir` is `/dir`.
+fn file_url_path(url: &str, windows: bool) -> Option<&str> {
+    let path = url.strip_prefix("file://")?;
+    if path.contains('%') {
+        return None;
+    }
+    let drive = |text: &str| {
+        let bytes = text.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    match path.strip_prefix('/') {
+        Some(rest) if windows && drive(rest) => Some(rest),
+        _ => Some(path),
     }
 }
 
@@ -332,6 +358,13 @@ mod tests {
     use super::*;
     use crate::lock::SourceId;
 
+    /// Where the local package of the fixture is: an absolute path of the
+    /// platform.
+    #[cfg(windows)]
+    const APP_DIR: &str = r"C:\work\app";
+    #[cfg(not(windows))]
+    const APP_DIR: &str = "/work/app";
+
     fn id(name: &str, version: &str, source: Option<SourceId>) -> PackageId {
         PackageId::new(name, version.parse().unwrap(), source)
     }
@@ -355,7 +388,7 @@ mod tests {
 
     fn found(text: &str) -> Result<String, String> {
         let ids = graph();
-        let dir = Path::new("/work/app");
+        let dir = Path::new(APP_DIR);
         let candidates: Vec<Candidate<'_>> = ids
             .iter()
             .map(|id| Candidate {
@@ -389,12 +422,13 @@ mod tests {
         );
         assert!(found(&format!("sparse+{io}#itoa")).is_err());
         assert!(found(&format!("git+{io}#itoa")).is_err());
-        assert_eq!(found("file:///work/app").unwrap(), "app@0.1.0");
+        let app = super::super::deps::file_url(Path::new(APP_DIR));
+        assert_eq!(found(&app).unwrap(), "app@0.1.0");
         assert_eq!(
-            found("path+file:///work/app#app@0.1.0").unwrap(),
+            found(&format!("path+{app}#app@0.1.0")).unwrap(),
             "app@0.1.0"
         );
-        assert_eq!(found("path+file:///work/app#0.1.0").unwrap(), "app@0.1.0");
+        assert_eq!(found(&format!("path+{app}#0.1.0")).unwrap(), "app@0.1.0");
         assert!(found("path+file:///work/other#app").is_err());
         assert_eq!(
             found("https://example.com/org/repo#gitdep").unwrap(),
@@ -412,6 +446,39 @@ mod tests {
             found("https://example.com/org/repo#0.3.0").unwrap(),
             "gitdep@0.3.0"
         );
+    }
+
+    #[test]
+    fn file_urls_of_both_platforms() {
+        // What Windows has: a drive, backslashes, the `\\?\` prefix.
+        for dir in [r"C:\work\app", r"\\?\C:\work\app", "C:/work/app/"] {
+            let dir = Path::new(dir);
+            assert!(same_file_url("file:///C:/work/app", dir, true), "{dir:?}");
+            assert!(same_file_url("file:///c:/Work/app/", dir, true), "{dir:?}");
+            assert!(!same_file_url("file:///C:/work/other", dir, true));
+        }
+        assert!(same_file_url(
+            "file:///work/app",
+            Path::new("/work/app"),
+            false
+        ));
+        assert!(same_file_url(
+            "file:///work/my%20app",
+            Path::new("/work/my app"),
+            false
+        ));
+        assert!(!same_file_url(
+            "file:///Work/app",
+            Path::new("/work/app"),
+            false
+        ));
+        assert_eq!(
+            file_url_path("file:///C:/work/app", true),
+            Some("C:/work/app")
+        );
+        assert_eq!(file_url_path("file:///work/app", true), Some("/work/app"));
+        assert_eq!(file_url_path("file:///C:/work", false), Some("/C:/work"));
+        assert_eq!(file_url_path("file:///work/my%20app", false), None);
     }
 
     #[test]
