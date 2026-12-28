@@ -72,38 +72,37 @@ pub fn shown(id: &PackageId) -> String {
     }
 }
 
-/// The lines saying what became of the packages of `before` in
-/// `resolved`, sorted as cargo has them, and how many packages that did
-/// not change are behind the newest version.
-fn report(
-    before: &[PackageId],
-    resolved: &Resolve,
-    verbose: bool,
-    precise: bool,
-) -> (Vec<Line>, usize) {
-    let after: Vec<&PackageId> = resolved.packages().iter().map(|p| &p.id).collect();
-    let available = |id: &PackageId| match resolved.latest(id) {
+/// ` (available: v1.2.3)` for a package behind the newest version.
+fn available(resolved: &Resolve, id: &PackageId) -> String {
+    match resolved.latest(id) {
         Some(version) => format!(" (available: v{version})"),
         None => String::new(),
-    };
-    let remote = |id: &&PackageId| id.source.is_some();
-    let mut removed: Vec<&PackageId> = before
-        .iter()
-        .filter(remote)
-        .filter(|id| !after.contains(id))
-        .collect();
-    // A local package that is not a member (a path dependency, a patch)
-    // is said to be added, with its directory.
+    }
+}
+
+/// The lines for the packages that came (`added`) and left (`removed`):
+/// one that left and one of the same name and source that came are one
+/// that moved. Members are not said; a local package that is not one (a
+/// path dependency, a patch) is, with its directory.
+fn changes(
+    resolved: &Resolve,
+    added: &[&PackageId],
+    removed: &[&PackageId],
+    precise: bool,
+) -> Vec<Line> {
+    let available = |id: &PackageId| available(resolved, id);
+    let shown = |id: &PackageId| resolved.describe(id);
+    let remote = |id: &&&PackageId| id.source.is_some();
     let local = |id: &&PackageId| {
         resolved
             .get(id)
             .is_some_and(|package| !package.member && package.summary.is_local())
     };
-    let mut added: Vec<&PackageId> = after
+    let mut removed: Vec<&PackageId> = removed.iter().filter(remote).copied().collect();
+    let mut added: Vec<&PackageId> = added
         .iter()
-        .copied()
         .filter(|id| remote(id) || local(id))
-        .filter(|id| !before.contains(id))
+        .copied()
         .collect();
     removed.sort();
     added.sort();
@@ -154,10 +153,7 @@ fn report(
     for id in alone {
         lines.push(Line {
             verb: "Adding",
-            text: match resolved.get(id) {
-                Some(package) if local(&id) => package.summary.describe(),
-                _ => format!("{}{}", shown(id), available(id)),
-            },
+            text: format!("{}{}", shown(id), available(id)),
             key: (id.name.clone(), id.version.clone()),
         });
     }
@@ -168,6 +164,28 @@ fn report(
             key: (id.name.clone(), id.version.clone()),
         });
     }
+    lines.sort_by(|a, b| a.key.cmp(&b.key));
+    lines
+}
+
+/// The lines saying what became of the packages of `before` in
+/// `resolved`, sorted as cargo has them, and how many packages that did
+/// not change are behind the newest version.
+fn report(
+    before: &[PackageId],
+    resolved: &Resolve,
+    verbose: bool,
+    precise: bool,
+) -> (Vec<Line>, usize) {
+    let after: Vec<&PackageId> = resolved.packages().iter().map(|p| &p.id).collect();
+    let available = |id: &PackageId| available(resolved, id);
+    let removed: Vec<&PackageId> = before.iter().filter(|id| !after.contains(id)).collect();
+    let added: Vec<&PackageId> = after
+        .iter()
+        .copied()
+        .filter(|id| !before.contains(id))
+        .collect();
+    let mut lines = changes(resolved, &added, &removed, precise);
     let mut behind = 0;
     for id in after.iter().filter(|id| before.contains(id)) {
         if resolved.latest(id).is_some() {
@@ -208,6 +226,47 @@ pub fn locking(shell: &mut Shell, count: usize) {
             if count == 1 { "" } else { "s" }
         ),
     );
+}
+
+/// Says what a command that brings the lock file up to date on its way
+/// (a build, `ship tree`, `ship add`) changed in it, as cargo does:
+///
+/// - a new lock file (or `anew`, for `ship generate-lockfile`): how many
+///   packages were locked, the workspace's own aside, and each of those
+///   behind the newest version;
+/// - a lock file that changes: the packages that came (`Adding`) or moved
+///   (`Updating`, `Downgrading`). What left is not said.
+pub fn report_sync(shell: &mut Shell, resolved: &Resolve, anew: bool) {
+    if anew || resolved.lock_status() == LockStatus::Created {
+        let others = || resolved.packages().iter().filter(|p| !p.member);
+        let count = others().count();
+        if count > 0 {
+            locking(shell, count);
+        }
+        for package in others() {
+            if resolved.latest(&package.id).is_some() {
+                let behind = available(resolved, &package.id);
+                shell.status(
+                    "Adding",
+                    format_args!("{}{behind}", resolved.describe(&package.id)),
+                );
+            }
+        }
+    } else if resolved.lock_status() == LockStatus::Updated {
+        let (added, removed) = resolved.lock_changes();
+        let added: Vec<&PackageId> = added.iter().collect();
+        let removed: Vec<&PackageId> = removed.iter().collect();
+        let lines: Vec<Line> = changes(resolved, &added, &removed, false)
+            .into_iter()
+            .filter(|line| line.verb != "Removing")
+            .collect();
+        if !lines.is_empty() {
+            locking(shell, lines.len());
+        }
+        for line in &lines {
+            shell.status(line.verb, &line.text);
+        }
+    }
 }
 
 /// `ship update`.
@@ -275,7 +334,6 @@ pub fn update(session: &mut Session, args: &UpdateArgs) -> Outcome {
     let cfg = &session.ctx.cfg;
     let mut options = registry::Options::from_config(cfg).map_err(Failure::new)?;
     options.offline |= session.global.is_offline();
-    let offline = options.offline;
     let registry = Registry::with_options(options);
     let resolve_options = ResolveOptions {
         unlock,
@@ -292,17 +350,12 @@ pub fn update(session: &mut Session, args: &UpdateArgs) -> Outcome {
     let shell = &mut session.shell;
     let shared = std::cell::RefCell::new(&mut *shell);
     let mut sources = super::compile::sources(&registry, &shared);
-    let mut announced = offline;
     let resolved = resolve::resolve(
         &ws,
         previous.as_deref(),
         &mut sources,
         &resolve_options,
-        &mut |_| {
-            if !std::mem::replace(&mut announced, true) {
-                shared.borrow_mut().status("Updating", "crates.io index");
-            }
-        },
+        &mut |_| {},
     )
     .map_err(Failure::new)?;
     drop(sources);

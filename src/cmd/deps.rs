@@ -17,8 +17,8 @@ use crate::lock::PackageId;
 use crate::manifest::{self, Workspace};
 use crate::registry::{self, Registry};
 use crate::resolve::{
-    self, ALL_PLATFORMS, Location, LockStatus, PackageSet, Resolve, ResolveOptions,
-    RustVersionPolicy, TargetCfg, Unlock,
+    self, ALL_PLATFORMS, Location, PackageSet, Resolve, ResolveOptions, RustVersionPolicy,
+    TargetCfg, Unlock,
 };
 use crate::{json, rustc, toolchain};
 use std::cell::RefCell;
@@ -79,7 +79,6 @@ pub fn load(
     let cfg = &session.ctx.cfg;
     let mut options = registry::Options::from_config(cfg).map_err(Failure::new)?;
     options.offline |= session.global.is_offline();
-    let offline = options.offline;
     let registry = Registry::with_options(options);
     let resolve_options = ResolveOptions {
         unlock: if anew {
@@ -110,17 +109,12 @@ pub fn load(
     let shell = &mut session.shell;
     let shared = RefCell::new(&mut *shell);
     let mut sources = super::compile::sources(&registry, &shared);
-    let mut announced = offline;
     let resolved = resolve::resolve(
         &ws,
         previous.as_deref(),
         &mut sources,
         &resolve_options,
-        &mut |_| {
-            if !std::mem::replace(&mut announced, true) {
-                shared.borrow_mut().status("Updating", "crates.io index");
-            }
-        },
+        &mut |_| {},
     )
     .map_err(Failure::new)?;
     drop(sources);
@@ -128,36 +122,7 @@ pub fn load(
         shell.warning(warning);
     }
 
-    // What changed in the lock file, as cargo says it.
-    let listed = |id: &&PackageId| resolved.get(id).is_some_and(|package| !package.member);
-    let shown = |id: &PackageId| match resolved.get(id) {
-        Some(package) if package.summary.is_local() => package.summary.describe(),
-        _ => super::update::shown(id),
-    };
-    if anew || resolved.lock_status() == LockStatus::Created {
-        let count = resolved.packages().iter().filter(|p| !p.member).count();
-        if count > 0 {
-            super::update::locking(shell, count);
-        }
-        // Of a new lock file cargo names what is behind the newest version.
-        for package in resolved.packages() {
-            if let Some(latest) = resolved.latest(&package.id) {
-                shell.status(
-                    "Adding",
-                    format_args!("{} (available: v{latest})", shown(&package.id)),
-                );
-            }
-        }
-    } else if resolved.lock_status() == LockStatus::Updated {
-        let (added, _) = resolved.lock_changes();
-        let count = added.iter().filter(listed).count();
-        if count > 0 {
-            super::update::locking(shell, count);
-        }
-        for id in added.iter().filter(listed) {
-            shell.status("Adding", shown(id));
-        }
-    }
+    super::update::report_sync(shell, &resolved, anew);
     resolved.write_lock().map_err(|e| {
         Failure::new(format!(
             "failed to write {}: {e}",
@@ -237,17 +202,39 @@ pub fn load_packages(
     graph: &Graph,
     ids: &[PackageId],
 ) -> Result<PackageSet, Failure> {
-    let shell = &mut session.shell;
+    fetch_sources(&mut session.shell, &graph.resolved, &graph.registry, ids)
+}
+
+/// Has the code of the packages `ids` of `resolved` on disk and their
+/// manifests read, saying what cargo says: `Downloading crates ...` when
+/// the first bytes arrive, a `Downloaded` line per crate (`Unpacking` for a
+/// local registry), the bar while it lasts and, where there is a bar, the
+/// line that sums it up.
+pub fn fetch_sources(
+    shell: &mut crate::ui::Shell,
+    resolved: &Resolve,
+    registry: &Registry,
+    ids: &[PackageId],
+) -> Result<PackageSet, Failure> {
     let shared = RefCell::new(&mut *shell);
-    let mut sources = super::compile::sources(&graph.registry, &shared);
-    let before = graph.registry.stats();
+    let mut sources = super::compile::sources(registry, &shared);
+    let arrived = std::cell::Cell::new(0usize);
+    sources.on_status(Box::new(|verb, text| {
+        if verb == "Downloaded" {
+            arrived.set(arrived.get() + 1);
+        }
+        shared.borrow_mut().status(verb, text);
+    }));
+    let before = registry.stats();
     let started = Instant::now();
     let mut announced = false;
-    let loaded = resolve::load_packages(&graph.resolved, ids, &mut sources, &mut |progress| {
+    let mut bytes = 0;
+    let loaded = resolve::load_packages(resolved, ids, &mut sources, &mut |progress| {
         let mut shell = shared.borrow_mut();
         if progress.bytes > 0 && !std::mem::replace(&mut announced, true) {
             shell.status("Downloading", "crates ...");
         }
+        bytes = progress.bytes;
         if announced {
             shell.download_progress(progress.done, progress.total, progress.bytes);
         }
@@ -255,14 +242,11 @@ pub fn load_packages(
     drop(sources);
     shell.finish_progress();
     let packages = loaded.map_err(Failure::new)?;
-    let after = graph.registry.stats();
-    let downloaded = after.crate_downloads - before.crate_downloads;
-    if downloaded > 0 {
-        shell.downloaded(
-            usize::try_from(downloaded).unwrap_or(usize::MAX),
-            after.crate_bytes - before.crate_bytes,
-            started.elapsed(),
-        );
+    // As cargo: the sum is for who watched the bar.
+    if arrived.get() > 0 && shell.shows_progress() {
+        // crates.io's own count is of the crate files alone.
+        let crates_io = registry.stats().crate_bytes - before.crate_bytes;
+        shell.downloaded(arrived.get(), bytes.max(crates_io), started.elapsed());
     }
     Ok(packages)
 }

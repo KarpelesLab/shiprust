@@ -203,6 +203,8 @@ pub struct ResolveOptions {
     pub unlock: Unlock,
     /// Whether to find, for every registry package, the newest version
     /// there is ([`Resolve::latest`]): the registry is asked about each.
+    /// Otherwise that is known for the packages the registry was asked
+    /// about anyway: the ones the lock file did not pin.
     pub find_latest: bool,
     /// `--locked`: fail if the lock file is missing or would change.
     pub locked: bool,
@@ -278,6 +280,8 @@ pub struct Resolve {
     removed: Vec<PackageId>,
     latest: HashMap<PackageId, crate::semver::Version>,
     warnings: Vec<String>,
+    /// The registries other than crates.io, as messages name them.
+    registry_labels: HashMap<lock::SourceId, String>,
 }
 
 impl Resolve {
@@ -291,9 +295,47 @@ impl Resolve {
     /// worth telling about, when that is newer than the one in use: the
     /// newest semver-compatible one, else, for a direct dependency of a
     /// member, the newest of all. Known only when the resolution was
-    /// asked for it ([`ResolveOptions::find_latest`]).
+    /// asked for it ([`ResolveOptions::find_latest`]), else only for the
+    /// packages that are new to the lock file.
     pub fn latest(&self, id: &PackageId) -> Option<&crate::semver::Version> {
         self.latest.get(id)
+    }
+
+    /// The package `id` as cargo's status lines name it: `name v1.2.3`,
+    /// then for a local package ` (/its/directory)`, for one from a git
+    /// repository ` (https://host/repo?tag=v1#01234567)`, for one from a
+    /// registry other than crates.io ``(registry `name`)``. `id` may be a
+    /// package of the previous lock file.
+    pub fn describe(&self, id: &PackageId) -> String {
+        if let Some(package) = self.get(id)
+            && package.summary.is_local()
+        {
+            return package.summary.describe();
+        }
+        let plain = format!("{} v{}", id.name, id.version);
+        match &id.source {
+            Some(source) if source.is_git() => {
+                let text = source.to_string();
+                let text = text.strip_prefix("git+").unwrap_or(&text);
+                let place = text.split('#').next().unwrap_or(text);
+                let commit: String = source
+                    .precise
+                    .as_deref()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(8)
+                    .collect();
+                format!("{plain} ({place}#{commit})")
+            }
+            Some(source) if source.url != lock::SourceId::CRATES_IO => {
+                let label = match self.registry_labels.get(source) {
+                    Some(label) => label.clone(),
+                    None => source::registry_label(None, source),
+                };
+                format!("{plain} (registry `{label}`)")
+            }
+            _ => plain,
+        }
     }
 
     /// Every package, sorted by name, version and source.
@@ -535,11 +577,9 @@ pub fn resolve(
         unused.sort_by(|a, b| a.id.cmp(&b.id));
         unused
     };
-    let latest = if options.find_latest {
-        pool.latest(&solution.packages, progress)?
-    } else {
-        HashMap::new()
-    };
+    // Without `find_latest`, what the registries were asked anyway: the
+    // packages that are new to the lock file.
+    let latest = pool.latest(&solution.packages, options.find_latest, progress)?;
     let packages = graph(&mut pool, &solution, &roots)?;
     // As cargo reports it: a newer compatible version for any package, a
     // newer incompatible one only for what a member depends on itself.
@@ -646,7 +686,14 @@ pub fn resolve(
             .iter()
             .position(|p| p.summary.location == Location::Path(member.dir.clone()))
     };
+    let registry_labels: HashMap<lock::SourceId, String> = packages
+        .iter()
+        .filter_map(|package| package.id.source.as_ref())
+        .filter(|source| source.is_registry() && source.url != lock::SourceId::CRATES_IO)
+        .map(|source| (source.clone(), pool.sources().registry_label(source)))
+        .collect();
     Ok(Resolve {
+        registry_labels,
         members: ws.members.iter().filter_map(member_index).collect(),
         default_members: ws
             .default_packages()

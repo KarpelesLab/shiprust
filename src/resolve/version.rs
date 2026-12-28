@@ -355,10 +355,12 @@ impl<'s, 'a> Pool<'s, 'a> {
     /// newest version that is not yanked when it is newer than the one in
     /// use (a pre-release only for a package that is at one): first the
     /// newest that is semver-compatible with the one in use, then the
-    /// newest of all.
+    /// newest of all. With `ask`, the registry is asked about the packages
+    /// it was not asked about yet; without, those are left out.
     pub fn latest(
         &mut self,
         packages: &[Pkg],
+        ask: bool,
         progress: &mut dyn FnMut(Progress<'_>),
     ) -> Result<HashMap<PackageId, (Option<Version>, Version)>, ResolveError> {
         let mut wanted: Vec<(Pkg, Lid)> = Vec::new();
@@ -372,7 +374,7 @@ impl<'s, 'a> Pool<'s, 'a> {
                 continue;
             }
             let lid = self.lid(&summary.location, &summary.id.name);
-            if self.listings[lid as usize].is_none() {
+            if ask && self.listings[lid as usize].is_none() {
                 self.missing
                     .entry((summary.location.clone(), summary.id.name.clone()))
                     .or_insert_with(|| format!("failed to list `{}`", summary.id.name));

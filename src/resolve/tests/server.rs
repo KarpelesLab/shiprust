@@ -409,9 +409,56 @@ fn another_registry_of_the_configuration() {
         cfg: &cfg,
     };
     let needed = resolved.reachable(&members, false, &[linux]);
+    let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let listen = |sources: &mut Sources<'_>| {
+        let said = said.clone();
+        sources.on_status(Box::new(move |verb, text| {
+            said.borrow_mut().push(format!("{verb} {text}"));
+        }));
+    };
     let mut sources = Sources::with_registry(&registry);
+    listen(&mut sources);
     let packages = load_packages(&resolved, &needed, &mut sources, &mut |_| {})
         .unwrap_or_else(|e| panic!("{e}"));
+    drop(sources);
+    // Each crate that arrived is said, with its registry when that is
+    // not crates.io, as cargo names it.
+    let mut lines = said.take();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "Downloaded a v1.0.0",
+            "Downloaded x v1.0.0 (registry `mine`)",
+            "Downloaded z v1.0.0 (registry `mine`)",
+        ]
+    );
+    let id_of = |name: &str| {
+        let mut all = resolved.packages().iter();
+        all.find(|p| p.id.name == name).unwrap().id.clone()
+    };
+    assert_eq!(resolved.describe(&id_of("a")), "a v1.0.0");
+    assert_eq!(resolved.describe(&id_of("x")), "x v1.0.0 (registry `mine`)");
+    assert_eq!(
+        resolved.describe(&id_of("y")),
+        format!("y v1.0.9 ({})", temp.dir("y").display())
+    );
+    // So is each index, once, when it is first asked.
+    let again = Registry::with_options(options(false));
+    let mut sources = Sources::with_registry(&again);
+    listen(&mut sources);
+    resolve(
+        &ws,
+        None,
+        &mut sources,
+        &ResolveOptions::default(),
+        &mut |_| {},
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    drop(sources);
+    let mut lines = said.take();
+    lines.sort();
+    assert_eq!(lines, ["Updating `mine` index", "Updating crates.io index"]);
     let dir_of = |name: &str| {
         let id = &resolved
             .packages()
@@ -550,9 +597,16 @@ fn a_directory_in_place_of_crates_io() {
         cfg: &cfg,
     };
     let needed = resolved.reachable(&members, false, &[linux]);
+    let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let mut sources = Sources::with_registry(&registry);
+    let heard = said.clone();
+    sources.on_status(Box::new(move |verb, text| {
+        heard.borrow_mut().push(format!("{verb} {text}"));
+    }));
     let packages = load_packages(&resolved, &needed, &mut sources, &mut |_| {})
         .unwrap_or_else(|e| panic!("{e}"));
+    // A directory of unpacked packages has nothing to say.
+    assert!(said.borrow().is_empty(), "{:?}", said.borrow());
     let a = &resolved
         .packages()
         .iter()
@@ -609,9 +663,21 @@ fn a_local_registry_in_place_of_crates_io() {
         cfg: &cfg,
     };
     let needed = resolved.reachable(&members, false, &[linux]);
+    let said = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let mut sources = Sources::with_registry(&registry);
+    let heard = said.clone();
+    sources.on_status(Box::new(move |verb, text| {
+        heard.borrow_mut().push(format!("{verb} {text}"));
+    }));
     let packages = load_packages(&resolved, &needed, &mut sources, &mut |_| {})
         .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        *said.borrow(),
+        [format!(
+            "Unpacking a v1.0.0 (registry `{}`)",
+            local.display()
+        )]
+    );
     let a = &resolved
         .packages()
         .iter()

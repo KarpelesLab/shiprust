@@ -48,8 +48,8 @@ use crate::manifest::{self, TargetKind, Workspace};
 use crate::prio::Priority;
 use crate::registry::{self, Registry};
 use crate::resolve::{
-    self, CliFeatures, Context, FeatureRequest, Location, LockStatus, Resolve, ResolveOptions,
-    RustVersion, RustVersionPolicy, Sources, TargetCfg,
+    self, CliFeatures, Context, FeatureRequest, Location, Resolve, ResolveOptions, RustVersion,
+    RustVersionPolicy, Sources, TargetCfg,
 };
 use crate::rustc::flags::{self, Tool};
 use crate::ui::{self, Verbosity};
@@ -57,7 +57,6 @@ use crate::{gc, sched, target, toolchain};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
 use toml::Value;
 
 /// What a command is about, before its targets are chosen.
@@ -323,6 +322,9 @@ pub fn sources<'a>(registry: &'a Registry, shell: &'a RefCell<&mut ui::Shell>) -
             .borrow_mut()
             .status("Updating", format_args!("git repository `{url}`"));
     }));
+    sources.on_status(Box::new(move |verb, text| {
+        shell.borrow_mut().status(verb, text);
+    }));
     sources
 }
 
@@ -488,7 +490,6 @@ fn prepare_from(
 
     let mut options = registry::Options::from_config(cfg).map_err(Failure::new)?;
     options.offline |= session.global.is_offline();
-    let offline = options.offline;
     let registry = Registry::with_options(options);
     let version = &compiler.version;
     let lock_path = ws.root_dir.join("Cargo.lock");
@@ -526,17 +527,12 @@ fn prepare_from(
     };
     let shared = RefCell::new(&mut *shell);
     let mut sources = sources(&registry, &shared);
-    let mut announced = offline;
     let resolved = resolve::resolve(
         &ws,
         previous.as_deref(),
         &mut sources,
         &resolve_options,
-        &mut |_| {
-            if !std::mem::replace(&mut announced, true) {
-                shared.borrow_mut().status("Updating", "crates.io index");
-            }
-        },
+        &mut |_| {},
     )
     .map_err(Failure::new)?;
     drop(sources);
@@ -605,32 +601,7 @@ fn prepare_from(
 
 /// Says what changed in the lock file, as cargo does.
 fn report_lock(shell: &mut ui::Shell, resolved: &Resolve) {
-    let remote = |id: &&PackageId| id.source.is_some();
-    let label = super::update::shown;
-    match resolved.lock_status() {
-        LockStatus::Unchanged => {}
-        LockStatus::Created => {
-            let count = resolved
-                .packages()
-                .iter()
-                .filter(|package| remote(&&package.id))
-                .count();
-            if count > 0 {
-                super::update::locking(shell, count);
-            }
-        }
-        LockStatus::Updated => {
-            // What left the lock file is not said, as in cargo.
-            let (added, _) = resolved.lock_changes();
-            let count = added.iter().filter(remote).count();
-            if count > 0 {
-                super::update::locking(shell, count);
-            }
-            for id in added {
-                shell.status("Adding", label(id));
-            }
-        }
-    }
+    super::update::report_sync(shell, resolved, false);
 }
 
 /// The identifier the build engine knows a package by.
@@ -757,32 +728,7 @@ pub fn build_captured(
     let mut from: Vec<PackageId> = members.clone();
     from.extend(selected.iter().filter(|id| !is_member(id)).cloned());
     let needed = resolved.reachable(&from, dev, &[target, host]);
-    let shared = RefCell::new(&mut *shell);
-    let mut sources = sources(&prepared.registry, &shared);
-    let before = prepared.registry.stats();
-    let started = Instant::now();
-    let mut announced = false;
-    let loaded = resolve::load_packages(resolved, &needed, &mut sources, &mut |progress| {
-        let mut shell = shared.borrow_mut();
-        if progress.bytes > 0 && !std::mem::replace(&mut announced, true) {
-            shell.status("Downloading", "crates ...");
-        }
-        if announced {
-            shell.download_progress(progress.done, progress.total, progress.bytes);
-        }
-    });
-    drop(sources);
-    shell.finish_progress();
-    let packages = loaded.map_err(Failure::new)?;
-    let after = prepared.registry.stats();
-    let downloaded = after.crate_downloads - before.crate_downloads;
-    if downloaded > 0 {
-        shell.downloaded(
-            usize::try_from(downloaded).unwrap_or(usize::MAX),
-            after.crate_bytes - before.crate_bytes,
-            started.elapsed(),
-        );
-    }
+    let packages = super::deps::fetch_sources(shell, resolved, &prepared.registry, &needed)?;
 
     // The features.
     let cli = CliFeatures::parse(&args.features, args.all_features, args.no_default_features)

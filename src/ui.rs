@@ -346,6 +346,12 @@ impl Shell {
         );
     }
 
+    /// Whether a progress bar is drawn: the terminal is one and nothing
+    /// turned the bar off.
+    pub fn shows_progress(&self) -> bool {
+        self.progress
+    }
+
     /// `  Downloaded 12 crates (1.2 MiB) in 0.40s`.
     pub fn downloaded(&mut self, crates: usize, bytes: u64, elapsed: Duration) {
         self.status(

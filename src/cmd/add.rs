@@ -57,9 +57,7 @@ use crate::cli::{AddArgs, RemoveArgs};
 use crate::lock::{GitReference, PackageId, SourceId};
 use crate::manifest::{self, FeatureValue, Package, Workspace};
 use crate::registry::{self, Lookup, Registry};
-use crate::resolve::{
-    self, LockStatus, ResolveOptions, RustVersion, RustVersionPolicy, Summary, Unlock,
-};
+use crate::resolve::{self, ResolveOptions, RustVersion, RustVersionPolicy, Summary, Unlock};
 use crate::semver::{Op, Version, VersionReq};
 use crate::ui::{Shell, Verbosity};
 use crate::{git, rustc, toolchain};
@@ -1616,7 +1614,6 @@ fn relock(
     let cfg = &session.ctx.cfg;
     let mut options = registry::Options::from_config(cfg).map_err(Failure::new)?;
     options.offline |= session.global.is_offline();
-    let offline = options.offline;
     let registry = Registry::with_options(options);
     let resolve_options = ResolveOptions {
         unlock: Unlock::Nothing,
@@ -1628,44 +1625,16 @@ fn relock(
     let shell = &mut session.shell;
     let shared = std::cell::RefCell::new(&mut *shell);
     let mut sources = super::compile::sources(&registry, &shared);
-    let mut announced = offline;
     let resolved = resolve::resolve(
         &ws,
         previous.as_deref(),
         &mut sources,
         &resolve_options,
-        &mut |_| {
-            if !std::mem::replace(&mut announced, true) {
-                shared.borrow_mut().status("Updating", "crates.io index");
-            }
-        },
+        &mut |_| {},
     )
     .map_err(Failure::new)?;
     drop(sources);
-    let remote = |id: &&PackageId| id.source.is_some();
-    match resolved.lock_status() {
-        LockStatus::Unchanged => {}
-        LockStatus::Created => {
-            let count = resolved
-                .packages()
-                .iter()
-                .filter(|p| remote(&&p.id))
-                .count();
-            if count > 0 {
-                super::update::locking(shell, count);
-            }
-        }
-        LockStatus::Updated => {
-            let (added, _) = resolved.lock_changes();
-            let count = added.iter().filter(remote).count();
-            if count > 0 {
-                super::update::locking(shell, count);
-            }
-            for id in added {
-                shell.status("Adding", super::update::shown(id));
-            }
-        }
-    }
+    super::update::report_sync(shell, &resolved, false);
     if !dry_run {
         resolved.write_lock().map_err(|e| {
             Failure::new(format!(

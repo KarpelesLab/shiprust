@@ -15,6 +15,21 @@
 //! The provider of such a source is made the first time it is asked for,
 //! with a cache directory of its own.
 //!
+//! # What is told
+//!
+//! [`Sources::on_status`] is given cargo's status lines as things happen,
+//! each a verb and what follows it, with the registry named as cargo names
+//! it (`crates.io`, the name the configuration gives another registry,
+//! else its URL):
+//!
+//! | when | line |
+//! |---|---|
+//! | the index of a registry is first asked | ``Updating crates.io index``, ``Updating `alt` index`` |
+//! | a crate file arrived and is unpacked | ``Downloaded foo v1.0.0``, ``Downloaded foo v1.0.0 (registry `alt`)`` |
+//! | a crate of a local registry is unpacked | ``Unpacking foo v1.0.0 (registry `/dir`)`` |
+//!
+//! Nothing is told offline, nor for what the cache answers.
+//!
 //! [`Sources`] holds the providers of one resolution, keyed by their
 //! `SourceId` (those of git repositories are made as dependencies name
 //! them, once [`Sources::enable_git`] was called), together with the local
@@ -31,9 +46,42 @@ use crate::lock::SourceKind;
 use crate::lock::{PackageId, SourceId};
 use crate::manifest;
 use crate::registry::{self, CrateRef, Lookup, Progress, Registry};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+
+/// What is given the status lines of a resolution: the verb (`Updating`)
+/// and what follows it. See the module documentation.
+pub type Status<'a> = Box<dyn FnMut(&str, &str) + 'a>;
+
+/// The [`Status`] of a [`Sources`], which its providers share.
+type Told<'a> = Rc<RefCell<Option<Status<'a>>>>;
+
+/// Says a status line, if someone listens.
+fn tell(told: &Told<'_>, verb: &str, text: &str) {
+    if let Some(status) = told.borrow_mut().as_mut() {
+        status(verb, text);
+    }
+}
+
+/// The registry `id` as cargo's messages name it: `crates.io`, the name
+/// the configuration `options` gives it, else its URL as lock files have
+/// it.
+pub(super) fn registry_label(options: Option<&registry::Options>, id: &SourceId) -> String {
+    if id.url == SourceId::CRATES_IO {
+        return "crates.io".to_string();
+    }
+    let named = match id.kind {
+        SourceKind::SparseRegistry => options.and_then(|options| options.registry_name(&id.url)),
+        _ => None,
+    };
+    match named {
+        Some(name) => name.to_string(),
+        None => id.to_string(),
+    }
+}
 
 /// A provider of packages: a registry, or anything else a [`SourceId`] can
 /// name.
@@ -97,6 +145,12 @@ pub struct RegistrySource<'a> {
     id: SourceId,
     /// Where selected summaries are kept; `None` keeps none.
     cache: Option<PathBuf>,
+    /// Who is told that the index is updated and crates are downloaded.
+    told: Told<'a>,
+    /// The registry as messages name it: see [`registry_label`].
+    label: String,
+    /// Whether the update of the index was told.
+    announced: bool,
 }
 
 impl<'a> RegistrySource<'a> {
@@ -106,15 +160,45 @@ impl<'a> RegistrySource<'a> {
             registry: Client::Shared(registry),
             id: SourceId::crates_io(),
             cache: Some(registry.options().root.join("summaries")),
+            told: Told::default(),
+            label: "crates.io".to_string(),
+            announced: false,
         }
     }
 
-    /// The registry `id`, which `registry` reaches.
-    fn other(registry: Registry, id: SourceId) -> RegistrySource<'a> {
+    /// The registry `id`, which `registry` reaches and messages call
+    /// `label`.
+    fn other(registry: Registry, id: SourceId, label: String) -> RegistrySource<'a> {
         RegistrySource {
             cache: Some(registry.options().root.join("summaries")),
             registry: Client::Own(Box::new(registry)),
             id,
+            told: Told::default(),
+            label,
+            announced: false,
+        }
+    }
+
+    /// Has `told` given the status lines of this registry.
+    fn telling(mut self, told: Told<'a>) -> RegistrySource<'a> {
+        self.told = told;
+        self
+    }
+
+    /// `name vX.Y.Z` and where it is from, as cargo's `Downloaded` and
+    /// `Unpacking` lines have it, with the verb.
+    fn arrival(&self, krate: &CrateRef) -> (&'static str, String) {
+        let package = format!("{} v{}", krate.name, krate.version);
+        match &self.registry.get().options().local {
+            Some(dir) => (
+                "Unpacking",
+                format!("{package} (registry `{}`)", dir.display()),
+            ),
+            None if self.id.url == SourceId::CRATES_IO => ("Downloaded", package),
+            None => (
+                "Downloaded",
+                format!("{package} (registry `{}`)", self.label),
+            ),
         }
     }
 
@@ -142,11 +226,24 @@ impl Source for RegistrySource<'_> {
     ) -> Vec<Result<Vec<Summary>, ResolveError>> {
         // A directory is read, not updated: nothing to tell about.
         let mut silent = |_: Progress<'_>| {};
-        let progress: &mut dyn FnMut(Progress<'_>) = match self.registry.get().options().local {
+        let options = self.registry.get().options();
+        let mut announce = !self.announced && !options.offline;
+        let mut loud = |progress_now: Progress<'_>| {
+            if std::mem::replace(&mut announce, false) {
+                let index = match self.label.as_str() {
+                    "crates.io" => "crates.io index".to_string(),
+                    label => format!("`{label}` index"),
+                };
+                tell(&self.told, "Updating", &index);
+            }
+            progress(progress_now);
+        };
+        let progress: &mut dyn FnMut(Progress<'_>) = match options.local {
             Some(_) => &mut silent,
-            None => progress,
+            None => &mut loud,
         };
         let lookups = self.registry.get().query_many(names, progress);
+        self.announced |= !announce;
         lookups
             .into_iter()
             .zip(names)
@@ -214,7 +311,29 @@ impl Source for RegistrySource<'_> {
         let missing: Vec<usize> = (0..crates.len()).filter(|&i| dirs[i].is_none()).collect();
         if !missing.is_empty() {
             let wanted: Vec<CrateRef> = missing.iter().map(|&i| crates[i].clone()).collect();
-            let results = self.registry.get().download_many(&wanted, progress);
+            let registry = self.registry.get();
+            let mut said = vec![false; wanted.len()];
+            let mut arrivals = |now: Progress<'_>| {
+                // An item that finished and is there arrived; one that
+                // failed is in the results.
+                let index = now
+                    .finished
+                    .and_then(|item| wanted.iter().position(|krate| krate.dir_name() == item));
+                if let Some(index) = index
+                    && !said[index]
+                    && registry.source_dir(&wanted[index]).is_some()
+                {
+                    said[index] = true;
+                    // The progress first: whoever shows it says that
+                    // downloads began before one is said to be over.
+                    progress(now);
+                    let (verb, text) = self.arrival(&wanted[index]);
+                    tell(&self.told, verb, &text);
+                    return;
+                }
+                progress(now);
+            };
+            let results = registry.download_many(&wanted, &mut arrivals);
             for (i, result) in missing.into_iter().zip(results) {
                 dirs[i] = Some(result.map_err(ResolveError::from));
             }
@@ -243,6 +362,8 @@ pub struct Sources<'a> {
     /// How registries are reached, and the ones the configuration names:
     /// what the providers of other registries are made from.
     registries: Option<registry::Options>,
+    /// Who is given the status lines.
+    told: Told<'a>,
 }
 
 impl<'a> Sources<'a> {
@@ -254,7 +375,20 @@ impl<'a> Sources<'a> {
             git: None,
             config_patches: Vec::new(),
             registries: None,
+            told: Told::default(),
         }
+    }
+
+    /// Has `status` given cargo's status lines as the index of a registry
+    /// is updated and as crates arrive: see the module documentation.
+    pub fn on_status(&mut self, status: Status<'a>) {
+        *self.told.borrow_mut() = Some(status);
+    }
+
+    /// The registry `id` as cargo's messages name it: `crates.io`, the
+    /// name the configuration gives it, else its URL.
+    pub fn registry_label(&self, id: &SourceId) -> String {
+        registry_label(self.registries.as_ref(), id)
     }
 
     /// The providers of a normal build: crates.io through `registry`, and
@@ -268,7 +402,10 @@ impl<'a> Sources<'a> {
                 dir.clone(),
                 SourceId::crates_io(),
             ))),
-            None => sources.add(Box::new(RegistrySource::new(registry))),
+            None => {
+                let told = sources.told.clone();
+                sources.add(Box::new(RegistrySource::new(registry).telling(told)));
+            }
         }
         sources.config_patches = registry.options().patches.clone();
         sources.registries = Some(registry.options().clone());
@@ -420,8 +557,10 @@ impl<'a> Sources<'a> {
         {
             // Another registry: its client is made when it is first met.
             let registry = Registry::with_options(options.for_index(&id.url));
+            let label = registry_label(Some(options), id);
+            let source = RegistrySource::other(registry, id.clone(), label);
             self.remotes
-                .push(Box::new(RegistrySource::other(registry, id.clone())));
+                .push(Box::new(source.telling(self.told.clone())));
             return self.remotes.last_mut().map(|source| &mut **source);
         }
         match &mut self.git {
@@ -557,11 +696,26 @@ impl<'a> Sources<'a> {
                 },
             }
         }
+        // One count over the batches, for whoever shows the progress.
+        let (mut done, mut total, mut bytes) = (0, 0, 0);
         for (id, batch) in batches {
             let wanted: Vec<&Summary> = batch.iter().map(|&i| packages[i]).collect();
             match self.remote(&id) {
                 Some(source) => {
-                    let answers = source.download(&wanted, progress);
+                    let mut last = (0, 0, 0);
+                    let mut counted = |now: Progress<'_>| {
+                        last = (now.done, now.total, now.bytes);
+                        progress(Progress {
+                            done: done + now.done,
+                            total: total + now.total,
+                            bytes: bytes + now.bytes,
+                            finished: now.finished,
+                        });
+                    };
+                    let answers = source.download(&wanted, &mut counted);
+                    done += last.0;
+                    total += last.1;
+                    bytes += last.2;
                     for (i, answer) in batch.into_iter().zip(answers) {
                         results[i] = Some(answer);
                     }
