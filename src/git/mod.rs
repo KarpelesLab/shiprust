@@ -3,7 +3,7 @@
 //! A dependency such as `foo = { git = "https://host/owner/repo", tag = "v1" }`
 //! is built from the tree of one commit of that repository. [`Cache::checkout`]
 //! makes that tree available as a directory and tells which commit it is;
-//! [`find_package`] then finds the package in it. Git itself is the
+//! [`packages`] then finds the packages in it. Git itself is the
 //! [`puregit`] crate: no `git` program is run.
 //!
 //! # What is asked, what is done

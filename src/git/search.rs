@@ -41,8 +41,8 @@ pub struct Found {
 }
 
 /// Every package under `checkout`, in the order of the walk (see the module
-/// documentation). A name may come more than once: [`find_package`] and
-/// cargo take the first.
+/// documentation). A name may come more than once: cargo takes
+/// the first, and so does `ship`.
 pub fn packages(checkout: &Path) -> Result<Vec<Found>, String> {
     let mut found = Vec::new();
     let mut visited = 0;

@@ -2,7 +2,7 @@
 //!
 //! rustup installs a toolchain by downloading tarballs from Rust's
 //! distribution server and laying them out under
-//! `$RUSTUP_HOME/toolchains/<name>`. [`install`] does the same, with the same
+//! `$RUSTUP_HOME/toolchains/<name>`. [`install_with`] does the same, with the same
 //! names (`1.95-<host>`, `stable-<host>`, `nightly-2026-01-01-<host>`), layout
 //! and bookkeeping files, so that a toolchain installed here is one rustup
 //! knows too, and the other way round.
@@ -260,7 +260,7 @@ fn check_triple(triple: &str) -> Result<(), String> {
     }
 }
 
-/// [`install`], with explicit options.
+/// Installs the toolchain `spec` names, with explicit options.
 pub fn install_with(
     options: &Options,
     spec: &str,
