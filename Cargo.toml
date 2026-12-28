@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 oscall = "0.1.13"
+toctou = "0.1.0"
 toml = "1.2.3"
 
 [target."cfg(unix)".dependencies]

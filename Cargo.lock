@@ -89,6 +89,7 @@ version = "0.0.0"
 dependencies = [
  "libc",
  "oscall",
+ "toctou",
  "toml",
 ]
 
@@ -101,6 +102,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "toctou"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a602e0fd4b241a0afd6c7f51b706ce99b70f0e444bac2f1585116358fec3a58f"
+dependencies = [
+ "oscall",
 ]
 
 [[package]]
