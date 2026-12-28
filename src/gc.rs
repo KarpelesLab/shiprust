@@ -1578,13 +1578,16 @@ mod tests {
     fn size_pass_removes_the_oldest_first() {
         let tmp = Tmp::new("size");
         let t = tmp.target();
+        // Used just now: stays whatever the limit.
+        file(&t.join("debug/build/x/1111111111111111/out/x"), 0);
+        let before = clean(&t, &week()).kept;
         for (name, age) in [("a", 5), ("b", 3), ("c", 4), ("d", 2)] {
             file(&t.join("debug").join(name), age);
         }
-        // Used just now: stays whatever the limit.
-        file(&t.join("debug/build/x/1111111111111111/out/x"), 0);
         let total = clean(&t, &week()).kept;
-        let one = total / 6; // five files and the tag, about the same size
+        // What one of the four files takes, however the platform counts it
+        // (allocated blocks on unix, length on Windows).
+        let one = (total - before) / 4;
         assert!(one > 0);
 
         // Room for all but two.
