@@ -128,6 +128,24 @@ fn target_setting(cfg: &Config, triple: &str, cfgs: Option<&CfgSet>, key: &str) 
         .find_map(|(_, value)| value.as_table()?.get(key).cloned())
 }
 
+impl Prepared {
+    /// Refuses to run what was built when the configuration names a
+    /// `runner` for its platform (`target.<triple>.runner`, as for an
+    /// emulator): running the program directly instead would not be what
+    /// was asked.
+    pub fn no_runner(&self, cfg: &Config) -> Result<(), Failure> {
+        let cfgs = cfg_set(&self.compiler.target)?;
+        let triple = self.compiler.target.triple.as_str();
+        match target_setting(cfg, triple, Some(&cfgs), "runner") {
+            Some(_) => Err(Failure::new(format!(
+                "a `runner` is configured for `{triple}` (`target.{triple}.runner` or a \
+                 `target.'cfg(..)'.runner`): runners are not supported yet"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Whether the configuration has a `[target.'cfg(..)']` table at all.
 fn has_cfg_tables(cfg: &Config) -> bool {
     cfg.get("target")

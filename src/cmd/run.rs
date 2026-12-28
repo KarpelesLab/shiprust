@@ -84,6 +84,7 @@ pub fn display_path(path: &Path, cwd: &Path) -> std::path::PathBuf {
 /// `ship run`.
 pub fn run(session: &mut Session, args: &RunArgs) -> Outcome {
     let prepared = compile::prepare(session, &args.build, Intent::Build)?;
+    prepared.no_runner(&session.ctx.cfg)?;
     let roots = pick(&prepared.packages, args)?;
     let nice_run = Priority::nice_run(&session.ctx.cfg);
     let lower = if nice_run {

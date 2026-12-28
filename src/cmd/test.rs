@@ -56,6 +56,9 @@ fn rerun_args(artifact: &Artifact, with_package: bool) -> String {
 /// `ship test`.
 pub fn test(session: &mut Session, args: &TestArgs) -> Outcome {
     let prepared = compile::prepare(session, &args.build, Intent::Test)?;
+    if !args.no_run {
+        prepared.no_runner(&session.ctx.cfg)?;
+    }
     let roots = select::targets(&prepared.packages, &args.build.targets, Intent::Test)?;
     let outcome = compile::build(session, &prepared, &args.build, roots, Lower::Everything)?;
     if outcome.status != build::Status::Success {

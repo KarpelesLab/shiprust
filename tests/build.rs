@@ -170,6 +170,19 @@ fn refuses_what_it_cannot_do() {
         101,
         "error: profile `nope` is not defined",
     );
+    // A runner is not run, and the program is not run without it.
+    let runner = [
+        "run",
+        "-p",
+        "app",
+        "--config",
+        "target.'cfg(all())'.runner='false'",
+    ];
+    fails(
+        &mut ship("ws", &runner),
+        101,
+        "runners are not supported yet",
+    );
     // A cargo command ship does not have yet, and one nobody has.
     fails(
         &mut ship("ws", &["doc"]),
