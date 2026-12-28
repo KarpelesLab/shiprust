@@ -51,6 +51,52 @@ impl Drop for Temp {
     }
 }
 
+/// The `file:///` URL of an absolute path, on every platform: `/` between
+/// the parts, each percent-encoded, and on Windows the drive without the
+/// verbatim prefix of a canonicalised path (`\\?\C:\dir` is
+/// `file:///C:/dir`, `\\server\share\dir` is `file://server/share/dir`).
+pub(crate) fn file_url(path: &Path) -> String {
+    use std::path::{Component, Prefix};
+    assert!(path.is_absolute(), "{} is not absolute", path.display());
+    let encode = |part: &std::ffi::OsStr| {
+        let mut out = String::new();
+        for &byte in part.to_str().expect("a UTF-8 path").as_bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    out.push(byte as char)
+                }
+                _ => out.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        out
+    };
+    let mut url = "file://".to_string();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+                    url.push('/');
+                    url.push(letter as char);
+                    url.push(':');
+                }
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    url.push_str(&encode(server));
+                    url.push('/');
+                    url.push_str(&encode(share));
+                }
+                other => panic!("no file URL for {other:?}"),
+            },
+            Component::RootDir => {}
+            Component::Normal(part) => {
+                url.push('/');
+                url.push_str(&encode(part));
+            }
+            Component::CurDir | Component::ParentDir => panic!("{} is not clean", path.display()),
+        }
+    }
+    url
+}
+
 /// What a path of a tree to build holds.
 enum Item<'a> {
     File(&'a str),
@@ -76,7 +122,7 @@ impl Origin {
     }
 
     fn url(&self) -> String {
-        format!("file://{}", self.dir.display())
+        file_url(&self.dir)
     }
 
     /// Writes the tree holding `files` (paths with `/`) and returns its id.
@@ -293,6 +339,141 @@ fn canonical_urls() {
 }
 
 #[test]
+fn file_urls_name_local_directories() {
+    use super::remote::local_path;
+    let unix = |url: &str| local_path(url, false);
+    assert_eq!(unix("file:///srv/git/x").as_deref(), Some("/srv/git/x"));
+    assert_eq!(unix("FILE://localhost/srv/x").as_deref(), Some("/srv/x"));
+    assert_eq!(
+        unix("file:///a%20b/c%2Fd%zz").as_deref(),
+        Some("/a b/c/d%zz")
+    );
+    // A backslash is a character like another there.
+    assert_eq!(unix("file:///a\\b").as_deref(), Some("/a\\b"));
+    for url in [
+        "file://host/srv/x",
+        "file://srv/x",
+        "file://",
+        "file:///a%00b",
+        "file:///%ff",
+    ] {
+        assert_eq!(unix(url), None, "{url}");
+    }
+
+    let windows = |url: &str| local_path(url, true);
+    let repo = Some("C:\\dir\\repo");
+    for url in [
+        "file:///C:/dir/repo",
+        "file://C:/dir/repo",
+        "file://C:\\dir\\repo",
+        "file:///C:\\dir\\repo",
+        "file://localhost/C:/dir/repo",
+        "file://LocalHost\\C:\\dir/repo",
+        // A canonicalised path glued onto `file://`, which is what a
+        // program gets from `format!("file://{}", path.display())`.
+        "file://\\\\?\\C:\\dir\\repo",
+        "file:///\\\\?\\C:\\dir\\repo",
+        "file:////?/C:/dir/repo",
+        "file:///C%3A/dir/repo",
+    ] {
+        assert_eq!(windows(url).as_deref(), repo, "{url}");
+    }
+    assert_eq!(
+        windows("file:///c:/My%20Repo").as_deref(),
+        Some("c:\\My Repo")
+    );
+    assert_eq!(windows("file:///C:").as_deref(), Some("C:\\"));
+    let share = Some("\\\\server\\share\\repo");
+    for url in [
+        "file://server/share/repo",
+        "file:////server/share/repo",
+        "file://\\\\server\\share\\repo",
+        "file://\\\\?\\UNC\\server\\share\\repo",
+        "file:////?/unc/server/share/repo",
+    ] {
+        assert_eq!(windows(url).as_deref(), share, "{url}");
+    }
+    // No drive: the current one.
+    assert_eq!(windows("file:///dir/repo").as_deref(), Some("\\dir\\repo"));
+    assert_eq!(windows("file://localhost/dir").as_deref(), Some("\\dir"));
+    for url in [
+        "file://",
+        "file:///",
+        "file://localhost/",
+        "file:////?/",
+        "file:///a%00",
+    ] {
+        assert_eq!(windows(url), None, "{url}");
+    }
+
+    // What the tests make of a path reads back as that path.
+    let here = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join("a b#c%d?e");
+    let url = file_url(&here);
+    assert!(url.starts_with("file:///"), "{url}");
+    assert!(url.ends_with("/a%20b%23c%25d%3Fe"), "{url}");
+    assert!(!url.contains(['\\', '?', ' ']), "{url}");
+    let back = PathBuf::from(local_path(&url, cfg!(windows)).unwrap());
+    assert_eq!(back.file_name(), here.file_name());
+    assert_eq!(file_url(&back), url);
+    #[cfg(unix)]
+    assert_eq!(back, here);
+}
+
+#[test]
+fn names_windows_cannot_hold() {
+    let ok = checkout::windows_can_hold;
+    for name in [
+        "a",
+        "Cargo.toml",
+        ".hidden",
+        "a b",
+        "com0",
+        "com10",
+        "lpt",
+        "console",
+        "nul_",
+        "a.nul",
+        "é",
+    ] {
+        assert!(ok(name), "{name}");
+    }
+    for name in [
+        "",
+        "CON",
+        "con",
+        "Prn",
+        "aux",
+        "NUL",
+        "COM1",
+        "com9",
+        "lpt1",
+        "LPT9",
+        "conin$",
+        "CONOUT$",
+        "aux.rs",
+        "nul.tar.gz",
+        "con .txt",
+        "a?b",
+        "a*b",
+        "a<b",
+        "a>b",
+        "a|b",
+        "a\"b",
+        "a:b",
+        "a\\b",
+        "a\tb",
+        "end.",
+        "end ",
+        "nul.",
+    ] {
+        assert!(!ok(name), "{name:?}");
+    }
+}
+
+#[test]
 fn unsupported_urls_say_so() {
     let t = Temp::new("urls");
     let cache = t.cache();
@@ -306,8 +487,16 @@ fn unsupported_urls_say_so() {
     assert!(try_url("git://example.com/a").contains("git:// is not supported"));
     assert!(try_url("ftp://example.com/a").contains("unsupported URL scheme"));
     assert!(try_url("a/b").contains("needs a URL"));
-    let missing = format!("file://{}", t.path("nothing").display());
-    assert!(try_url(&missing).contains("is not a git repository"));
+    let missing = file_url(&t.path("nothing"));
+    let err = try_url(&missing);
+    assert!(err.contains("is not a git repository"), "{err}");
+    // A file URL with a host is another machine. (On Windows it is a share,
+    // which is not tried here: looking for the machine takes a while.)
+    #[cfg(not(windows))]
+    {
+        let err = try_url("file://example.invalid/share/repo");
+        assert!(err.contains("does not name a local directory"), "{err}");
+    }
     // A commit id that is not one.
     let err = cache
         .checkout(
@@ -705,7 +894,8 @@ fn a_hostile_tree_cannot_write_outside_its_checkout() {
         if result.is_err() {
             assert_eq!(cache.cached(&url, &commit.to_hex()), None);
             let hex = commit.to_hex();
-            let left = fs::read_dir(&checkouts).unwrap().flatten();
+            // The directory is only there once something was checked out.
+            let left = fs::read_dir(&checkouts).into_iter().flatten().flatten();
             let left: Vec<_> = left
                 .map(|entry| entry.file_name().into_string().unwrap())
                 .filter(|name| name.starts_with(".tmp-") || name.starts_with(&hex))
@@ -725,33 +915,67 @@ fn a_hostile_tree_cannot_write_outside_its_checkout() {
     // A name with a separator does not even read as a tree.
     assert!(attempt(origin.raw_tree(&[("100644", "../../pwned", pwned)])).is_err());
 
-    #[cfg(unix)]
-    {
-        // A link out of the checkout, then the same name as a directory to
-        // write through it.
-        let target = origin.blob(outside.to_str().unwrap());
-        let tree = origin.raw_tree(&[("120000", "evil", target), ("40000", "evil", inner)]);
-        let err = attempt(tree).unwrap_err();
-        assert!(err.contains("evil"), "{err}");
-        // The same through a file of that name.
-        let tree = origin.raw_tree(&[("120000", "evil", target), ("100644", "evil", pwned)]);
-        let got = attempt(tree).unwrap();
-        assert_eq!(fs::read_to_string(got.dir.join("evil")).unwrap(), "pwned");
-        assert!(
-            !fs::symlink_metadata(got.dir.join("evil"))
-                .unwrap()
-                .is_symlink()
-        );
-        // And one level down: a link, then a path through it.
-        let up = origin.blob("../../../../outside");
-        let sub = origin.raw_tree(&[("120000", "out", up), ("40000", "out", inner)]);
-        assert!(attempt(origin.raw_tree(&[("40000", "dir", sub)])).is_err());
+    // Names Windows cannot hold (devices, characters it reserves, an end it
+    // drops): refused there, as git does, and plain files elsewhere.
+    for name in [
+        "CON",
+        "aux.rs",
+        "Lpt1",
+        "a?b",
+        "a<b",
+        "trailing.",
+        "trailing ",
+    ] {
+        let result = attempt(origin.raw_tree(&[("100644", name, pwned)]));
+        if cfg!(windows) {
+            let err = result.unwrap_err();
+            assert!(err.contains("unsafe file name"), "{name}: {err}");
+            let err = attempt(origin.raw_tree(&[("40000", name, inner)])).unwrap_err();
+            assert!(err.contains("unsafe file name"), "{name}: {err}");
+        } else {
+            let got = result.unwrap();
+            assert_eq!(fs::read_to_string(got.dir.join(name)).unwrap(), "pwned");
+        }
+    }
+    // Names that only look like those are files everywhere.
+    for name in ["console", "com0", "nul_", "a.b", ".hidden"] {
+        let got = attempt(origin.raw_tree(&[("100644", name, pwned)])).unwrap();
+        assert_eq!(fs::read_to_string(got.dir.join(name)).unwrap(), "pwned");
+    }
 
-        // A link that points outside is a link, as in git: it is made, and
-        // never written through.
-        let tree = origin.raw_tree(&[("120000", "abs", target), ("100644", "file", pwned)]);
-        let got = attempt(tree).unwrap();
-        assert_eq!(fs::read_link(got.dir.join("abs")).unwrap(), outside);
+    // A link out of the checkout, then the same name as a directory to write
+    // through it. Where links are not made (Windows: no privilege needed, a
+    // link is a file holding its target), the name is a file and the
+    // directory is refused all the same.
+    let target = origin.blob(outside.to_str().unwrap());
+    let tree = origin.raw_tree(&[("120000", "evil", target), ("40000", "evil", inner)]);
+    let err = attempt(tree).unwrap_err();
+    assert!(err.contains("evil"), "{err}");
+    // The same through a file of that name.
+    let tree = origin.raw_tree(&[("120000", "evil", target), ("100644", "evil", pwned)]);
+    let got = attempt(tree).unwrap();
+    assert_eq!(fs::read_to_string(got.dir.join("evil")).unwrap(), "pwned");
+    assert!(
+        !fs::symlink_metadata(got.dir.join("evil"))
+            .unwrap()
+            .is_symlink()
+    );
+    // And one level down: a link, then a path through it.
+    let up = origin.blob("../../../../outside");
+    let sub = origin.raw_tree(&[("120000", "out", up), ("40000", "out", inner)]);
+    assert!(attempt(origin.raw_tree(&[("40000", "dir", sub)])).is_err());
+
+    // A link that points outside is a link, as in git: it is made, and
+    // never written through.
+    let tree = origin.raw_tree(&[("120000", "abs", target), ("100644", "file", pwned)]);
+    let got = attempt(tree).unwrap();
+    let abs = got.dir.join("abs");
+    #[cfg(unix)]
+    assert_eq!(fs::read_link(&abs).unwrap(), outside);
+    #[cfg(not(unix))]
+    {
+        assert!(!fs::symlink_metadata(&abs).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&abs).unwrap(), outside.to_str().unwrap());
     }
 
     // An object that is not what the tree says it is.

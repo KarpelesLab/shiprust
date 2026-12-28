@@ -73,6 +73,14 @@ fn write_level(
                     String::from_utf8_lossy(&entry.name)
                 )
             })?;
+        // Windows would open a device, or drop the end of the name: as git
+        // does there, the tree is refused.
+        if cfg!(windows) && !windows_can_hold(name) {
+            return Err(format!(
+                "unsafe file name in the repository: {name:?} in {prefix:?} is not a name Windows \
+                 can hold"
+            ));
+        }
         let path = match prefix {
             "" => name.to_string(),
             prefix => format!("{prefix}/{name}"),
@@ -101,6 +109,34 @@ fn write_level(
         }
     }
     Ok(())
+}
+
+/// Whether Windows can hold a file of this name and give it back under the
+/// same name (git's `is_valid_win32_path`). It cannot when the name:
+///
+/// - has one of `" * : < > ? |`, a backslash or a control character;
+/// - ends with a space or a dot, which Windows drops;
+/// - is a device: `CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`,
+///   `CONIN$` or `CONOUT$`, in any case, also with an extension (`aux.rs`)
+///   or spaces before it.
+pub(super) fn windows_can_hold(name: &str) -> bool {
+    let forbidden =
+        |c: char| c.is_control() || matches!(c, '"' | '*' | ':' | '<' | '>' | '?' | '|' | '\\');
+    if name.is_empty() || name.contains(forbidden) || name.ends_with([' ', '.']) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let stem = stem.to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        let digit = stem.strip_prefix(prefix);
+        digit.is_some_and(|d| matches!(d.as_bytes(), [b'1'..=b'9']))
+    };
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT");
+    !device
 }
 
 fn blob(db: &Repository, id: &ObjectId, path: &str) -> Result<Vec<u8>, String> {

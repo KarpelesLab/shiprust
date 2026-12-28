@@ -138,20 +138,105 @@ impl Remote {
     }
 }
 
-/// The directory a `file://` URL names.
+/// The directory a `file://` URL names on this platform.
 fn file_url_path(url: &str) -> Option<PathBuf> {
-    let rest = &url[url.find("://")? + 3..];
-    // `file:///path`, or `file://localhost/path`.
-    let path = rest.strip_prefix("localhost").unwrap_or(rest);
-    if !path.starts_with('/') {
+    local_path(url, cfg!(windows)).map(PathBuf::from)
+}
+
+/// The path a `file://` URL names, by the rules of Windows or of the other
+/// platforms. `%XX` sequences are decoded, as cargo and git do.
+///
+/// Elsewhere than on Windows the URL is `file:///path` or
+/// `file://localhost/path`, and the path is taken as it is.
+///
+/// On Windows `/` and `\` are the same, and every form that cargo or git
+/// take is taken:
+///
+/// | URL | path |
+/// |---|---|
+/// | `file:///C:/dir/repo`, `file://C:/dir/repo`, `file://C:\dir\repo` | `C:\dir\repo` |
+/// | `file://localhost/C:/dir/repo` | `C:\dir\repo` |
+/// | `file://\\?\C:\dir\repo` (a canonicalised path glued on) | `C:\dir\repo` |
+/// | `file://server/share/repo`, `file:////server/share/repo` | `\\server\share\repo` |
+/// | `file://\\?\UNC\server\share\repo` | `\\server\share\repo` |
+/// | `file:///dir/repo` | `\dir\repo` (on the current drive) |
+pub(super) fn local_path(url: &str, windows: bool) -> Option<String> {
+    let rest = percent_decode(&url[url.find("://")? + 3..])?;
+    if rest.contains('\0') {
         return None;
     }
-    // `file:///C:/path` on Windows.
-    let path = match path.as_bytes() {
-        [b'/', drive, b':', ..] if cfg!(windows) && drive.is_ascii_alphabetic() => &path[1..],
-        _ => path,
+    if !windows {
+        // `file:///path`, or `file://localhost/path`.
+        let path = rest.strip_prefix("localhost").unwrap_or(&rest);
+        return path.starts_with('/').then(|| path.to_string());
+    }
+
+    let rest = rest.replace('\\', "/");
+    let starts_with_host = |text: &str, host: &str| {
+        text.len() > host.len()
+            && text.is_char_boundary(host.len())
+            && text[..host.len()].eq_ignore_ascii_case(host)
+            && text[host.len()..].starts_with('/')
     };
-    Some(PathBuf::from(path))
+    let mut body = rest.trim_start_matches('/');
+    let mut slashes = rest.len() - body.len();
+    if slashes == 0 && starts_with_host(body, "localhost") {
+        body = body["localhost".len()..].trim_start_matches('/');
+        slashes = 1;
+    }
+    // The verbatim prefix of a canonicalised path: `\\?\C:\...` or
+    // `\\?\UNC\server\share\...`.
+    let mut unc = slashes != 1;
+    if let Some(verbatim) = body.strip_prefix("?/") {
+        body = verbatim;
+        unc = false;
+        if starts_with_host(body, "UNC") {
+            body = &body["UNC/".len()..];
+            unc = true;
+        }
+    }
+    if body.is_empty() {
+        return None;
+    }
+    let drive = matches!(body.as_bytes(), [letter, b':'] | [letter, b':', b'/', ..] if letter.is_ascii_alphabetic());
+    let path = if drive {
+        match body.len() {
+            // `C:` alone would be the current directory of the drive.
+            2 => format!("{body}/"),
+            _ => body.to_string(),
+        }
+    } else if unc {
+        format!("//{body}")
+    } else {
+        format!("/{body}")
+    };
+    Some(path.replace('/', "\\"))
+}
+
+/// Decodes the `%XX` sequences of a URL; a `%` that does not start one stays.
+/// `None` when the result is not UTF-8.
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = match bytes[i..] {
+            [b'%', high, low, ..] => digit(high).zip(digit(low)),
+            _ => None,
+        };
+        match escaped {
+            Some((high, low)) => {
+                out.push(high << 4 | low);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Opens the repository at `path`: a work tree with a `.git` directory, or a

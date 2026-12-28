@@ -79,13 +79,19 @@
 //! it; `update = none` is honoured). How the files are written is in
 //! `checkout`: nothing a repository holds can make a write land outside its
 //! checkout.
+//! On Windows a tree with a name Windows cannot hold (a device such as
+//! `aux.rs`, a character it reserves, a trailing dot or space) is refused,
+//! as git refuses it there.
 //!
 //! # Network
 //!
 //! - `https://` and `http://` are the smart protocol (v2 when the server
 //!   has it), anonymously and through the proxy the environment names: see
 //!   `http`. A repository that wants credentials is an error saying so.
-//! - `file://` is another repository of this machine, read directly.
+//! - `file://` is another repository of this machine, read directly:
+//!   `file:///path`, with `%XX` decoded; on Windows `file:///C:/dir/repo`,
+//!   and what cargo and git also take there (`file://C:/dir/repo`,
+//!   backslashes, a `\\?\` prefix, `file://server/share/repo`).
 //! - `ssh://`, `user@host:path` and `git://` are refused with a message.
 //! - With [`Options::offline`], nothing is fetched: a locked commit must be
 //!   in the database, and a reference resolves to what it did last time.
