@@ -372,6 +372,12 @@ fn login_publish_yank_owner_and_search() {
         "demo = \"0.1.0\"             # a demo\ndemonstration = \"2.0.0\"\n\
          ... and 10 crates more (use --limit N to see more)\n"
     );
+    assert!(
+        said.stderr
+            .contains("note: to learn more about a package, run `ship info <name>`\n"),
+        "{}",
+        said.stderr
+    );
     let calls = registry.api_calls();
     assert_eq!(
         calls[1..],
@@ -406,4 +412,105 @@ fn login_publish_yank_owner_and_search() {
         101,
         "no token found for `loop`",
     );
+}
+
+/// `ship info` prints what `cargo info` 1.101 printed of the same
+/// packages; `ship config get` what `cargo config get` did; and the
+/// commands cargo deprecated are refused with what to use.
+#[test]
+fn info_and_config_get() {
+    let sandbox = Sandbox::new("info");
+    let registry = common::registry::Loopback::start();
+    for version in ["0.1.0", "0.2.0"] {
+        let manifest = format!(
+            "[package]\nname = \"featy\"\nversion = \"{version}\"\nedition = \"2021\"\n\
+             description = \"a crate with features\\n\"\nlicense = \"MIT OR Apache-2.0\"\n\
+             keywords = [\"one\", \"two\"]\nrust-version = \"1.70\"\n\
+             repository = \"https://example.invalid/repo\"\n\n\
+             [features]\ndefault = [\"std\"]\nstd = [\"alloc\"]\nalloc = []\nzeta = [\"std\"]\n"
+        );
+        sandbox.write("featy/Cargo.toml", &manifest);
+        sandbox.write("featy/src/lib.rs", "");
+        registry.publish(&sandbox, "featy", "featy", version, "");
+    }
+    sandbox.package("app", "app", "");
+    sandbox.write("app/src/lib.rs", "");
+    sandbox.write(
+        "app/.cargo/config.toml",
+        &format!(
+            "[registries.loop]\nindex = \"{}\"\n\n[build]\njobs = 2\n",
+            registry.index()
+        ),
+    );
+    let ship = |args: &[&str]| {
+        let mut cmd = sandbox.ship("app", args);
+        cmd.env("CARGO_NET_OFFLINE", "false");
+        cmd
+    };
+
+    let said = ok(&mut ship(&["info", "featy", "--registry", "loop"]));
+    assert_eq!(
+        said.stdout,
+        "featy #one #two\na crate with features\nversion: 0.2.0 (from registry `loop`)\n\
+         license: MIT OR Apache-2.0\nrust-version: 1.70\n\
+         repository: https://example.invalid/repo\nfeatures:\n \
+         +default = [std]\n  alloc   = []\n  std     = [alloc]\n  zeta    = [std]\n"
+    );
+    for line in [
+        "    Updating `loop` index\n",
+        "  Downloaded featy v0.2.0 (registry `loop`)\n",
+    ] {
+        assert!(said.stderr.contains(line), "{line:?}\n{}", said.stderr);
+    }
+    let said = ok(&mut ship(&["info", "featy@0.1", "--registry", "loop"]));
+    assert!(
+        said.stdout
+            .contains("\nversion: 0.1.0 (latest 0.2.0 from registry `loop`)\n"),
+        "{}",
+        said.stdout
+    );
+    // A package of the workspace is read where it is.
+    let said = ok(&mut ship(&["info", "app"]));
+    assert_eq!(
+        said.stdout,
+        "app\nversion: 0.1.0 (from ./)\nlicense: unknown\nrust-version: unknown\n"
+    );
+    fails(
+        &mut ship(&["info", "nosuch", "--registry", "loop"]),
+        101,
+        &format!("could not find `nosuch` in registry `{}`", registry.index()),
+    );
+
+    let said = ok(&mut ship(&["config", "get", "registries"]));
+    assert_eq!(
+        said.stdout,
+        format!("registries.loop.index = \"{}\"\n", registry.index())
+    );
+    let said = ok(&mut ship(&["config", "get", "--format", "json", "build"]));
+    assert_eq!(said.stdout, "{\"build\":{\"jobs\":2}}\n");
+    let said = ok(&mut ship(&["config", "get", "--merged", "no", "build"]));
+    assert!(
+        said.stdout.starts_with("# ") && said.stdout.ends_with("config.toml\nbuild.jobs = 2\n\n"),
+        "{}",
+        said.stdout
+    );
+    let said =
+        ok(ship(&["config", "get", "--show-origin", "build.jobs"]).env("CARGO_BUILD_JOBS", "9"));
+    assert_eq!(
+        said.stdout,
+        "build.jobs = 9 # environment variable `CARGO_BUILD_JOBS`\n"
+    );
+    fails(
+        &mut ship(&["config", "get", "nosuch"]),
+        101,
+        "error: config value `nosuch` is not set",
+    );
+
+    for (command, instead) in [
+        ("read-manifest", "ship metadata --no-deps"),
+        ("verify-project", "ship metadata --no-deps"),
+        ("miri", "`miri` component"),
+    ] {
+        fails(&mut ship(&[command]), 101, instead);
+    }
 }

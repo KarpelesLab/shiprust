@@ -11,11 +11,8 @@
 //! ```
 //!
 //! `--limit` is 10 by default and 100 at most.
-//!
-//! # What differs from cargo
-//!
-//! cargo ends with a note about `cargo info`; `ship` has no `info` yet
-//! and says nothing.
+//! When something was found, a note about `ship info` ends it, as
+//! cargo's does.
 
 use super::publish::connect;
 use super::{Failure, Outcome, Session};
@@ -55,6 +52,11 @@ pub fn search(session: &mut Session, args: &SearchArgs) -> Outcome {
     let more = total.saturating_sub(u64::from(limit));
     if more > 0 {
         println!("... and {more} crates more (use --limit N to see more)");
+    }
+    if total > 0 {
+        session
+            .shell
+            .note("to learn more about a package, run `ship info <name>`");
     }
     Ok(ExitCode::SUCCESS)
 }

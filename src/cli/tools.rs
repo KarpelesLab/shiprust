@@ -1,5 +1,5 @@
 //! The command lines of the commands that do not build a workspace:
-//! `install`, `uninstall`, `new` and `init` (cargo's), and `toolchain`,
+//! `install`, `uninstall`, `new`, `init` and `config` (cargo's), and `toolchain`,
 //! `component` and `target` (rustup's, which `ship` has since it installs
 //! toolchains itself).
 //!
@@ -34,6 +34,8 @@ pub enum Tool {
     New,
     /// `init`.
     Init,
+    /// `config`.
+    Config,
     /// `toolchain`.
     Toolchain,
     /// `component`.
@@ -50,6 +52,7 @@ impl Tool {
             Tool::Uninstall => "uninstall",
             Tool::New => "new",
             Tool::Init => "init",
+            Tool::Config => "config",
             Tool::Toolchain => "toolchain",
             Tool::Component => "component",
             Tool::Target => "target",
@@ -63,6 +66,7 @@ impl Tool {
             Tool::Uninstall => "ship uninstall [OPTIONS] [SPEC]...",
             Tool::New => "ship new [OPTIONS] <PATH>",
             Tool::Init => "ship init [OPTIONS] [PATH]",
+            Tool::Config => "ship config get [OPTIONS] [KEY]",
             Tool::Toolchain => "ship toolchain [OPTIONS] <list|install|uninstall> [TOOLCHAIN]...",
             Tool::Component => "ship component [OPTIONS] <list|add|remove> [COMPONENT]...",
             Tool::Target => "ship target [OPTIONS] <list|add|remove> [TARGET]...",
@@ -76,6 +80,7 @@ impl Tool {
             Tool::Uninstall => "Remove a Rust binary",
             Tool::New => "Create a new package at <path>",
             Tool::Init => "Create a new package in an existing directory",
+            Tool::Config => "Inspect configuration values",
             Tool::Toolchain => "List, install or uninstall Rust toolchains",
             Tool::Component => "List, add or remove the components of a toolchain",
             Tool::Target => "List, add or remove the standard libraries of a toolchain",
@@ -94,6 +99,8 @@ pub enum ToolCommand {
     New(NewArgs),
     /// `ship init`.
     Init(NewArgs),
+    /// `ship config get`.
+    Config(ConfigArgs),
     /// `ship toolchain`.
     Toolchain(RustupArgs),
     /// `ship component`.
@@ -132,6 +139,31 @@ pub struct InstallArgs {
     /// The options shared with `build`: targets, features, jobs, profile,
     /// target, target directory.
     pub build: BuildArgs,
+}
+
+/// `ship config get`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ConfigArgs {
+    /// The key to show, such as `build.jobs`; everything without one.
+    pub key: Option<String>,
+    /// `--format`.
+    pub format: ConfigFormat,
+    /// `--show-origin`: say where each value is set.
+    pub show_origin: bool,
+    /// `--merged no`: what each place sets, instead of the outcome.
+    pub unmerged: bool,
+}
+
+/// What `ship config get --format` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfigFormat {
+    /// `key = value` lines.
+    #[default]
+    Toml,
+    /// One JSON object, from the root of the configuration.
+    Json,
+    /// The value alone, as JSON.
+    JsonValue,
 }
 
 /// `ship uninstall`.
@@ -372,6 +404,31 @@ fn tool_options(tool: Tool) -> Vec<Opt> {
             opts.extend(common);
             opts.extend(lock_options(Heading::Manifest));
         }
+        Tool::Config => {
+            opts.extend([
+                value(
+                    Id::Format,
+                    "format",
+                    "FORMAT",
+                    "Display format [default: toml] [possible values: toml, json, json-value]",
+                ),
+                Opt::new(
+                    Id::ShowOrigin,
+                    None,
+                    "show-origin",
+                    "Display where the config value is defined",
+                ),
+                value(
+                    Id::Merged,
+                    "merged",
+                    "MERGED",
+                    "Whether or not to merge config values [default: yes] [possible values: \
+                     yes, no]",
+                ),
+            ]);
+            opts.extend(common);
+            opts.extend(lock_options(Heading::Manifest));
+        }
         Tool::Toolchain => {
             opts.extend([
                 value(
@@ -522,6 +579,55 @@ pub(super) fn parse(
                 ToolCommand::Init(args)
             }
         }
+        Tool::Config => {
+            let unexpected = |arg: &str| CliError::UnexpectedArgument {
+                arg: arg.to_string(),
+                tips: Vec::new(),
+                usage,
+            };
+            match words.first().map(String::as_str) {
+                Some("get") => {}
+                Some(other) => return Err(unexpected(other)),
+                None => {
+                    return Err(CliError::Invalid(format!(
+                        "`ship config` needs to be told what to do\n\nUsage: {usage}\n\n\
+                         For more information, try '--help'."
+                    )));
+                }
+            }
+            if let Some(extra) = words.get(2) {
+                return Err(unexpected(extra));
+            }
+            let format = match parsed.string(Id::Format, usage)?.as_deref() {
+                None | Some("toml") => ConfigFormat::Toml,
+                Some("json") => ConfigFormat::Json,
+                Some("json-value") => ConfigFormat::JsonValue,
+                Some(other) => {
+                    return Err(CliError::InvalidValue {
+                        value: other.to_string(),
+                        option: "--format <FORMAT>".into(),
+                        possible: &["toml", "json", "json-value"],
+                    });
+                }
+            };
+            let unmerged = match parsed.string(Id::Merged, usage)?.as_deref() {
+                None | Some("yes") => false,
+                Some("no") => true,
+                Some(other) => {
+                    return Err(CliError::InvalidValue {
+                        value: other.to_string(),
+                        option: "--merged <MERGED>".into(),
+                        possible: &["yes", "no"],
+                    });
+                }
+            };
+            ToolCommand::Config(ConfigArgs {
+                key: words.get(1).cloned(),
+                format,
+                show_origin: parsed.has(Id::ShowOrigin),
+                unmerged,
+            })
+        }
         Tool::Toolchain | Tool::Component | Tool::Target => {
             let mut words = words.into_iter();
             let action = match (words.next().as_deref(), tool) {
@@ -646,6 +752,10 @@ pub(super) fn help(tool: Tool) -> String {
         Tool::Uninstall => "\nArguments:\n  [SPEC]...  Package to uninstall\n",
         Tool::New => "\nArguments:\n  <PATH>  The directory of the new package\n",
         Tool::Init => "\nArguments:\n  [PATH]  The directory of the package [default: .]\n",
+        Tool::Config => {
+            "\nArguments:\n  get [KEY]  Print the configuration, or what is under the key \
+             (`build`, `build.jobs`)\n"
+        }
         Tool::Toolchain => {
             "\nArguments:\n  list                       The installed toolchains\n  \
              install <TOOLCHAIN>...     Install toolchains (`stable`, `1.95`, \

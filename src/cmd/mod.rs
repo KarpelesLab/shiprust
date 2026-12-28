@@ -32,10 +32,12 @@ mod add;
 mod clean;
 mod clippy;
 mod compile;
+mod config;
 mod deps;
 mod doc;
 mod fix;
 mod fmt;
+mod info;
 mod install;
 mod login;
 mod metadata;
@@ -274,6 +276,7 @@ pub fn main(args: &[OsString]) -> ExitCode {
             cli::PubCommand::Login(args) => login::login(&mut session, &args),
             cli::PubCommand::Logout(args) => login::logout(&mut session, &args),
             cli::PubCommand::Search(args) => search::search(&mut session, &args),
+            cli::PubCommand::Info(args) => info::info(&mut session, &args),
             cli::PubCommand::Owner(args) => owner::owner(&mut session, &args),
             cli::PubCommand::Yank(args) => yank::yank(&mut session, &args),
             cli::PubCommand::Vendor(args) => vendor::vendor(&mut session, &args),
@@ -290,6 +293,7 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Tool(ToolCommand::Uninstall(args)) => install::uninstall(&mut session, &args),
         Command::Tool(ToolCommand::New(args)) => new::new(&mut session, &args, false),
         Command::Tool(ToolCommand::Init(args)) => new::new(&mut session, &args, true),
+        Command::Tool(ToolCommand::Config(args)) => config::get(&mut session, &args),
         Command::Tool(ToolCommand::Toolchain(args)) => toolchains::toolchain(&mut session, &args),
         Command::Tool(ToolCommand::Component(args)) => toolchains::component(&mut session, &args),
         Command::Tool(ToolCommand::Target(args)) => toolchains::target(&mut session, &args),
@@ -300,6 +304,7 @@ pub fn main(args: &[OsString]) -> ExitCode {
                 .diagnostics(&format!("ship: `{name}` is not supported yet"));
             Err(Failure::silent(101))
         }
+        Command::NotProvided(why) => Err(Failure::new(why)),
         Command::Help(topic) => {
             print!("{}", cli::help(topic));
             Ok(ExitCode::SUCCESS)

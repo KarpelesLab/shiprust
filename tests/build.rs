@@ -172,9 +172,9 @@ fn refuses_what_it_cannot_do() {
     );
     // A cargo command ship does not have yet, and one nobody has.
     fails(
-        &mut ship("ws", &["miri"]),
+        &mut ship("ws", &["report"]),
         101,
-        "ship: `miri` is not supported yet",
+        "ship: `report` is not supported yet",
     );
     fails(&mut ship("ws", &["frobnicate"]), 101, "no such command");
     fails(

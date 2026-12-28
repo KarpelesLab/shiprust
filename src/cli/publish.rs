@@ -1,5 +1,5 @@
 //! The commands about packaging and registries: `package`, `publish`,
-//! `login`, `logout`, `search`, `owner`, `yank` and `vendor`. Their option
+//! `login`, `logout`, `search`, `info`, `owner`, `yank` and `vendor`. Their option
 //! tables, in the order of cargo's help, and what each was given.
 //!
 //! # What differs from cargo
@@ -27,6 +27,8 @@ pub enum PubKind {
     Logout,
     /// `search`.
     Search,
+    /// `info`.
+    Info,
     /// `owner`.
     Owner,
     /// `yank`.
@@ -44,6 +46,7 @@ impl PubKind {
             PubKind::Login => "login",
             PubKind::Logout => "logout",
             PubKind::Search => "search",
+            PubKind::Info => "info",
             PubKind::Owner => "owner",
             PubKind::Yank => "yank",
             PubKind::Vendor => "vendor",
@@ -58,6 +61,7 @@ impl PubKind {
             PubKind::Login => "ship login [OPTIONS] [TOKEN]",
             PubKind::Logout => "ship logout [OPTIONS]",
             PubKind::Search => "ship search [OPTIONS] [QUERY]...",
+            PubKind::Info => "ship info [OPTIONS] <SPEC>",
             PubKind::Owner => "ship owner [OPTIONS] [CRATE]",
             PubKind::Yank => "ship yank [OPTIONS] [CRATE]",
             PubKind::Vendor => "ship vendor [OPTIONS] [path]",
@@ -79,6 +83,9 @@ impl PubKind {
                 "\nArguments:\n  [TOKEN]  The API token; read from standard input when absent\n"
             }
             PubKind::Search => "\nArguments:\n  [QUERY]...  What to search for\n",
+            PubKind::Info => {
+                "\nArguments:\n  <SPEC>  Package to inspect: `name` or `name@version`\n"
+            }
             PubKind::Owner | PubKind::Yank => {
                 "\nArguments:\n  [CRATE]  The crate; the package of the current directory when \
                  absent\n"
@@ -104,6 +111,8 @@ pub enum PubCommand {
     Logout(RegistryArgs),
     /// `ship search`.
     Search(SearchArgs),
+    /// `ship info`.
+    Info(InfoArgs),
     /// `ship owner`.
     Owner(OwnerArgs),
     /// `ship yank`.
@@ -170,6 +179,15 @@ pub struct SearchArgs {
     pub query: Vec<String>,
     /// `--limit`.
     pub limit: Option<u32>,
+}
+
+/// `ship info`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InfoArgs {
+    /// `--registry` and `--index`.
+    pub registry: RegistryArgs,
+    /// The package: `name` or `name@version`.
+    pub spec: String,
 }
 
 /// `ship owner`.
@@ -411,6 +429,10 @@ pub(super) fn options(kind: PubKind) -> Vec<Opt> {
             opts.extend(registry_options("search packages in", true));
             opts.extend(common_options(quiet));
         }
+        PubKind::Info => {
+            opts.extend(registry_options("search packages in", true));
+            opts.extend(common_options(quiet));
+        }
         PubKind::Owner => {
             opts.extend([
                 Opt::new(
@@ -567,6 +589,15 @@ pub(super) fn args(
                 limit,
             })
         }
+        PubKind::Info => PubCommand::Info(InfoArgs {
+            registry: registry(parsed, usage)?,
+            spec: one(parsed, usage)?.ok_or_else(|| {
+                CliError::Invalid(format!(
+                    "the following required arguments were not provided:\n  <SPEC>\n\n\
+                     Usage: {usage}\n\nFor more information, try '--help'."
+                ))
+            })?,
+        }),
         PubKind::Owner => PubCommand::Owner(OwnerArgs {
             registry: registry(parsed, usage)?,
             krate: one(parsed, usage)?,

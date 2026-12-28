@@ -166,6 +166,13 @@ itself.
   configuration, and are sent to a registry that says `auth-required`.
 - `ship yank` (`--version`, `--undo`), `ship owner` (`--add`, `--remove`,
   `--list`) and `ship search` (`--limit`).
+- `ship info <name>[@<version>]` (`--registry`, `--index`): the manifest
+  of a package of the workspace, of its lock file or of the registry, as
+  `cargo info` prints it.
+- `ship config get [KEY]` (`--format toml|json|json-value`,
+  `--show-origin`, `--merged yes|no`): the configuration as `ship` reads
+  it, in the output of `cargo config get`, which cargo has on its nightly
+  channel only.
 - `ship vendor`: `[path]`, `--sync`, `--no-delete`, `--versioned-dirs`,
   `--respect-source-config`, for packages of registries and of git
   repositories, with cargo's files and configuration. Building from the
@@ -181,9 +188,11 @@ itself.
 
 ## Not supported yet
 
-- The other cargo commands: `config`, `info`, `miri`, `read-manifest`,
-  `report`, `verify-project`. Each is refused:
-  ``ship: `miri` is not supported yet``.
+- `ship report` is refused: ``ship: `report` is not supported yet``.
+- Not planned: `ship miri` (Miri stands in for the compiler and builds its
+  own standard library), and `read-manifest` and `verify-project`, which
+  cargo deprecated (`ship metadata --no-deps` does both). Each is an error
+  that says so.
 - Credential providers other than cargo's `cargo:token`, and asymmetric
   tokens.
 - `-p` naming a dependency that is in the graph but that the selected
@@ -217,6 +226,11 @@ Besides what the top of this page lists, in small things:
   edit faithfully: an inline table with dotted keys, adding to an inline
   table that ends with a comma, removing an entry that shares its line.
 - `ship update --precise` takes one package at a time.
+- `ship config get` shows what `ship` uses: an array that several
+  configuration files set is the nearest file's (cargo joins them), and
+  the paths of the `[source]` and `[patch]` tables are absolute.
+- `ship info` writes no `Cargo.lock`, and marks with `+` the `default`
+  feature only, not the features the workspace asks of a dependency.
 - `ship fmt -p` takes one package each time (`-p a -p b`).
 - `ship new` does not read the system's git configuration
   (`/etc/gitconfig`) for the branch, and writes no sample hooks. A package

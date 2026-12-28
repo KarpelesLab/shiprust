@@ -39,13 +39,16 @@
 
 mod tools;
 
-pub use tools::{Action, InstallArgs, NewArgs, RustupArgs, Tool, ToolCommand, UninstallArgs};
+pub use tools::{
+    Action, ConfigArgs, ConfigFormat, InstallArgs, NewArgs, RustupArgs, Tool, ToolCommand,
+    UninstallArgs,
+};
 mod deps;
 mod publish;
 
 pub use publish::{
-    LoginArgs, OwnerArgs, PackageArgs, PubCommand, PubKind, PublishArgs, RegistryArgs, SearchArgs,
-    VendorArgs, YankArgs,
+    InfoArgs, LoginArgs, OwnerArgs, PackageArgs, PubCommand, PubKind, PublishArgs, RegistryArgs,
+    SearchArgs, VendorArgs, YankArgs,
 };
 
 pub use deps::{
@@ -149,6 +152,9 @@ pub enum Command {
     /// `d`); its arguments were not looked at. To be answered with
     /// ``ship: `doc` is not supported yet``.
     Unsupported(String),
+    /// A cargo command `ship` does not provide, whatever its arguments:
+    /// to be answered with this error.
+    NotProvided(&'static str),
     /// Print a help text ([`help`]) and succeed.
     Help(HelpTopic),
     /// `-V`, `--version` or `version`; `verbose` with `-v`.
@@ -846,6 +852,10 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                     kind: CommandKind::NotYet,
                     ..
                 } => Command::Unsupported(info.name.to_string()),
+                CommandInfo {
+                    kind: CommandKind::NotProvided(why),
+                    ..
+                } => Command::NotProvided(why),
                 info => match info.kind {
                     CommandKind::Build(sub) => Command::Help(HelpTopic::Command(sub)),
                     CommandKind::Gc => Command::Help(HelpTopic::Gc),
@@ -863,6 +873,7 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
             let info = find_command(name)?;
             Command::Unsupported(info.name.to_string())
         }
+        CommandKind::NotProvided(why) => Command::NotProvided(why),
         CommandKind::Build(sub) => {
             let mode = match sub {
                 Subcommand::Build
@@ -1051,6 +1062,9 @@ enum CommandKind {
     Version,
     /// A cargo command not written yet.
     NotYet,
+    /// A cargo command `ship` does not provide, with why: the whole of
+    /// the error it is answered with.
+    NotProvided(&'static str),
 }
 
 /// A command: its name, its alias and what `--list` says of it.
@@ -1076,10 +1090,22 @@ const fn command(
     }
 }
 
+/// Why there is no `ship miri`.
+const NO_MIRI: &str = "`ship miri` is not supported: Miri is the `miri` component of a nightly \
+                       toolchain, which stands in for the compiler and builds a standard library \
+                       of its own, and `ship` does not drive it";
+/// Why there is no `ship read-manifest`.
+const NO_READ_MANIFEST: &str = "`read-manifest` is deprecated in cargo and `ship` does not \
+                                provide it: `ship metadata --no-deps` prints the manifests as JSON";
+/// Why there is no `ship verify-project`.
+const NO_VERIFY_PROJECT: &str = "`verify-project` is deprecated in cargo and `ship` does not \
+                                 provide it: `ship metadata --no-deps` fails with the reason when \
+                                 a manifest is wrong";
+
 /// Every command `ship` knows the name of.
 #[rustfmt::skip]
 const COMMANDS: &[CommandInfo] = {
-    use CommandKind::{Build, Gc, Help, NotYet, Version};
+    use CommandKind::{Build, Gc, Help, NotProvided, NotYet, Version};
     // `doc` is with the commands that work, after `clippy`.
     use Subcommand as S;
     use CommandKind::Tool as T;
@@ -1122,15 +1148,15 @@ const COMMANDS: &[CommandInfo] = {
         command("target", None, T(Tool::Target), "List, add or remove the standard libraries of a toolchain"),
         command("help", None, Help, "Displays help for a ship command"),
         command("version", None, Version, "Show version information"),
-        command("config", None, NotYet, "Inspect configuration values"),
+        command("config", None, T(Tool::Config), "Inspect configuration values"),
         command("fix", None, Build(S::Fix), "Automatically fix lint warnings reported by rustc"),
-        command("info", None, NotYet, "Display information about a package"),
-        command("miri", None, NotYet, "Run a package under the Miri interpreter"),
-        command("read-manifest", None, NotYet, "Print a Cargo.toml manifest as JSON"),
+        command("info", None, Build(S::Publishing(P::Info)), "Display information about a package"),
+        command("miri", None, NotProvided(NO_MIRI), "Not provided: run a package under the Miri interpreter"),
+        command("read-manifest", None, NotProvided(NO_READ_MANIFEST), "Not provided (deprecated in cargo): print a Cargo.toml manifest as JSON"),
         command("report", None, NotYet, "Generate and display various kinds of reports"),
         command("rustc", None, Build(S::Rustc), "Compile a package, and pass extra options to the compiler"),
         command("rustdoc", None, Build(S::Rustdoc), "Build a package's documentation, using specified custom flags"),
-        command("verify-project", None, NotYet, "Check correctness of crate manifest"),
+        command("verify-project", None, NotProvided(NO_VERIFY_PROJECT), "Not provided (deprecated in cargo): check correctness of crate manifest"),
     ]
 };
 
@@ -1350,6 +1376,8 @@ enum Id {
     ExcludeLockfile,
     Token,
     Limit,
+    ShowOrigin,
+    Merged,
     OwnerAdd,
     OwnerRemove,
     YankVersion,
@@ -3213,7 +3241,7 @@ fn ship_help() -> String {
     for info in COMMANDS {
         match info.kind {
             CommandKind::NotYet => not_yet.push(info.name),
-            CommandKind::Help | CommandKind::Version => {}
+            CommandKind::Help | CommandKind::Version | CommandKind::NotProvided(_) => {}
             CommandKind::Build(_) | CommandKind::Gc | CommandKind::Tool(_) => {
                 let names = match info.alias {
                     Some(alias) => format!("{}, {alias}", info.name),
@@ -3416,8 +3444,8 @@ mod tests {
             Command::Help(HelpTopic::Command(Subcommand::Doc))
         );
         assert_eq!(
-            cli(&["help", "miri"]).command,
-            Command::Unsupported("miri".into())
+            cli(&["help", "report"]).command,
+            Command::Unsupported("report".into())
         );
         assert!(matches!(
             err(&["help", "zzz"]),
@@ -4220,11 +4248,18 @@ mod tests {
 
     #[test]
     fn cargo_commands_not_written_yet() {
-        for (given, name) in [("miri", "miri"), ("config", "config")] {
-            assert_eq!(
-                cli(&[given, "--whatever", "x"]).command,
-                Command::Unsupported(name.into())
-            );
+        assert_eq!(
+            cli(&["report", "--whatever", "x"]).command,
+            Command::Unsupported("report".into())
+        );
+        // And those there will not be, each with why.
+        for name in ["miri", "read-manifest", "verify-project"] {
+            for args in [&[name, "--whatever"][..], &["help", name][..]] {
+                let Command::NotProvided(why) = cli(args).command else {
+                    panic!("{args:?}");
+                };
+                assert!(why.contains(name), "{why}");
+            }
         }
     }
 

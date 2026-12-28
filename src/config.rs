@@ -37,11 +37,34 @@ pub struct Config {
     /// The files that could not be used, each with why.
     broken: Vec<String>,
     /// Each file that was read, nearest first, with the directory its
-    /// relative paths start from: the one that holds its `.cargo`.
-    files: Vec<(PathBuf, Table)>,
+    /// relative paths start from (the one that holds its `.cargo`) and
+    /// its own path.
+    files: Vec<(PathBuf, Table, PathBuf)>,
     /// The directory the configuration was loaded from, which is where a
     /// relative path of the command line or the environment starts.
     cwd: PathBuf,
+}
+
+/// Where a value of the configuration is set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// A `--config` argument.
+    Cli,
+    /// The environment variable of this name.
+    Env(String),
+    /// The configuration file at this path.
+    File(PathBuf),
+}
+
+impl std::fmt::Display for Origin {
+    /// The origin as cargo's `config get --show-origin` writes it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Origin::Cli => f.write_str("--config cli option"),
+            Origin::Env(name) => write!(f, "environment variable `{name}`"),
+            Origin::File(path) => write!(f, "{}", path.display()),
+        }
+    }
 }
 
 impl Config {
@@ -68,7 +91,7 @@ impl Config {
                 Ok(mut table) => {
                     absolute_paths(&mut table, &file);
                     let base = file.parent().and_then(Path::parent).unwrap_or(cwd);
-                    read.push((base.to_path_buf(), table.clone()));
+                    read.push((base.to_path_buf(), table.clone(), file.clone()));
                     merge(&mut root, table);
                 }
                 Err(why) => broken.push(format!(
@@ -109,8 +132,27 @@ impl Config {
         if find(&self.cli) || std::env::var_os(env_name(&keys.join("."))).is_some() {
             return self.cwd.clone();
         }
-        let file = self.files.iter().find(|(_, table)| find(table));
-        file.map_or_else(|| self.cwd.clone(), |(base, _)| base.clone())
+        let file = self.files.iter().find(|(_, table, _)| find(table));
+        file.map_or_else(|| self.cwd.clone(), |(base, _, _)| base.clone())
+    }
+
+    /// Everything that is set, the command line's values included and the
+    /// environment left out: what [`Config::get`] looks into.
+    pub fn merged(&self) -> &Table {
+        &self.root
+    }
+
+    /// What each place sets, the one that wins first: the `--config`
+    /// arguments when there are some, then each file from the nearest.
+    pub fn layers(&self) -> Vec<(Origin, &Table)> {
+        let mut layers = Vec::new();
+        if !self.cli.is_empty() {
+            layers.push((Origin::Cli, &self.cli));
+        }
+        for (_, table, file) in &self.files {
+            layers.push((Origin::File(file.clone()), table));
+        }
+        layers
     }
 
     /// The configuration files that were found and could not be used, as
