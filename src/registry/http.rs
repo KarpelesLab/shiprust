@@ -405,6 +405,9 @@ pub struct Client {
     pace: Pace,
     /// How many attempts were made after a failed one.
     retries: AtomicU64,
+    /// The token of a registry that asks for one (`auth-required`), sent
+    /// as `Authorization` with every request once it is set.
+    token: std::sync::OnceLock<String>,
     /// Told about every attempt; requests are then traced.
     #[cfg(test)]
     pub observer: Option<Observer>,
@@ -424,6 +427,7 @@ impl Client {
             resolver: Arc::new(rsurl::net::from_env()),
             pace: Pace::new(connections, timeouts),
             retries: AtomicU64::new(0),
+            token: std::sync::OnceLock::new(),
             #[cfg(test)]
             observer: None,
             #[cfg(test)]
@@ -434,6 +438,18 @@ impl Client {
     /// How many attempts were made after a failed one.
     pub fn retries(&self) -> u64 {
         self.retries.load(Ordering::Relaxed)
+    }
+
+    /// Has every request from now on carry `token` in `Authorization`:
+    /// for a registry whose `config.json` says `auth-required`. The first
+    /// token given stays.
+    pub fn authorize(&self, token: String) {
+        let _ = self.token.set(token);
+    }
+
+    /// Whether [`Client::authorize`] was called.
+    pub fn authorized(&self) -> bool {
+        self.token.get().is_some()
     }
 
     /// Whether requests for `url` go through a proxy.
@@ -628,6 +644,9 @@ impl Client {
             .connect_timeout(limit)
             .read_timeout(Some(limit));
         request = self.route(request, url)?;
+        if let Some(token) = self.token.get() {
+            request = request.header("Authorization", token);
+        }
         // One validator, as cargo sends: the entity tag when there is one.
         match cached {
             Some(Validators {
@@ -759,6 +778,16 @@ fn is_timeout(e: &std::io::Error) -> bool {
         e.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
     )
+}
+
+/// Every header of a response, with its name in lower case, in the order
+/// the server sent them.
+pub fn header_names(body: &rsurl::BodyReader) -> Vec<(String, String)> {
+    body.head()
+        .headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
+        .collect()
 }
 
 /// A response header that can be kept: trimmed, not empty, on one line.

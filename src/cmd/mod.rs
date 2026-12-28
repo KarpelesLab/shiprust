@@ -37,12 +37,17 @@ mod doc;
 mod fix;
 mod fmt;
 mod install;
+mod login;
 mod metadata;
 mod new;
+mod owner;
+mod package;
 mod profile;
+mod publish;
 mod report;
 mod run;
 mod rustc;
+mod search;
 mod select;
 mod spec;
 mod test;
@@ -53,6 +58,8 @@ mod tomledit;
 mod toolchains;
 mod tree;
 mod update;
+mod vendor;
+mod yank;
 
 use crate::cli::{self, Cli, Command, Global, ToolCommand};
 use crate::config::Config;
@@ -261,6 +268,16 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Deps(command) => deps::run(&mut session, command),
         Command::Add(args) => add::add(&mut session, &args),
         Command::Remove(args) => add::remove(&mut session, &args),
+        Command::Publishing(command) => match command {
+            cli::PubCommand::Package(args) => package::package(&mut session, &args),
+            cli::PubCommand::Publish(args) => publish::publish(&mut session, &args),
+            cli::PubCommand::Login(args) => login::login(&mut session, &args),
+            cli::PubCommand::Logout(args) => login::logout(&mut session, &args),
+            cli::PubCommand::Search(args) => search::search(&mut session, &args),
+            cli::PubCommand::Owner(args) => owner::owner(&mut session, &args),
+            cli::PubCommand::Yank(args) => yank::yank(&mut session, &args),
+            cli::PubCommand::Vendor(args) => vendor::vendor(&mut session, &args),
+        },
         Command::Bench(args) => test::bench(&mut session, &args),
         Command::Clippy(args) => clippy::clippy(&mut session, &args),
         Command::Fix(args) => fix::fix(&mut session, &args),

@@ -1,0 +1,409 @@
+//! `ship package`, and the commands that talk to a registry's web API,
+//! against a registry served by the test itself on the loopback
+//! interface: nothing here reaches any other host.
+
+mod common;
+
+use common::{Sandbox, fails, ok};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+/// The archive is unpacked and built: what is unpacked is what cargo
+/// would have packaged.
+#[test]
+fn package_writes_and_verifies_the_archive() {
+    let sandbox = Sandbox::new("package");
+    let manifest = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                    description = \"a demo\"\nlicense = \"MIT\"\nexclude = [\"notes/*\"]\n";
+    sandbox.write("demo/Cargo.toml", manifest);
+    sandbox.write("demo/src/main.rs", "fn main() {}\n");
+    sandbox.write("demo/notes/todo.txt", "later\n");
+    sandbox.write("demo/.hidden", "not packaged without git\n");
+
+    let listed = ok(&mut sandbox.ship("demo", &["package", "--list"]));
+    assert_eq!(
+        listed.stdout,
+        "Cargo.lock\nCargo.toml\nCargo.toml.orig\nsrc/main.rs\n"
+    );
+
+    let target = sandbox.path("out");
+    let said = ok(&mut sandbox.ship(
+        "demo",
+        &["package", "--target-dir", target.to_str().unwrap()],
+    ));
+    for line in [
+        "warning: manifest has no documentation, homepage or repository",
+        "Packaging demo v0.1.0",
+        "Packaged 4 files, ",
+        "Verifying demo v0.1.0",
+    ] {
+        assert!(said.stderr.contains(line), "{line}:\n{}", said.stderr);
+    }
+    let krate = fs::read(target.join("package/demo-0.1.0.crate")).unwrap();
+    // gzip, with the name of the file in its header, as cargo's.
+    assert_eq!(krate[..4], [0x1f, 0x8b, 8, 8]);
+    assert_eq!(&krate[10..27], b"demo-0.1.0.crate\0");
+
+    // What the verification unpacked from it.
+    let unpacked = target.join("package/demo-0.1.0");
+    let read = |name: &str| fs::read_to_string(unpacked.join(name)).unwrap();
+    assert_eq!(read("Cargo.toml.orig"), manifest);
+    let rewritten = read("Cargo.toml");
+    assert!(
+        rewritten.ends_with(
+            "[package]\nedition = \"2021\"\nname = \"demo\"\nversion = \"0.1.0\"\n\
+             build = false\nexclude = [\"notes/*\"]\nautolib = false\nautobins = false\n\
+             autoexamples = false\nautotests = false\nautobenches = false\n\
+             description = \"a demo\"\nreadme = false\nlicense = \"MIT\"\n\n\
+             [[bin]]\nname = \"demo\"\npath = \"src/main.rs\"\n"
+        ),
+        "{rewritten}"
+    );
+    assert!(read("Cargo.lock").contains("name = \"demo\""));
+    assert!(!unpacked.join("notes").exists());
+    assert!(!unpacked.join(".hidden").exists());
+
+    // A package that does not build is not a package.
+    sandbox.write("demo/src/main.rs", "fn main() { nothing() }\n");
+    fails(
+        &mut sandbox.ship(
+            "demo",
+            &["package", "--target-dir", target.to_str().unwrap()],
+        ),
+        101,
+        "failed to verify package tarball",
+    );
+}
+
+/// One request a [`Registry`] received.
+struct Request {
+    method: String,
+    path: String,
+    /// The header lines, in lower case.
+    headers: Vec<String>,
+    body: Vec<u8>,
+}
+
+/// A registry on the loopback interface: a sparse index that has what was
+/// published to it, and a web API that agrees to everything.
+struct Registry {
+    url: String,
+    requests: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Registry {
+    fn start() -> Registry {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (shared, base) = (requests.clone(), url.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (shared, base) = (shared.clone(), base.clone());
+                std::thread::spawn(move || serve(stream, &shared, &base));
+            }
+        });
+        Registry { url, requests }
+    }
+
+    /// The requests for the web API, as `METHOD path`.
+    fn api_calls(&self) -> Vec<String> {
+        let requests = self.requests.lock().unwrap();
+        requests
+            .iter()
+            .filter(|request| request.path.starts_with("/api/"))
+            .map(|request| format!("{} {}", request.method, request.path))
+            .collect()
+    }
+}
+
+fn serve(mut stream: TcpStream, requests: &Mutex<Vec<Request>>, base: &str) {
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head.lines();
+    let mut first = lines.next().unwrap_or("").split(' ');
+    let method = first.next().unwrap_or("").to_string();
+    let path = first.next().unwrap_or("").to_string();
+    let headers: Vec<String> = lines
+        .filter(|line| !line.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let length = headers
+        .iter()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    if stream.read_exact(&mut body).is_err() {
+        return;
+    }
+    let (status, answer) = {
+        let mut requests = requests.lock().unwrap();
+        let published = requests
+            .iter()
+            .any(|request| request.path == "/api/v1/crates/new");
+        let answer = match (method.as_str(), path.as_str()) {
+            ("GET", "/config.json") => {
+                (200, format!("{{\"dl\":\"{base}/dl\",\"api\":\"{base}\"}}"))
+            }
+            ("GET", "/de/mo/demo") if published => (
+                200,
+                format!(
+                    "{{\"name\":\"demo\",\"vers\":\"0.1.0\",\"deps\":[],\"cksum\":\"{}\",\
+                     \"features\":{{}},\"yanked\":false}}\n",
+                    "0".repeat(64)
+                ),
+            ),
+            ("PUT", "/api/v1/crates/new") => (200, "{\"warnings\":{}}".to_string()),
+            ("DELETE", "/api/v1/crates/demo/0.1.0/yank") => (200, "{\"ok\":true}".to_string()),
+            ("GET", "/api/v1/crates/demo/owners") => (
+                200,
+                "{\"users\":[{\"id\":1,\"login\":\"alice\",\"name\":\"Alice A\"}]}".to_string(),
+            ),
+            ("PUT", "/api/v1/crates/demo/owners") => {
+                (403, "{\"errors\":[{\"detail\":\"not yours\"}]}".to_string())
+            }
+            ("GET", path) if path.starts_with("/api/v1/crates?") => (
+                200,
+                "{\"crates\":[{\"name\":\"demo\",\"max_version\":\"0.1.0\",\
+                 \"description\":\"a\\ndemo\"},{\"name\":\"demonstration\",\
+                 \"max_version\":\"2.0.0\",\"description\":null}],\"meta\":{\"total\":12}}"
+                    .to_string(),
+            ),
+            _ => (404, String::new()),
+        };
+        requests.push(Request {
+            method,
+            path,
+            headers,
+            body,
+        });
+        answer
+    };
+    let _ = stream.write_all(
+        format!(
+            "HTTP/1.1 {status} Whatever\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+            answer.len()
+        )
+        .as_bytes(),
+    );
+}
+
+/// `ship <args>` for the registry `loop`, which the environment names.
+fn ship(sandbox: &Sandbox, registry: &Registry, args: &[&str]) -> Command {
+    let mut cmd = sandbox.ship("demo", args);
+    cmd.env("CARGO_NET_OFFLINE", "false")
+        .env(
+            "CARGO_REGISTRIES_LOOP_INDEX",
+            format!("sparse+{}/", registry.url),
+        )
+        .env_remove("CARGO_REGISTRIES_LOOP_TOKEN")
+        .env_remove("CARGO_REGISTRY_TOKEN");
+    cmd
+}
+
+#[test]
+fn login_publish_yank_owner_and_search() {
+    const TOKEN: &str = "a-token-for-the-test";
+    let sandbox = Sandbox::new("publish");
+    let registry = Registry::start();
+    sandbox.package(
+        "demo",
+        "demo",
+        "description = \"a demo\"\nlicense = \"MIT\"\nrepository = \"https://example.com/demo\"\n",
+    );
+    sandbox.write("demo/src/lib.rs", "");
+    let target = sandbox.path("out");
+    let target = target.to_str().unwrap();
+    let publish = [
+        "publish",
+        "--registry",
+        "loop",
+        "--no-verify",
+        "--target-dir",
+        target,
+    ];
+
+    // Without a token nothing is uploaded; a dry run needs none.
+    fails(
+        &mut ship(&sandbox, &registry, &publish),
+        101,
+        "no token found for `loop`",
+    );
+    let said = ok(ship(&sandbox, &registry, &publish).arg("--dry-run"));
+    assert!(
+        said.stderr.contains("aborting upload due to dry run"),
+        "{}",
+        said.stderr
+    );
+    assert!(registry.api_calls().is_empty());
+
+    // The token goes from standard input into the credentials file, and
+    // is not shown.
+    let mut login = ship(&sandbox, &registry, &["login", "--registry", "loop"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = login.stdin.take().unwrap();
+    stdin.write_all(format!("{TOKEN}\n").as_bytes()).unwrap();
+    drop(stdin);
+    let output = login.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("Login token for `loop` saved"), "{said}");
+    assert!(said.contains("/me below"), "{said}");
+    assert!(!said.contains(TOKEN), "{said}");
+    let credentials = sandbox.path("cargo-home/credentials.toml");
+    assert_eq!(
+        fs::read_to_string(&credentials).unwrap(),
+        format!("[registries.loop]\ntoken = \"{TOKEN}\"\n")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&credentials).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // The upload, in cargo's framing, and the wait for the index.
+    let said = ok(&mut ship(&sandbox, &registry, &publish));
+    for line in [
+        "Uploading demo v0.1.0",
+        "Uploaded demo v0.1.0 to registry `loop`",
+        "Published demo v0.1.0 at registry `loop`",
+    ] {
+        assert!(said.stderr.contains(line), "{line}:\n{}", said.stderr);
+    }
+    assert!(!said.stderr.contains(TOKEN));
+    {
+        let requests = registry.requests.lock().unwrap();
+        let put = requests
+            .iter()
+            .find(|request| request.path == "/api/v1/crates/new")
+            .unwrap();
+        assert_eq!(put.method, "PUT");
+        for header in [
+            format!("authorization: {TOKEN}"),
+            "accept: application/json".to_string(),
+            "content-type: application/octet-stream".to_string(),
+        ] {
+            assert!(put.headers.contains(&header), "{header}: {:?}", put.headers);
+        }
+        let agent = put
+            .headers
+            .iter()
+            .find(|line| line.starts_with("user-agent:"));
+        assert!(agent.is_some_and(|line| line.starts_with("user-agent: ship/")));
+        let length =
+            |at: usize| u32::from_le_bytes(put.body[at..at + 4].try_into().unwrap()) as usize;
+        let json = length(0);
+        assert_eq!(
+            String::from_utf8_lossy(&put.body[4..4 + json]),
+            "{\"name\":\"demo\",\"vers\":\"0.1.0\",\"deps\":[],\"features\":{},\"authors\":[],\
+             \"description\":\"a demo\",\"documentation\":null,\"homepage\":null,\
+             \"readme\":null,\"readme_file\":null,\"keywords\":[],\"categories\":[],\
+             \"license\":\"MIT\",\"license_file\":null,\
+             \"repository\":\"https://example.com/demo\",\"badges\":{},\"links\":null,\
+             \"rust_version\":null}"
+        );
+        let krate = &put.body[8 + json..];
+        assert_eq!(length(4 + json), krate.len());
+        let written = fs::read(sandbox.path("out/package/demo-0.1.0.crate")).unwrap();
+        assert_eq!(krate, written);
+        // Only the API is given the token.
+        for request in requests.iter() {
+            let sent = request
+                .headers
+                .iter()
+                .any(|line| line.starts_with("authorization:"));
+            assert_eq!(sent, request.path.starts_with("/api/"), "{}", request.path);
+        }
+    }
+
+    // It is there now.
+    fails(
+        &mut ship(&sandbox, &registry, &publish),
+        101,
+        "crate demo@0.1.0 already exists on `loop` index",
+    );
+
+    let said = ok(&mut ship(
+        &sandbox,
+        &registry,
+        &["yank", "--registry", "loop", "--version", "0.1.0"],
+    ));
+    assert!(said.stderr.contains("Yank demo@0.1.0"), "{}", said.stderr);
+    let said = ok(&mut ship(
+        &sandbox,
+        &registry,
+        &["owner", "--registry", "loop", "--list"],
+    ));
+    assert_eq!(said.stdout, "alice (Alice A)\n");
+    // What the registry refuses is said as the registry says it.
+    fails(
+        &mut ship(
+            &sandbox,
+            &registry,
+            &["owner", "--registry", "loop", "--add", "bob"],
+        ),
+        101,
+        "the remote server responded with an error (status 403 Forbidden): not yours",
+    );
+    let said = ok(&mut ship(
+        &sandbox,
+        &registry,
+        &["search", "--registry", "loop", "de", "mo", "--limit", "2"],
+    ));
+    assert_eq!(
+        said.stdout,
+        "demo = \"0.1.0\"             # a demo\ndemonstration = \"2.0.0\"\n\
+         ... and 10 crates more (use --limit N to see more)\n"
+    );
+    let calls = registry.api_calls();
+    assert_eq!(
+        calls[1..],
+        [
+            "DELETE /api/v1/crates/demo/0.1.0/yank",
+            "GET /api/v1/crates/demo/owners",
+            "PUT /api/v1/crates/demo/owners",
+            "GET /api/v1/crates?q=de%2Bmo&per_page=2",
+        ],
+        "{calls:?}"
+    );
+
+    // Logged out, the token is gone.
+    let said = ok(&mut ship(
+        &sandbox,
+        &registry,
+        &["logout", "--registry", "loop"],
+    ));
+    assert!(
+        said.stderr
+            .contains("token for `loop` has been removed from local storage"),
+        "{}",
+        said.stderr
+    );
+    assert!(!fs::read_to_string(&credentials).unwrap().contains(TOKEN));
+    fails(
+        &mut ship(
+            &sandbox,
+            &registry,
+            &["yank", "--registry", "loop", "--version", "0.1.0"],
+        ),
+        101,
+        "no token found for `loop`",
+    );
+}

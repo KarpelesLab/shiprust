@@ -28,7 +28,7 @@
 //! - Messages that cargo completes from the workspace (the packages a bare
 //!   `-p` could name, the binaries a bare `--bin` could name) stop before
 //!   that list: the workspace is not known here.
-//! - The other cargo commands (`fix`, `publish`, ...) are known by
+//! - The other cargo commands (`fix`, `info`, ...) are known by
 //!   name only ([`Command::Unsupported`]).
 //! - `clippy` and `fmt` are commands of `ship` itself (in cargo they are
 //!   `cargo-clippy` and `cargo-fmt`, with parsers of their own): `ship fmt
@@ -41,6 +41,12 @@ mod tools;
 
 pub use tools::{Action, InstallArgs, NewArgs, RustupArgs, Tool, ToolCommand, UninstallArgs};
 mod deps;
+mod publish;
+
+pub use publish::{
+    LoginArgs, OwnerArgs, PackageArgs, PubCommand, PubKind, PublishArgs, RegistryArgs, SearchArgs,
+    VendorArgs, YankArgs,
+};
 
 pub use deps::{
     DepsCommand, DepsKind, FetchArgs, LocateArgs, LockfileArgs, MetadataArgs, PkgidArgs, TreeArgs,
@@ -132,6 +138,8 @@ pub enum Command {
     Add(AddArgs),
     /// `ship remove` (`rm`).
     Remove(RemoveArgs),
+    /// A command about packaging or a registry: `package`, `publish`, ...
+    Publishing(PubCommand),
     /// `ship gc`, with everything after `gc` untouched: it parses its own.
     Gc(Vec<OsString>),
     /// `ship install`, `uninstall`, `new`, `init`, `toolchain`, `component`
@@ -189,6 +197,8 @@ pub enum Subcommand {
     Add,
     /// `remove`.
     Remove,
+    /// A command about packaging or a registry: `package`, `publish`, ...
+    Publishing(PubKind),
 }
 
 impl Subcommand {
@@ -209,6 +219,7 @@ impl Subcommand {
             Subcommand::Clean => "clean",
             Subcommand::Update => "update",
             Subcommand::Deps(kind) => kind.name(),
+            Subcommand::Publishing(kind) => kind.name(),
             Subcommand::Add => "add",
             Subcommand::Remove => "remove",
         }
@@ -231,6 +242,7 @@ impl Subcommand {
             Subcommand::Clean => "ship clean [OPTIONS]",
             Subcommand::Update => "ship update [OPTIONS] [SPEC]...",
             Subcommand::Deps(kind) => kind.usage(),
+            Subcommand::Publishing(kind) => kind.usage(),
             Subcommand::Add => {
                 "ship add [OPTIONS] <DEP>[@<VERSION>] ...\n       \
                  ship add [OPTIONS] --path <PATH> ...\n       \
@@ -863,6 +875,7 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                 Subcommand::Clippy | Subcommand::Fmt => Mode::DashDash,
                 Subcommand::Update | Subcommand::Add | Subcommand::Remove => Mode::Specs,
                 Subcommand::Deps(kind) => kind.mode(),
+                Subcommand::Publishing(kind) => kind.mode(),
             };
             let usage = sub.usage();
             let parsed = parse_options(&options(sub), rest, mode, usage)?;
@@ -881,6 +894,9 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                 Subcommand::Deps(kind) => {
                     return finish(global, unstable, deps::args(kind, &parsed, usage)?, cli);
                 }
+                Subcommand::Publishing(kind) => {
+                    return finish(global, unstable, publish::args(kind, &parsed, usage)?, cli);
+                }
                 Subcommand::Add => {
                     return finish(global, unstable, add_args(&parsed, usage)?, cli);
                 }
@@ -896,6 +912,7 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                 | Subcommand::Update
                 | Subcommand::Add
                 | Subcommand::Remove
+                | Subcommand::Publishing(_)
                 | Subcommand::Deps(_) => {
                     unreachable!("handled above")
                 }
@@ -1067,6 +1084,7 @@ const COMMANDS: &[CommandInfo] = {
     use Subcommand as S;
     use CommandKind::Tool as T;
     use DepsKind as D;
+    use PubKind as P;
     &[
         command("build", Some("b"), Build(S::Build), "Compile a local package and all of its dependencies"),
         command("check", Some("c"), Build(S::Check), "Check a local package and all of its dependencies for errors"),
@@ -1086,6 +1104,14 @@ const COMMANDS: &[CommandInfo] = {
         command("locate-project", None, Build(S::Deps(D::LocateProject)), "Print the location of a Cargo.toml file"),
         command("add", None, Build(S::Add), "Add dependencies to a Cargo.toml manifest file"),
         command("remove", Some("rm"), Build(S::Remove), "Remove dependencies from a Cargo.toml manifest file"),
+        command("package", None, Build(S::Publishing(P::Package)), "Assemble the local package into a distributable tarball"),
+        command("publish", None, Build(S::Publishing(P::Publish)), "Upload a package to the registry"),
+        command("login", None, Build(S::Publishing(P::Login)), "Log in to a registry"),
+        command("logout", None, Build(S::Publishing(P::Logout)), "Remove an API token from the registry locally"),
+        command("search", None, Build(S::Publishing(P::Search)), "Search packages in the registry. Default registry is crates.io"),
+        command("owner", None, Build(S::Publishing(P::Owner)), "Manage the owners of a crate on the registry"),
+        command("yank", None, Build(S::Publishing(P::Yank)), "Remove a pushed crate from the index"),
+        command("vendor", None, Build(S::Publishing(P::Vendor)), "Vendor all dependencies for a project locally"),
         command("gc", None, Gc, "Remove old build artifacts"),
         command("install", None, T(Tool::Install), "Install a Rust binary"),
         command("uninstall", None, T(Tool::Uninstall), "Remove a Rust binary"),
@@ -1099,20 +1125,12 @@ const COMMANDS: &[CommandInfo] = {
         command("config", None, NotYet, "Inspect configuration values"),
         command("fix", None, Build(S::Fix), "Automatically fix lint warnings reported by rustc"),
         command("info", None, NotYet, "Display information about a package"),
-        command("login", None, NotYet, "Log in to a registry"),
-        command("logout", None, NotYet, "Remove an API token from the registry locally"),
         command("miri", None, NotYet, "Run a package under the Miri interpreter"),
-        command("owner", None, NotYet, "Manage the owners of a crate on the registry"),
-        command("package", None, NotYet, "Assemble the local package into a tarball"),
-        command("publish", None, NotYet, "Upload a package to the registry"),
         command("read-manifest", None, NotYet, "Print a Cargo.toml manifest as JSON"),
         command("report", None, NotYet, "Generate and display various kinds of reports"),
         command("rustc", None, Build(S::Rustc), "Compile a package, and pass extra options to the compiler"),
         command("rustdoc", None, Build(S::Rustdoc), "Build a package's documentation, using specified custom flags"),
-        command("search", None, NotYet, "Search packages in the registry"),
-        command("vendor", None, NotYet, "Vendor all dependencies for a project locally"),
         command("verify-project", None, NotYet, "Check correctness of crate manifest"),
-        command("yank", None, NotYet, "Remove a pushed crate from the index"),
     ]
 };
 
@@ -1327,6 +1345,20 @@ enum Id {
     Rename,
     Dev,
     BuildDep,
+    NoVerify,
+    NoMetadata,
+    AllowDirty,
+    ExcludeLockfile,
+    Token,
+    Limit,
+    OwnerAdd,
+    OwnerRemove,
+    YankVersion,
+    Undo,
+    NoDelete,
+    Sync,
+    RespectSourceConfig,
+    VersionedDirs,
 }
 
 /// What follows an option.
@@ -1592,6 +1624,7 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         Clean => return clean_options(),
         Update => return update_options(),
         Subcommand::Deps(kind) => return deps::options(kind),
+        Subcommand::Publishing(kind) => return publish::options(kind),
         Subcommand::Add => return add_options(),
         Subcommand::Remove => return remove_options(),
         _ => {}
@@ -3235,6 +3268,7 @@ fn command_help(sub: Subcommand) -> String {
         }
         Subcommand::Update => text.push_str("\nArguments:\n  [SPEC]...  Package to update\n"),
         Subcommand::Deps(kind) => text.push_str(kind.arguments()),
+        Subcommand::Publishing(kind) => text.push_str(kind.arguments()),
         Subcommand::Add => text.push_str(
             "\nArguments:\n  [DEP_ID]...  Reference to a package to add as a dependency\n",
         ),
@@ -4187,7 +4221,7 @@ mod tests {
 
     #[test]
     fn cargo_commands_not_written_yet() {
-        for (given, name) in [("miri", "miri"), ("publish", "publish")] {
+        for (given, name) in [("miri", "miri"), ("config", "config")] {
             assert_eq!(
                 cli(&[given, "--whatever", "x"]).command,
                 Command::Unsupported(name.into())

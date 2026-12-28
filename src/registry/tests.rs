@@ -116,6 +116,8 @@ struct State {
     failures: HashMap<String, (u16, usize)>,
     /// Path → status to answer always.
     statuses: HashMap<String, u16>,
+    /// The `Authorization` a request must carry not to be answered 401.
+    token: Option<String>,
     /// Send `Last-Modified` (this value) instead of `ETag`.
     last_modified: Option<String>,
     /// Compress bodies for clients that accept gzip.
@@ -276,6 +278,10 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
                     Some(*status)
                 }
                 _ => state.statuses.get(&path).copied(),
+            };
+            let failure = match &state.token {
+                Some(token) if header("authorization").as_ref() != Some(token) => Some(401),
+                _ => failure,
             };
             let answer = match (failure, state.files.get(&path)) {
                 (Some(status), _) => (status, String::new(), Vec::new()),
@@ -1791,8 +1797,13 @@ fn says_what_is_not_supported() {
         br#"{"dl":"http://x/","auth-required":true}"#,
     );
     let krate = server.publish_one("demo", "0.1.0");
+    // Without a token for it, nothing is asked of it.
     let error = server.registry(&temp).download(&krate).unwrap_err();
-    assert!(matches!(error, Error::Unsupported(_)), "{error}");
+    assert!(
+        error.to_string().contains("requires authentication"),
+        "{error}"
+    );
+    assert!(server.requests("/crates/demo/0.1.0/download").is_empty());
 
     // An index over HTTPS must not send downloads to plain HTTP.
     let config = RegistryConfig {
@@ -1804,6 +1815,55 @@ fn says_what_is_not_supported() {
     *registry.config.lock().unwrap() = Some(Arc::new(config));
     let error = registry.download(&krate).unwrap_err().to_string();
     assert!(error.contains("not an https URL"), "{error}");
+}
+
+/// A registry whose `config.json` says `auth-required` gets the token of
+/// its `[registries]` entry with the index and the crate requests; one
+/// that does not say so never sees a token.
+#[test]
+fn sends_the_token_only_to_a_registry_that_requires_it() {
+    let temp = Temp::new("token");
+    for required in [true, false] {
+        let server = Server::start();
+        if required {
+            server.put(
+                "/config.json",
+                format!(
+                    "{{\"dl\":\"{}/crates\",\"auth-required\":true}}",
+                    server.url
+                )
+                .as_bytes(),
+            );
+        }
+        let krate = server.publish_one("demo", "0.1.0");
+        if required {
+            // Even `config.json` is refused without the token.
+            server.state().token = Some("sekret-token".into());
+        }
+        let index = format!("sparse+{}/", server.url);
+        let cfg = Config::from_toml(&format!(
+            "[registries.private]\nindex = \"{index}\"\ntoken = \"sekret-token\"\n"
+        ))
+        .unwrap();
+        let mut options = server.options(&temp);
+        options.root = temp.0.join(format!("registry-{required}"));
+        options.registries = vec![("private".into(), index)];
+        options.credentials = Some(Arc::new(cfg));
+        let registry = Registry::with_options(options);
+        assert!(matches!(registry.query("demo").unwrap(), Lookup::Found(_)));
+        registry.download(&krate).unwrap();
+        for path in ["/de/mo/demo", "/crates/demo/0.1.0/download"] {
+            let heads = server.requests(path);
+            let sent = |head: &String| {
+                head.lines()
+                    .any(|line| line.eq_ignore_ascii_case("authorization: sekret-token"))
+            };
+            assert_eq!(heads.last().map(sent), Some(required), "{path}");
+            if !required {
+                assert!(!heads.iter().any(sent), "{path}");
+            }
+        }
+    }
 }
 
 // ─── The real crates.io ─────────────────────────────────────────────────

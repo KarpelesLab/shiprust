@@ -111,9 +111,17 @@
 //!
 //! Each of these is an [`Error::Unsupported`]: a registry with a git index
 //! (`registries.crates-io.protocol = "git"`, an index URL without
-//! `sparse+`), a registry that requires authentication (`auth-required`
-//! in its `config.json`; no token is ever sent), the replacement of a
-//! source other than crates.io, and a replacement by a git repository.
+//! `sparse+`), the replacement of a source other than crates.io, and a
+//! replacement by a git repository.
+//!
+//! # Authentication and the web API
+//!
+//! A registry whose `config.json` says `auth-required` gets the token of
+//! [`auth`] in the `Authorization` header of every request for its index
+//! and its crate files; one that answers 401 for `config.json` itself is
+//! asked again with the token. No other registry is ever sent a token by
+//! this module. [`api`] is the registry's web API (publish, yank, owners,
+//! search), which `ship publish` and its like use.
 //!
 //! # Configuration
 //!
@@ -124,6 +132,8 @@
 //! - The proxy environment variables (`https_proxy`, `no_proxy`, ...) are
 //!   honoured.
 
+pub mod api;
+pub mod auth;
 pub mod cache;
 pub mod http;
 pub mod index;
@@ -240,6 +250,10 @@ pub struct Options {
     /// The directory of unpacked packages that replaces crates.io
     /// (`[source.<name>] directory`), for the resolver.
     pub replacement: Option<PathBuf>,
+    /// The configuration, where the token of a registry that requires
+    /// authentication is looked for ([`auth`]); without it no token is
+    /// ever sent.
+    pub credentials: Option<Arc<Config>>,
 }
 
 impl Options {
@@ -255,6 +269,7 @@ impl Options {
             registries: Vec::new(),
             local: None,
             replacement: None,
+            credentials: None,
         }
     }
 
@@ -327,6 +342,7 @@ impl Options {
         let home = crate::config::cargo_home()
             .ok_or_else(|| Error::Other("cannot find the cargo home directory".into()))?;
         let mut options = Options::new(home.join("ship").join("registry").join("crates.io"));
+        options.credentials = Some(Arc::new(cfg.clone()));
         options.offline = setting("net.offline", "CARGO_NET_OFFLINE")
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1"));
         if cfg.ship("registry-connections").is_some() {
@@ -656,14 +672,35 @@ impl Registry {
             .map_err(|_| Error::Other("config.json is not valid UTF-8".into()))?;
         let config = RegistryConfig::parse(&text)?;
         if config.auth_required {
-            return Err(Error::Unsupported(format!(
-                "a registry that requires authentication ({})",
-                self.options.index_url
-            )));
+            self.authorize()?;
         }
         let config = Arc::new(config);
         *slot = Some(config.clone());
         Ok(config)
+    }
+
+    /// Has the requests carry the token of this registry, which requires
+    /// authentication: cargo's error when no token is found for it.
+    fn authorize(&self) -> Result<(), Error> {
+        if self.client.authorized() {
+            return Ok(());
+        }
+        let token = self
+            .options
+            .credentials
+            .as_ref()
+            .and_then(|cfg| auth::token_for_index(cfg, &self.options, &self.options.index_url));
+        match token {
+            Some(token) => {
+                self.client.authorize(token);
+                Ok(())
+            }
+            None => Err(Error::Other(format!(
+                "the registry at {} requires authentication, and no token was found for it; \
+                 run `ship login --registry <name>` or set `CARGO_REGISTRIES_<NAME>_TOKEN`",
+                self.options.index_url
+            ))),
+        }
     }
 
     /// The versions of the crate `name`, from its index file.
@@ -728,7 +765,25 @@ impl Registry {
     /// index URL), through the cache, and how many bytes were received for
     /// it. `None` when the index has no such file. `what` names the file in
     /// an [`Error::Offline`].
+    ///
+    /// A registry that requires authentication answers 401 to a request
+    /// without the token (for its `config.json` already, which is where
+    /// it says so): it is then asked again, with the token of this
+    /// registry if there is one.
     fn index_file(&self, path: &str, what: &str) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        match self.index_file_once(path, what) {
+            Err(Error::Other(message))
+                if message.contains("HTTP status 401") && !self.client.authorized() =>
+            {
+                self.authorize()?;
+                self.index_file_once(path, what)
+            }
+            other => other,
+        }
+    }
+
+    /// [`Registry::index_file`], asked once.
+    fn index_file_once(&self, path: &str, what: &str) -> Result<Option<(Vec<u8>, u64)>, Error> {
         if let Some(local) = &self.options.local {
             let file = local.join("index").join(path);
             return match fs::read(&file) {
