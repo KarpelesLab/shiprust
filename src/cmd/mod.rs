@@ -113,9 +113,8 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Test(args) => test::test(&mut session, &args),
         Command::Clean(args) => clean::clean(&mut session, &args),
         Command::Update(args) => update::update(&mut session, &args),
-        Command::Bench(_) | Command::Clippy(_) | Command::Fmt(_) => {
-            Err(Failure::new("not supported yet"))
-        }
+        Command::Bench(args) => test::bench(&mut session, &args),
+        Command::Clippy(_) | Command::Fmt(_) => Err(Failure::new("not supported yet")),
         Command::Gc(args) => gc::main(&session.ctx, &args).map_err(Failure::from),
         Command::Unsupported(name) => {
             // Not an `error:` line: the command is right, `ship` is behind.

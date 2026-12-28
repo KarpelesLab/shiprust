@@ -275,6 +275,7 @@ pub fn prepare(
     let profile = match args.profile_name() {
         Some(name) => name.to_string(),
         None if intent == Intent::Test => "test".to_string(),
+        None if intent == Intent::Bench => "bench".to_string(),
         None => "dev".to_string(),
     };
     super::profile::apply(cfg, &mut ws, &profile, shell)?;

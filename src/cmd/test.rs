@@ -8,6 +8,10 @@
 //! `--no-fail-fast`. A failure ends with cargo's line saying how to run
 //! that executable again, and status 101.
 //!
+//! `ship bench` is the same with the benchmarks: the targets with `bench =
+//! true`, built with the `bench` profile, each run with `--bench` after
+//! its other arguments, as cargo runs them.
+//!
 //! Documentation tests are not supported yet: a note says so when a
 //! selected package has a library whose doc-tests cargo would run.
 
@@ -55,11 +59,23 @@ fn rerun_args(artifact: &Artifact, with_package: bool) -> String {
 
 /// `ship test`.
 pub fn test(session: &mut Session, args: &TestArgs) -> Outcome {
-    let prepared = compile::prepare(session, &args.build, Intent::Test)?;
+    run(session, args, Intent::Test)
+}
+
+/// `ship bench`.
+pub fn bench(session: &mut Session, args: &TestArgs) -> Outcome {
+    run(session, args, Intent::Bench)
+}
+
+/// Builds the tests (or, for [`Intent::Bench`], the benchmarks) and runs
+/// them.
+fn run(session: &mut Session, args: &TestArgs, intent: Intent) -> Outcome {
+    let bench = intent == Intent::Bench;
+    let prepared = compile::prepare(session, &args.build, intent)?;
     if !args.no_run {
         prepared.no_runner(&session.ctx.cfg)?;
     }
-    let roots = select::targets(&prepared.packages, &args.build.targets, Intent::Test)?;
+    let roots = select::targets(&prepared.packages, &args.build.targets, intent)?;
     let outcome = compile::build(session, &prepared, &args.build, roots, Lower::Everything)?;
     if outcome.status != build::Status::Success {
         return Err(compile::failed(&outcome));
@@ -83,6 +99,9 @@ pub fn test(session: &mut Session, args: &TestArgs) -> Outcome {
     test_args.extend(args.args.iter().cloned());
     if quiet {
         test_args.push("--quiet".into());
+    }
+    if bench {
+        test_args.push("--bench".into());
     }
     let priority = Priority::from_config(&session.ctx.cfg);
     let with_package = prepared.packages.needs_package_flag(&prepared.resolved);
@@ -145,7 +164,7 @@ pub fn test(session: &mut Session, args: &TestArgs) -> Outcome {
     }
 
     // Only what the default selection would have run is missed.
-    if args.build.targets.is_default() && !args.no_run {
+    if args.build.targets.is_default() && !args.no_run && !bench {
         let libs: Vec<&str> = prepared
             .packages
             .members
@@ -164,7 +183,8 @@ pub fn test(session: &mut Session, args: &TestArgs) -> Outcome {
     match failures.as_slice() {
         [] => Ok(ExitCode::SUCCESS),
         [(rerun, cause)] => {
-            let mut message = format!("test failed, to rerun pass `{rerun}`");
+            let what = if bench { "bench" } else { "test" };
+            let mut message = format!("{what} failed, to rerun pass `{rerun}`");
             if let Some(cause) = cause {
                 message.push_str(&format!("\n\nCaused by:\n  {cause}"));
             }
