@@ -16,8 +16,11 @@
 //! `build.rustdocflags` are passed on, the first that is set.
 //!
 //! `--open` shows the first documented crate with the program of
-//! `doc.browser` or `BROWSER`, else with the system's way of opening a
-//! file (`xdg-open`, `open`, `start`).
+//! `doc.browser`, else of `BROWSER` (cargo's order), else with the
+//! system's way of opening a file: `xdg-open` then `gio open`, `open` on
+//! macOS, `cmd /C start ""` on Windows. A program that is missing or
+//! fails is a warning, and the `Opening` line has said where the page
+//! is: the documentation is made either way.
 //!
 //! # What differs from cargo
 //!
@@ -69,9 +72,13 @@ pub(super) fn targets(packages: &select::Packages, filter: &Targets) -> Result<R
         .collect())
 }
 
-/// The program that shows `page`, and its arguments: `doc.browser`, then
-/// `BROWSER`, then what the system opens files with.
-fn opener(session: &Session, page: &Path) -> (PathBuf, Vec<std::ffi::OsString>) {
+/// A program and the arguments that come before the page.
+type Opener = (PathBuf, Vec<std::ffi::OsString>);
+
+/// The program chosen to show the pages, if one is: `doc.browser` (a
+/// string or a list of the program and its arguments; `CARGO_DOC_BROWSER`
+/// too, as any configuration key), then `BROWSER`.
+fn browser(session: &Session) -> Option<Opener> {
     let configured = match session.ctx.cfg.get("doc.browser") {
         Some(toml::Value::String(program)) => Some((PathBuf::from(program), Vec::new())),
         Some(toml::Value::Array(words)) => {
@@ -82,21 +89,80 @@ fn opener(session: &Session, page: &Path) -> (PathBuf, Vec<std::ffi::OsString>) 
         }
         _ => None,
     };
-    let browser = configured.or_else(|| {
+    configured.or_else(|| {
         let program = std::env::var_os("BROWSER").filter(|value| !value.is_empty())?;
         Some((PathBuf::from(program), Vec::new()))
-    });
-    let (program, mut args): (PathBuf, Vec<std::ffi::OsString>) = match browser {
-        Some(browser) => browser,
-        None if cfg!(windows) => (
+    })
+}
+
+/// What the system opens a file with, the first that exists: `cmd /C
+/// start ""` on Windows (the empty title keeps a quoted path from being
+/// taken for one), `open` on macOS, elsewhere `xdg-open`, then `gio
+/// open`.
+fn system_openers() -> Vec<Opener> {
+    if cfg!(windows) {
+        vec![(
             PathBuf::from("cmd"),
             vec!["/C".into(), "start".into(), "".into()],
-        ),
-        None if cfg!(target_os = "macos") => (PathBuf::from("open"), Vec::new()),
-        None => (PathBuf::from("xdg-open"), Vec::new()),
+        )]
+    } else if cfg!(target_os = "macos") {
+        vec![(PathBuf::from("open"), Vec::new())]
+    } else {
+        vec![
+            (PathBuf::from("xdg-open"), Vec::new()),
+            (PathBuf::from("gio"), vec!["open".into()]),
+        ]
+    }
+}
+
+/// Shows `page`. Not being able to is a warning, never a failure: the
+/// pages are written, and the `Opening` line says where.
+fn open_page(session: &mut Session, page: &Path) {
+    let run = |(program, arguments): &Opener| {
+        std::process::Command::new(program)
+            .args(arguments)
+            .arg(page)
+            .stdin(std::process::Stdio::null())
+            .status()
     };
-    args.push(page.into());
-    (program, args)
+    let shown = |(program, arguments): &Opener| {
+        let mut words = vec![program.display().to_string()];
+        words.extend(arguments.iter().map(|a| a.to_string_lossy().into_owned()));
+        words.retain(|word| !word.is_empty());
+        words.join(" ")
+    };
+    if let Some(browser) = browser(session) {
+        // The one that was chosen, and no other.
+        match run(&browser) {
+            Ok(status) if status.success() => {}
+            Ok(status) => session.shell.warning(format_args!(
+                "couldn't open docs with {}: {status}",
+                browser.0.display()
+            )),
+            Err(e) => session.shell.warning(format_args!(
+                "couldn't open docs with {}: {e}",
+                browser.0.display()
+            )),
+        }
+        return;
+    }
+    let openers = system_openers();
+    let mut failures = Vec::new();
+    for opener in &openers {
+        match run(opener) {
+            Ok(status) if status.success() => return,
+            Ok(status) => failures.push(format!("`{}`: {status}", shown(opener))),
+            Err(e) => failures.push(format!("`{}`: {e}", shown(opener))),
+        }
+    }
+    session
+        .shell
+        .warning(format_args!("couldn't open docs: {}", failures.join("; ")));
+    session.shell.help(format_args!(
+        "open `{}` yourself, or name a program with `BROWSER` or the `doc.browser` \
+         configuration key",
+        page.display()
+    ));
 }
 
 /// `ship doc`.
@@ -137,20 +203,8 @@ pub(super) fn document(
             return Err(Failure::new("no crates with documentation"));
         };
         session.shell.status("Opening", page.display());
-        let (program, arguments) = opener(session, page);
-        let mut command = std::process::Command::new(&program);
-        command.args(&arguments).stdin(std::process::Stdio::null());
-        match command.status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => session.shell.warning(format_args!(
-                "couldn't open docs with {}: {status}",
-                program.display()
-            )),
-            Err(e) => session.shell.warning(format_args!(
-                "couldn't open docs with {}: {e}",
-                program.display()
-            )),
-        }
+        let page = (*page).clone();
+        open_page(session, &page);
         return Ok(ExitCode::SUCCESS);
     }
     // As cargo: every page with `-v`, the first and a count otherwise.

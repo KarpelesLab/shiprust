@@ -221,3 +221,91 @@ fn documentation_and_json_messages() {
         said.stdout
     );
 }
+
+/// A stand-in browser: writes its arguments, one per line, to the file
+/// `OPENED` names.
+const BROWSER: &str = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    std::fs::write(std::env::var_os("OPENED").unwrap(), args.join("\n")).unwrap();
+}
+"#;
+
+/// `ship doc --open` starts the program of `doc.browser`, else of
+/// `BROWSER`, on the page; a program that cannot be started is a warning
+/// below the line that says where the page is. Only stand-ins are
+/// started: never a real browser.
+#[test]
+fn open_starts_the_chosen_program() {
+    if !rustdoc() {
+        return;
+    }
+    let sandbox = Sandbox::new("docopen");
+    sandbox.package("p", "p", "");
+    sandbox.write("p/src/lib.rs", "//! A page.\n");
+    sandbox.write("browser.rs", BROWSER);
+    let browser = sandbox.path(&format!("browser{}", std::env::consts::EXE_SUFFIX));
+    let built = std::process::Command::new(rustc())
+        .arg(sandbox.path("browser.rs"))
+        .arg("-o")
+        .arg(&browser)
+        .current_dir(&sandbox.0)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let opened = sandbox.path("opened");
+    let missing = sandbox.path("no-such-browser");
+    let page = PathBuf::from("doc").join("p").join("index.html");
+    let args = ["doc", "--open", "--target-dir", "t"];
+
+    let said = ok(sandbox
+        .ship("p", &args)
+        .env("BROWSER", &browser)
+        .env("OPENED", &opened));
+    assert!(said.stderr.contains("     Opening "), "{}", said.stderr);
+    let got = std::fs::read_to_string(&opened).unwrap();
+    assert!(got.ends_with(page.to_str().unwrap()), "{got}");
+    assert!(!got.contains('\n'), "{got}");
+
+    // The configuration wins over the variable, and takes arguments.
+    let key = format!(
+        "doc.browser = ['{}', '--new-window']",
+        browser.to_str().unwrap()
+    );
+    let mut with_config = vec!["--config", &key];
+    with_config.extend_from_slice(&args);
+    ok(sandbox
+        .ship("p", &with_config)
+        .env("BROWSER", &missing)
+        .env("OPENED", &opened));
+    let got = std::fs::read_to_string(&opened).unwrap();
+    assert!(got.starts_with("--new-window\n"), "{got}");
+
+    // A program that is not there: a warning, and the build is fine.
+    let said = ok(sandbox.ship("p", &args).env("BROWSER", &missing));
+    assert!(
+        said.stderr.contains("     Opening ")
+            && said.stderr.contains("warning: couldn't open docs with "),
+        "{}",
+        said.stderr
+    );
+
+    // No program chosen and none on this system (an empty PATH, so that
+    // no real one is ever started).
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(sandbox.path("empty")).unwrap();
+        let said = ok(sandbox
+            .ship("p", &args)
+            .env_remove("BROWSER")
+            .env_remove("CARGO_DOC_BROWSER")
+            .env("PATH", sandbox.path("empty")));
+        assert!(
+            said.stderr.contains("warning: couldn't open docs: `")
+                && said.stderr.contains("help: open `")
+                && said.stderr.contains("index.html` yourself"),
+            "{}",
+            said.stderr
+        );
+    }
+}
