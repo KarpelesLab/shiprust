@@ -19,8 +19,8 @@
 //! - An array that several files set is not concatenated: the nearest file
 //!   wins, as for any other value.
 //! - A relative path in a file is not known to be relative to that file,
-//!   except where a reader asks for it ([`Config::base_dir`]: the `runner`
-//!   of a target).
+//!   except in the `[patch]` and `[source]` tables, and where a reader
+//!   asks for it ([`Config::base_dir`]: the `runner` of a target).
 //! - `include` and the `[env]` and `[alias]` tables are not read.
 
 use std::path::{Path, PathBuf};
@@ -65,7 +65,8 @@ impl Config {
                 .map_err(|e| e.to_string())
                 .and_then(|text| text.parse::<Table>().map_err(|e| e.to_string()));
             match table {
-                Ok(table) => {
+                Ok(mut table) => {
+                    absolute_paths(&mut table, &file);
                     let base = file.parent().and_then(Path::parent).unwrap_or(cwd);
                     read.push((base.to_path_buf(), table.clone()));
                     merge(&mut root, table);
@@ -267,6 +268,40 @@ pub fn cargo_home() -> Option<PathBuf> {
     match std::env::var_os("CARGO_HOME") {
         Some(home) if !home.is_empty() => Some(PathBuf::from(home)),
         _ => Some(std::env::home_dir()?.join(".cargo")),
+    }
+}
+
+/// Makes the paths of the `[patch]` and `[source]` tables of the
+/// configuration file `file` absolute: they are relative to the directory
+/// that holds the file's `.cargo` directory (for `$CARGO_HOME/config.toml`,
+/// the one that holds the cargo home), as in cargo.
+fn absolute_paths(table: &mut Table, file: &Path) {
+    let Some(base) = file.parent().and_then(Path::parent) else {
+        return;
+    };
+    let fix = |entry: &mut Value, keys: &[&str]| {
+        let Value::Table(entry) = entry else { return };
+        for key in keys {
+            if let Some(Value::String(path)) = entry.get_mut(*key)
+                && Path::new(path.as_str()).is_relative()
+            {
+                *path = base.join(path.as_str()).to_string_lossy().into_owned();
+            }
+        }
+    };
+    if let Some(Value::Table(patch)) = table.get_mut("patch") {
+        for (_, source) in patch.iter_mut() {
+            if let Value::Table(deps) = source {
+                for (_, dep) in deps.iter_mut() {
+                    fix(dep, &["path"]);
+                }
+            }
+        }
+    }
+    if let Some(Value::Table(sources)) = table.get_mut("source") {
+        for (_, source) in sources.iter_mut() {
+            fix(source, &["directory", "local-registry"]);
+        }
     }
 }
 

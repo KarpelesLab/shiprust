@@ -21,6 +21,53 @@ pub enum Resolver {
     V3,
 }
 
+/// One `[patch.<source>]` table: the packages that stand in for those of
+/// a source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchTable {
+    /// The source that is patched, as written: `crates-io`, the name of a
+    /// registry, or the URL of a registry index or of a git repository.
+    pub source: String,
+    /// The replacements: each is looked for where its declaration says
+    /// (a path, a git repository, another registry).
+    pub deps: Vec<dependency::Dependency>,
+}
+
+/// Reads the tables under `[patch]`; a relative `path` is taken from
+/// `base`.
+fn patch_tables(tbl: &Tbl<'_>, base: &Path, diag: &mut Diag) -> Result<Vec<PatchTable>, Error> {
+    let mut out = Vec::new();
+    for (source, value) in tbl.entries() {
+        let Value::Table(table) = value else {
+            return Err(tbl.err(source, super::table::expected("a table", value)));
+        };
+        let section = Tbl::new(tbl.file(), tbl.key(source), table);
+        let mut deps = Vec::new();
+        for (name, value) in section.entries() {
+            deps.push(dependency::patch_entry(name, value, &section, base, diag)?);
+        }
+        out.push(PatchTable {
+            source: source.to_string(),
+            deps,
+        });
+    }
+    Ok(out)
+}
+
+/// The `[patch]` table of a cargo configuration file: `patch` is the
+/// table, `file` the file to name in errors, and a relative `path` is
+/// taken from `base`. With the warnings cargo would print.
+pub fn config_patches(
+    file: &Path,
+    patch: &Table,
+    base: &Path,
+) -> Result<(Vec<PatchTable>, Vec<Warning>), Error> {
+    let mut diag = Diag::new(file);
+    let tbl = Tbl::new(file, "patch", patch);
+    let tables = patch_tables(&tbl, base, &mut diag)?;
+    Ok((tables, diag.warnings))
+}
+
 /// A workspace: a root manifest and the packages it covers. A package that
 /// is in no workspace is a workspace of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +94,8 @@ pub struct Workspace {
     pub resolver: Resolver,
     /// The profiles of the root manifest.
     pub profiles: Profiles,
+    /// The `[patch]` tables of the root manifest.
+    pub patches: Vec<PatchTable>,
     /// Warnings about the workspace itself; see [`Workspace::warnings`].
     pub root_warnings: Vec<Warning>,
     /// Unsupported findings about the workspace itself; see
@@ -470,15 +519,14 @@ impl Workspace {
             Some(tbl) => Profiles::parse(&tbl, &mut diag)?,
             None => Profiles::default(),
         };
-        for (key, what) in [
-            ("patch", "`[patch]` sections"),
-            ("replace", "`[replace]` sections"),
-        ] {
-            if let Some(tbl) = root.table(key)?
-                && !tbl.is_empty()
-            {
-                diag.unsupported(key, what);
-            }
+        let patches = match root.table("patch")? {
+            Some(tbl) => patch_tables(&tbl, &root_dir, &mut diag)?,
+            None => Vec::new(),
+        };
+        if let Some(tbl) = root.table("replace")?
+            && !tbl.is_empty()
+        {
+            diag.unsupported("replace", "`[replace]` sections");
         }
         if let Some(ws) = &workspace {
             if let Some(deps) = ws.table("dependencies")? {
@@ -512,6 +560,7 @@ impl Workspace {
             default_members,
             resolver,
             profiles,
+            patches,
             root_warnings: diag.warnings,
             root_unsupported: diag.unsupported,
         })

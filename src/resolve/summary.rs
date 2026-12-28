@@ -207,6 +207,38 @@ pub struct Summary {
     pub yanked: bool,
 }
 
+/// Where a dependency declared with `source` is looked for, and what makes
+/// that unusable for now, if anything.
+pub(super) fn dep_location(source: &DepSource) -> (Location, Option<String>) {
+    match source {
+        DepSource::Path(dir) => (Location::Path(dir.clone()), None),
+        DepSource::Registry {
+            registry: None,
+            index: None,
+        } => (Location::crates_io(), None),
+        DepSource::Registry { registry, index } => {
+            let url = index
+                .clone()
+                .or_else(|| registry.as_ref().map(|name| format!("registry:{name}")))
+                .unwrap_or_default();
+            (
+                Location::Remote(SourceId::registry(url)),
+                Some("registries other than crates.io".to_string()),
+            )
+        }
+        DepSource::Git { url, reference } => {
+            let reference = match reference {
+                GitRef::Default => GitReference::DefaultBranch,
+                GitRef::Branch(name) => GitReference::Branch(name.clone()),
+                GitRef::Tag(name) => GitReference::Tag(name.clone()),
+                GitRef::Rev(name) => GitReference::Rev(name.clone()),
+            };
+            let id = super::git_source::source_id(url, reference);
+            (Location::Remote(id), None)
+        }
+    }
+}
+
 impl Summary {
     /// Whether the package is a local one.
     pub fn is_local(&self) -> bool {
@@ -253,33 +285,7 @@ impl Summary {
                 ),
                 None => None,
             };
-            let (location, unsupported) = match &dep.source {
-                DepSource::Path(dir) => (Location::Path(dir.clone()), None),
-                DepSource::Registry {
-                    registry: None,
-                    index: None,
-                } => (Location::crates_io(), None),
-                DepSource::Registry { registry, index } => {
-                    let url = index
-                        .clone()
-                        .or_else(|| registry.as_ref().map(|name| format!("registry:{name}")))
-                        .unwrap_or_default();
-                    (
-                        Location::Remote(SourceId::registry(url)),
-                        Some("registries other than crates.io".to_string()),
-                    )
-                }
-                DepSource::Git { url, reference } => {
-                    let reference = match reference {
-                        GitRef::Default => GitReference::DefaultBranch,
-                        GitRef::Branch(name) => GitReference::Branch(name.clone()),
-                        GitRef::Tag(name) => GitReference::Tag(name.clone()),
-                        GitRef::Rev(name) => GitReference::Rev(name.clone()),
-                    };
-                    let id = super::git_source::source_id(url, reference);
-                    (Location::Remote(id), None)
-                }
-            };
+            let (location, unsupported) = dep_location(&dep.source);
             deps.push(Dep {
                 name: dep.name.clone(),
                 package: dep.package.clone(),

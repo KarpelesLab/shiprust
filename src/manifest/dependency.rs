@@ -199,6 +199,35 @@ fn sections(
     Ok(())
 }
 
+/// One entry of a `[patch.<source>]` table: a dependency as anywhere else,
+/// whose `path` is relative to `base`. What a patch cannot say (features)
+/// is warned about, as cargo does.
+pub(super) fn patch_entry(
+    name: &str,
+    value: &Value,
+    section: &Tbl<'_>,
+    base: &Path,
+    diag: &mut Diag,
+) -> Result<Dependency, Error> {
+    if let Value::Table(table) = value {
+        if table.contains_key("workspace") {
+            return Err(section.err(name, "a patch cannot use `workspace = true`"));
+        }
+        for key in ["features", "default-features", "default_features"] {
+            if table.contains_key(key) {
+                diag.warn(format!(
+                    "unused field in patch for `{name}`: `{key}`\n  |\n  = help: configure \
+                     `{key}` in the `dependencies` entry"
+                ));
+            }
+        }
+    }
+    let parsed = parse(name, value, section, base, diag)?;
+    let mut dep = parsed.dep;
+    dep.default_features = parsed.default_features.unwrap_or(true);
+    Ok(dep)
+}
+
 /// Checks every entry of `[workspace.dependencies]`, for the diagnostics.
 pub(super) fn check_workspace_table(
     section: &Tbl<'_>,

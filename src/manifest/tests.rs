@@ -2477,7 +2477,6 @@ maintenance = { status = "actively-developed" }
     assert_eq!(
         found,
         [
-            ("patch", "`[patch]` sections"),
             ("replace", "`[replace]` sections"),
             ("cargo-features", "unstable features (`edition2027`)"),
             ("cargo-features", "unstable features (`other`)"),
@@ -2495,9 +2494,16 @@ maintenance = { status = "actively-developed" }
     let fx = Fixture::new("unsupported-virtual");
     fx.write(
         "Cargo.toml",
-        "[workspace]\nmembers = []\n[patch.crates-io]\nfoo = { path = \"foo\" }\n",
+        "[workspace]\nmembers = []\n[patch.crates-io]\nfoo = { path = \"foo\" }\n\
+         [replace]\n\"bar:1.0.0\" = { path = \"bar\" }\n",
     );
-    assert_eq!(fx.load().unwrap().root_unsupported.len(), 1);
+    let ws = fx.load().unwrap();
+    assert_eq!(ws.root_unsupported.len(), 1);
+    // `[patch]` is read: the source, and each entry as a dependency.
+    assert_eq!(ws.patches.len(), 1);
+    assert_eq!(ws.patches[0].source, "crates-io");
+    assert_eq!(ws.patches[0].deps[0].name, "foo");
+    assert_eq!(ws.patches[0].deps[0].path(), Some(fx.path("foo").as_path()));
 }
 
 #[test]

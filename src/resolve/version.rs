@@ -115,6 +115,9 @@ pub(super) struct Pool<'s, 'a> {
     candidates: HashMap<CandidateKey, Rc<Vec<Pkg>>>,
     /// What a search needed and nobody fetched yet, with who asked.
     missing: BTreeMap<(Location, String), String>,
+    /// The `[patch]` packages, by the canonical URL of the source they
+    /// stand in for.
+    patches: HashMap<String, Vec<Pkg>>,
 }
 
 impl<'s, 'a> Pool<'s, 'a> {
@@ -136,7 +139,34 @@ impl<'s, 'a> Pool<'s, 'a> {
             cache_tried: HashSet::new(),
             candidates: HashMap::new(),
             missing: BTreeMap::new(),
+            patches: HashMap::new(),
         }
+    }
+
+    /// Has `pkg` stand in for the packages of its name in the source
+    /// whose canonical URL is `url`: a `[patch]` entry.
+    pub fn add_patch(&mut self, url: String, pkg: Pkg) {
+        self.patches.entry(url).or_default().push(pkg);
+    }
+
+    /// The patches that can satisfy `dep`.
+    fn patches_for(&self, dep: &Dep) -> Vec<Pkg> {
+        if self.patches.is_empty() {
+            return Vec::new();
+        }
+        let Location::Remote(source) = &dep.location else {
+            return Vec::new();
+        };
+        let Some(list) = self.patches.get(&super::patch::canonical_url(&source.url)) else {
+            return Vec::new();
+        };
+        list.iter()
+            .copied()
+            .filter(|&pkg| {
+                let summary = &self.summaries[pkg as usize];
+                summary.id.name == dep.package && dep.matches(&summary.id.version)
+            })
+            .collect()
     }
 
     pub fn summary(&self, pkg: Pkg) -> &Arc<Summary> {
@@ -220,6 +250,26 @@ impl<'s, 'a> Pool<'s, 'a> {
         if let Some(known) = self.candidates.get(&key) {
             return Some(known.clone());
         }
+        // As in cargo: a patch of the version the lock file has stands in
+        // for it, a patch the lock file has is kept, and neither asks the
+        // patched source anything.
+        let patched = self.patches_for(dep);
+        let kept = match &locked {
+            Some(id) => patched
+                .iter()
+                .copied()
+                .find(|&pkg| self.summaries[pkg as usize].id.version == id.version),
+            None => patched.first().copied().filter(|&pkg| {
+                self.locks
+                    .deps
+                    .contains_key(&self.summaries[pkg as usize].id)
+            }),
+        };
+        if let Some(pkg) = kept {
+            let list = Rc::new(vec![pkg]);
+            self.candidates.insert(key, list.clone());
+            return Some(list);
+        }
         if let Some(id) = &locked
             && let Some(pkg) = self.find_locked(lid, id)
         {
@@ -258,19 +308,34 @@ impl<'s, 'a> Pool<'s, 'a> {
                     Some(id) => summary.id.version == id.version,
                     None => dep.matches(&summary.id.version),
                 };
-                fits && (!summary.yanked || self.locks.previous.contains_key(&summary.id))
+                // A patch hides the version it has in the patched source.
+                let hidden = patched
+                    .iter()
+                    .any(|&patch| self.summaries[patch as usize].id.version == summary.id.version);
+                fits && !hidden
+                    && (!summary.yanked || self.locks.previous.contains_key(&summary.id))
             })
             .filter(|&pkg| match &precise {
                 Some(version) => self.summaries[pkg as usize].id.version == *version,
                 None => true,
             })
             .collect();
+        if locked.is_none() {
+            list.extend(patched.iter().copied());
+        }
         let prefer_msrv = !self.rust_versions.is_empty();
         list.sort_by(|&a, &b| {
+            // What the lock file had and what a patch brings come first.
+            let preferred = |pkg: Pkg| {
+                patched.contains(&pkg)
+                    || self
+                        .locks
+                        .previous
+                        .contains_key(&self.summaries[pkg as usize].id)
+            };
+            let order = preferred(b).cmp(&preferred(a));
             let (a, b) = (&self.summaries[a as usize], &self.summaries[b as usize]);
-            let previous = |s: &Summary| self.locks.previous.contains_key(&s.id);
-            previous(b)
-                .cmp(&previous(a))
+            order
                 .then_with(|| {
                     if prefer_msrv {
                         self.msrv_score(b).cmp(&self.msrv_score(a))

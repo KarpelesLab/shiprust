@@ -93,10 +93,17 @@ fn report(
         .filter(remote)
         .filter(|id| !after.contains(id))
         .collect();
+    // A local package that is not a member (a path dependency, a patch)
+    // is said to be added, with its directory.
+    let local = |id: &&PackageId| {
+        resolved
+            .get(id)
+            .is_some_and(|package| !package.member && package.summary.is_local())
+    };
     let mut added: Vec<&PackageId> = after
         .iter()
         .copied()
-        .filter(remote)
+        .filter(|id| remote(id) || local(id))
         .filter(|id| !before.contains(id))
         .collect();
     removed.sort();
@@ -148,7 +155,10 @@ fn report(
     for id in alone {
         lines.push(Line {
             verb: "Adding",
-            text: format!("{}{}", shown(id), available(id)),
+            text: match resolved.get(id) {
+                Some(package) if local(&id) => package.summary.describe(),
+                _ => format!("{}{}", shown(id), available(id)),
+            },
             key: (id.name.clone(), id.version.clone()),
         });
     }
@@ -297,6 +307,9 @@ pub fn update(session: &mut Session, args: &UpdateArgs) -> Outcome {
     )
     .map_err(Failure::new)?;
     drop(sources);
+    for warning in resolved.warnings() {
+        shell.warning(warning);
+    }
 
     let verbose = shell.verbosity() >= Verbosity::Verbose;
     let (lines, behind) = report(&before, &resolved, verbose, args.precise.is_some());

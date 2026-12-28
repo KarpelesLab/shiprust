@@ -72,7 +72,8 @@ pub(super) fn source_id(url: &str, reference: GitReference) -> SourceId {
     SourceId::git(lock_url(url), reference, None)
 }
 
-fn lock_url(url: &str) -> String {
+/// `url` as lock files have it: see [`source_id`].
+pub(super) fn lock_url(url: &str) -> String {
     let url = url.trim();
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();

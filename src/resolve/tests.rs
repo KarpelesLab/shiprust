@@ -13,6 +13,7 @@ use std::time::Instant;
 mod features;
 mod git;
 mod locks;
+mod patch;
 mod random;
 mod real;
 mod server;

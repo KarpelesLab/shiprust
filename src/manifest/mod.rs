@@ -33,7 +33,7 @@
 //!   `unused manifest key: package.foo`.
 //! - An [`Unsupported`] finding is something the manifest asks for that is
 //!   read and modelled but that the engine cannot honour yet
-//!   (`[patch]`, other registries, ...). A caller must turn
+//!   (`[replace]`, artifact dependencies, ...). A caller must turn
 //!   these into an error rather than build something else than what was
 //!   asked; see [`Workspace::unsupported`] and [`Package::unsupported`].
 
@@ -55,7 +55,7 @@ pub use features::FeatureValue;
 pub use package::Package;
 pub use profile::{DebugInfo, Lto, Panic, ProfileQuery, ProfileSettings, Profiles, Strip};
 pub use targets::{Target, TargetKind};
-pub use workspace::{Resolver, Workspace};
+pub use workspace::{PatchTable, Resolver, Workspace, config_patches};
 // The rest of the module's vocabulary, which its documentation and its
 // tests name; nothing else needs it by name.
 #[allow(unused_imports)]

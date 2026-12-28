@@ -197,6 +197,8 @@ pub struct Sources<'a> {
     locals: HashMap<PathBuf, Result<Local, ResolveError>>,
     /// The git repositories, when git dependencies can be resolved.
     git: Option<GitSources<'a>>,
+    /// The `[patch]` tables of the cargo configuration.
+    config_patches: Vec<manifest::PatchTable>,
 }
 
 impl<'a> Sources<'a> {
@@ -206,6 +208,7 @@ impl<'a> Sources<'a> {
             remotes: Vec::new(),
             locals: HashMap::new(),
             git: None,
+            config_patches: Vec::new(),
         }
     }
 
@@ -215,6 +218,7 @@ impl<'a> Sources<'a> {
     pub fn with_registry(registry: &'a Registry) -> Sources<'a> {
         let mut sources = Sources::new();
         sources.add(Box::new(RegistrySource::new(registry)));
+        sources.config_patches = registry.options().patches.clone();
         let options = git::Options {
             offline: registry.options().offline,
             quiet: false,
@@ -238,6 +242,23 @@ impl<'a> Sources<'a> {
         if let Some(git) = &mut self.git {
             git.on_fetch(notify);
         }
+    }
+
+    /// The `[patch]` tables the cargo configuration adds to the root
+    /// manifest's.
+    pub(super) fn config_patches(&self) -> &[manifest::PatchTable] {
+        &self.config_patches
+    }
+
+    /// The URL of the source a `[patch.<key>]` table names: `crates-io`,
+    /// or a URL (of a registry index or a git repository), written as
+    /// dependencies on it have it.
+    pub(super) fn source_url(&self, key: &str) -> Option<String> {
+        if key == "crates-io" {
+            return Some(SourceId::CRATES_IO.to_string());
+        }
+        key.contains("://")
+            .then(|| super::git_source::lock_url(key))
     }
 
     /// Tells the git source `id` names to use the commit `id` is locked

@@ -68,14 +68,22 @@
 //! for what follows: not members, their manifests in a [`PackageSet`]
 //! whose `dir` is the directory of the package in the checkout.
 //!
+//! # Patches
+//!
+//! The `[patch]` tables of the root manifest and of the configuration
+//! make packages stand in for those of a source; the `patch` module has
+//! the rules, which are cargo's. The ones nothing uses are recorded in the
+//! lock file and are [`Resolve::warnings`].
+//!
 //! # Not supported yet
 //!
-//! Registries other than crates.io, `[patch]` and `[replace]`: each is a
+//! Registries other than crates.io and `[replace]`: each is a
 //! [`ResolveError::Unsupported`] naming the dependency or the manifest key.
 
 mod error;
 mod features;
 mod git_source;
+mod patch;
 mod source;
 mod summary;
 mod version;
@@ -242,9 +250,16 @@ pub struct Resolve {
     added: Vec<PackageId>,
     removed: Vec<PackageId>,
     latest: HashMap<PackageId, crate::semver::Version>,
+    warnings: Vec<String>,
 }
 
 impl Resolve {
+    /// What to warn about, each without the `warning:` it is printed
+    /// with: the `[patch]` entries nothing uses.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     /// The newest version of the package `id` its registry has, when that
     /// is newer than the one in use. Known only when the resolution was
     /// asked for it ([`ResolveOptions::find_latest`]).
@@ -460,12 +475,32 @@ pub fn resolve(
         }
     }
 
+    let kept_lock = previous_lock
+        .as_ref()
+        .filter(|_| options.unlock != Unlock::Everything);
+    if let Some(lock) = kept_lock {
+        // A patch nothing uses stays at its commit too.
+        for id in &lock.unused_patches {
+            if let Some(source) = &id.source {
+                sources.pin(source);
+            }
+        }
+    }
     let mut pool = Pool::new(sources, locks, rust_versions);
     let roots: Vec<Pkg> = member_summaries
         .iter()
         .map(|summary| pool.add_local(summary.clone()))
         .collect();
+    let patches = patch::register(ws, &mut pool, kept_lock, progress)?;
     let solution = version::solve(&mut pool, &roots, progress)?;
+    let unused_patches: Vec<&patch::Patch> = {
+        let mut unused: Vec<&patch::Patch> = patches
+            .iter()
+            .filter(|patch| !solution.packages.contains(&patch.pkg))
+            .collect();
+        unused.sort_by(|a, b| a.id.cmp(&b.id));
+        unused
+    };
     let latest = if options.find_latest {
         pool.latest(&solution.packages, progress)?
     } else {
@@ -508,6 +543,11 @@ pub fn resolve(
             .collect();
         lock.packages.push(entry);
     }
+    lock.unused_patches = unused_patches
+        .iter()
+        .map(|patch| patch.id.clone())
+        .collect();
+    let warnings = patch::unused_warnings(&unused_patches, &packages);
     let lock_text = lock.encode();
     let lock_status = match (previous, &previous_lock) {
         (Some(text), Some(old)) => {
@@ -578,6 +618,7 @@ pub fn resolve(
         added,
         removed,
         latest,
+        warnings,
     })
 }
 
@@ -913,7 +954,9 @@ fn same_lock(a: &Lockfile, b: &Lockfile) -> bool {
             })
             .collect();
         packages.sort();
-        packages
+        let mut unused = lock.unused_patches.clone();
+        unused.sort();
+        (packages, unused)
     };
     normal(a) == normal(b)
 }

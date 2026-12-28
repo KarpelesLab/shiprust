@@ -135,6 +135,11 @@ pub fn packages(
     args: &BuildArgs,
     shell: &mut Shell,
 ) -> Result<(Vec<PackageId>, Scope), String> {
+    // What the resolution warns about (unused `[patch]` entries) is said
+    // here, where every building command comes by with its shell.
+    for warning in resolved.warnings() {
+        shell.warning(warning);
+    }
     if !args.exclude.is_empty() && !args.workspace {
         return Err("--exclude can only be used together with --workspace".to_string());
     }

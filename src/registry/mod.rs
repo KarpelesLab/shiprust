@@ -205,6 +205,8 @@ pub struct Options {
     pub connections: usize,
     /// When a request is given up, and how many times it is made.
     pub timeouts: http::Timeouts,
+    /// The `[patch]` tables of the cargo configuration, for the resolver.
+    pub patches: Vec<crate::manifest::PatchTable>,
 }
 
 impl Options {
@@ -216,6 +218,7 @@ impl Options {
             offline: false,
             connections: default_connections(CRATES_IO_INDEX),
             timeouts: http::Timeouts::default(),
+            patches: Vec::new(),
         }
     }
 
@@ -262,6 +265,15 @@ impl Options {
                         "[ship] registry-connections must be a number from 1 to 256".into(),
                     )
                 })?;
+        }
+        if let Some(toml::Value::Table(patch)) = cfg.get("patch") {
+            // A path the configuration did not make absolute is taken from
+            // the current directory, as one of `--config` is.
+            let base = std::env::current_dir().unwrap_or_default();
+            let (tables, _) =
+                crate::manifest::config_patches(Path::new("the configuration"), patch, &base)
+                    .map_err(|e| Error::Other(e.to_string()))?;
+            options.patches = tables;
         }
         Ok(options)
     }
