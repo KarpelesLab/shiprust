@@ -312,7 +312,12 @@ impl Source for RegistrySource<'_> {
         if !missing.is_empty() {
             let wanted: Vec<CrateRef> = missing.iter().map(|&i| crates[i].clone()).collect();
             let registry = self.registry.get();
-            let mut said = vec![false; wanted.len()];
+            // What is unpacked again from a crate file the cache kept
+            // did not arrive from anywhere: nothing is said, as in cargo.
+            let mut said: Vec<bool> = wanted
+                .iter()
+                .map(|krate| registry.options().local.is_none() && registry.has_crate_file(krate))
+                .collect();
             let mut arrivals = |now: Progress<'_>| {
                 // An item that finished and is there arrived; one that
                 // failed is in the results.

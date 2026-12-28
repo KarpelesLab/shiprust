@@ -278,3 +278,97 @@ fn no_cleanup_without_a_root() {
         .env("SHIP_TARGET_DIR", "false"));
     assert!(!sandbox.root().exists());
 }
+
+/// Makes `file` look last used `days` ago.
+fn age_by(file: &Path, days: u64) {
+    let time = SystemTime::now() - Duration::from_secs(days * 86400);
+    let times = FileTimes::new().set_accessed(time).set_modified(time);
+    if let Ok(f) = File::options().write(true).open(file) {
+        f.set_times(times).unwrap();
+    }
+}
+
+/// `ship gc --cache` on a real cache, filled by a build that downloads a
+/// crate from a registry (of this test, on the loopback interface):
+/// unpacked sources go first and are unpacked again, without the network,
+/// from the crate file that was kept; once that is gone too an offline
+/// build says what it lacks.
+#[test]
+fn cache_gc_then_offline_builds() {
+    let sandbox = Sandbox::new("gc-cache");
+    let registry = common::registry::Loopback::start();
+    sandbox.package("dep", "dep", "description = \"a\"\nlicense = \"MIT\"\n");
+    sandbox.write("dep/src/lib.rs", "pub fn one() -> u32 { 1 }\n");
+    registry.publish(&sandbox, "dep", "dep", "0.1.0", "");
+    sandbox.package(
+        "app",
+        "app",
+        "\n[dependencies]\ndep = { version = \"0.1\", registry = \"loop\" }\n",
+    );
+    sandbox.write("app/src/lib.rs", "pub fn two() -> u32 { dep::one() + 1 }\n");
+    sandbox.write(
+        "app/.cargo/config.toml",
+        &format!("[registries.loop]\nindex = \"{}\"\n", registry.index()),
+    );
+    let ship = |args: &[&str], offline: bool| {
+        let mut cmd = sandbox.ship("app", args);
+        cmd.env("CARGO_NET_OFFLINE", if offline { "true" } else { "false" });
+        cmd
+    };
+    let said = common::ok(&mut ship(&["build"], false));
+    assert!(
+        said.stderr
+            .contains("Downloaded dep v0.1.0 (registry `loop`)"),
+        "{}",
+        said.stderr
+    );
+
+    let cache = sandbox.path("cargo-home/ship");
+    let named = |name: &str| -> Vec<PathBuf> {
+        let all = files(&cache);
+        let has = |file: &&PathBuf| file.components().any(|part| part.as_os_str() == name);
+        all.iter().filter(has).cloned().collect()
+    };
+    assert!(!named("dep-0.1.0").is_empty());
+    assert_eq!(named("dep-0.1.0.crate").len(), 1);
+
+    // Nothing is old: nothing goes.
+    run(&mut ship(&["gc", "--cache"], true));
+    assert!(!named("dep-0.1.0").is_empty());
+
+    // The sources were not used for forty days, the downloads were.
+    for file in named("dep-0.1.0") {
+        age_by(&file, 40);
+    }
+    let out = run(&mut ship(&["gc", "--cache"], true));
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(report.contains("freed"), "{report}");
+    assert!(named("dep-0.1.0").is_empty(), "{:?}", named("dep-0.1.0"));
+    assert_eq!(named("dep-0.1.0.crate").len(), 1);
+    // They are unpacked again from the crate file: no network, and
+    // nothing is said to be downloaded.
+    sandbox.write("app/src/lib.rs", "pub fn two() -> u32 { dep::one() * 2 }\n");
+    let before = registry.requests().len();
+    let said = common::ok(&mut ship(&["build", "--offline"], true));
+    assert!(!said.stderr.contains("Download"), "{}", said.stderr);
+    assert!(named("dep-0.1.0").iter().any(|f| f.ends_with("src/lib.rs")));
+    assert_eq!(registry.requests().len(), before);
+
+    // Nothing was used for a hundred days: the downloads go too, and an
+    // offline build says what the cache lacks.
+    for file in files(&cache) {
+        age_by(&file, 100);
+    }
+    run(&mut ship(&["gc", "--cache"], true));
+    assert!(named("dep-0.1.0").is_empty() && named("dep-0.1.0.crate").is_empty());
+    sandbox.write("app/src/lib.rs", "pub fn two() -> u32 { dep::one() + 1 }\n");
+    let said = common::fails(
+        &mut ship(&["build", "--offline"], true),
+        101,
+        "its cache does not hold everything this needs",
+    );
+    assert!(said.stderr.contains("crate `dep`"), "{}", said.stderr);
+    // With the network back, so is the crate.
+    common::ok(&mut ship(&["build"], false));
+    assert_eq!(named("dep-0.1.0.crate").len(), 1);
+}

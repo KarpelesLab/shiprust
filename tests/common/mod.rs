@@ -5,6 +5,8 @@
 // Each test file uses its part of this.
 #![allow(dead_code)]
 
+pub mod registry;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

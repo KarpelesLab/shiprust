@@ -834,6 +834,19 @@ impl Registry {
 
     // ─── Crates ─────────────────────────────────────────────────────────
 
+    /// Whether the crate file of `krate` is in the cache: what is unpacked
+    /// from it then was not downloaded. No request, no lock, and the file
+    /// is not verified.
+    pub fn has_crate_file(&self, krate: &CrateRef) -> bool {
+        check_crate(krate).is_ok()
+            && self
+                .options
+                .root
+                .join("crates")
+                .join(format!("{}.crate", krate.dir_name()))
+                .is_file()
+    }
+
     /// The unpacked source of `krate`, if it is in the cache. No request,
     /// no lock.
     ///
