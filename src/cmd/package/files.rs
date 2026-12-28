@@ -353,6 +353,22 @@ impl Repo {
     }
 }
 
+/// The files of the package in `dir` (absolute), which is a checkout of a
+/// commit without its repository: every file is one git tracks, the
+/// hidden ones included, and nothing is ignored. Sorted as an archive has
+/// them.
+pub fn list_checkout(
+    dir: &Path,
+    include: &[String],
+    exclude: &[String],
+) -> Result<Vec<Listed>, String> {
+    let filter = Filter::new(include, exclude);
+    let mut files = Vec::new();
+    walk(dir, dir, "", true, &filter, &mut files)?;
+    files.sort_by(|a, b| by_components(&a.rel, &b.rel));
+    Ok(files)
+}
+
 /// The files of the package in `dir` (absolute) that cargo would package,
 /// sorted as the archive has them, and what git knows of the directory.
 pub fn list(

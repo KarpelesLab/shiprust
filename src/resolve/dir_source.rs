@@ -13,6 +13,12 @@
 //! where they are; before one is used every listed file is hashed and
 //! compared, as cargo does: a vendored package is not to be edited.
 //!
+//! The directory can also stand for a git repository (`cargo vendor` of a
+//! git dependency; `package` is then `null`). Its packages are then those
+//! of the commit the lock file has for the repository, which the source
+//! is told ([`Source::pin`]): without a lock file there is no telling
+//! which commit was vendored, and the source refuses, as cargo does.
+//!
 //! Nothing is ever requested, and nothing is cached.
 
 use super::ResolveError;
@@ -28,7 +34,11 @@ use std::path::{Path, PathBuf};
 /// The packages of a directory, answering for the source it replaces.
 pub struct DirectorySource {
     dir: PathBuf,
+    /// The source replaced, without a locked commit.
     id: SourceId,
+    /// For a git repository, the commit the lock file has for it: the
+    /// packages are those of that commit, as far as anyone can tell.
+    pinned: Option<String>,
     /// The packages read so far, by directory name; `None` for a directory
     /// that is not a package.
     loaded: HashMap<String, Option<Summary>>,
@@ -41,7 +51,8 @@ impl DirectorySource {
     pub fn new(dir: PathBuf, id: SourceId) -> DirectorySource {
         DirectorySource {
             dir,
-            id,
+            id: id.without_precise(),
+            pinned: None,
             loaded: HashMap::new(),
             names: None,
         }
@@ -79,7 +90,9 @@ impl DirectorySource {
             let package = manifest::Package::load(&manifest_path)?;
             let checksums = Checksums::read(&dir)?;
             let mut summary = Summary::from_manifest(&package).map_err(ResolveError::Graph)?;
-            summary.id.source = Some(self.id.clone());
+            let mut locked = self.id.clone();
+            locked.precise.clone_from(&self.pinned);
+            summary.id.source = Some(locked);
             summary.location = Location::Remote(self.id.clone());
             summary.checksum = checksums.package;
             // What was published has no path of its own: a path that
@@ -99,6 +112,17 @@ impl DirectorySource {
 
     /// Every version of the package `name`.
     fn versions(&mut self, name: &str) -> Result<Vec<Summary>, ResolveError> {
+        if self.id.is_git() && self.pinned.is_none() {
+            // Which commit the directory holds is only known to the lock
+            // file: cargo's refusal, in its words.
+            return Err(ResolveError::Graph(format!(
+                "the source {} requires a lock file to be present first before it can be\n\
+                 used against vendored source code\n\n\
+                 remove the source replacement configuration, generate a lock file, and then\n\
+                 restore the source replacement configuration to continue the build",
+                self.id
+            )));
+        }
         let prefix = format!("{name}-");
         let dirs: Vec<String> = self
             .names()?
@@ -149,6 +173,10 @@ impl Source for DirectorySource {
     }
 
     fn cached(&mut self, id: &PackageId, checksum: Option<&str>) -> Option<Summary> {
+        // A locked package says which commit the directory stands for.
+        if let Some(source) = &id.source {
+            self.pin(source);
+        }
         let found = self
             .versions(&id.name)
             .ok()?
@@ -162,6 +190,13 @@ impl Source for DirectorySource {
 
     fn remember(&mut self, _selected: &[&Summary]) {}
 
+    fn pin(&mut self, id: &SourceId) {
+        if self.id.is_git() && self.pinned.is_none() && id.precise.is_some() {
+            self.pinned.clone_from(&id.precise);
+            self.loaded.clear();
+        }
+    }
+
     fn download(
         &mut self,
         packages: &[&Summary],
@@ -170,6 +205,9 @@ impl Source for DirectorySource {
         packages
             .iter()
             .map(|summary| {
+                if let Some(source) = &summary.id.source {
+                    self.pin(source);
+                }
                 let dir = self.dir_of(&summary.id).ok_or_else(|| {
                     ResolveError::Graph(format!(
                         "package `{} v{}` is not in the directory source {}",

@@ -17,15 +17,18 @@
 //! The configuration that makes cargo (and `ship`) use the directory is
 //! printed on standard output, as cargo prints it.
 //!
-//! # Not supported yet
+//! A package of a git repository is copied as cargo copies it: the files
+//! `cargo package` would list (not the packages below it), with its
+//! `Cargo.toml` rewritten ([`super::package::vendored`]), and a checksum
+//! file whose `package` is `null`. The configuration printed then has the
+//! repository replaced too (`[source."git+URL?tag=v1"]`), which `ship`
+//! builds from as cargo does: with a lock file that says which commit it
+//! was.
 //!
-//! - A dependency from a git repository: cargo rewrites its manifest and
-//!   lists its files as `cargo package` would, which is not done here. It
-//!   is refused.
-//! - Ignoring the `[source]` replacements of the configuration, which is
-//!   what cargo does without `--respect-source-config`: `ship` reads the
-//!   sources as configured, so a configuration that replaces crates.io
-//!   is refused unless the flag is given.
+//! The packages are read from where they really are, whatever the
+//! `[source]` tables of the configuration replace (they usually name the
+//! very directory that is being written); `--respect-source-config` reads
+//! them from the configured sources.
 //!
 //! # What differs from cargo
 //!
@@ -35,7 +38,7 @@
 use super::{Failure, Outcome, Session, deps};
 use crate::cli::VendorArgs;
 use crate::install::download::hex;
-use crate::lock::{PackageId, SourceId, SourceKind};
+use crate::lock::{GitReference, PackageId, SourceId, SourceKind};
 use crate::registry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -57,6 +60,9 @@ struct Wanted {
     dir: PathBuf,
     /// The checksum of its `.crate` file.
     checksum: Option<String>,
+    /// Its manifest, when it is of a git repository: it is then copied as
+    /// `cargo package` would list it.
+    git: Option<std::sync::Arc<crate::manifest::Package>>,
 }
 
 /// The source of a package as cargo names it in messages; nothing for
@@ -64,6 +70,18 @@ struct Wanted {
 fn source_shown(source: &SourceId, options: &registry::Options) -> String {
     if source.url == SourceId::CRATES_IO {
         return String::new();
+    }
+    if source.is_git() {
+        let text = source.without_precise().to_string();
+        let place = text.strip_prefix("git+").unwrap_or(&text);
+        let commit: String = source
+            .precise
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(8)
+            .collect();
+        return format!(" ({place}#{commit})");
     }
     match options.registry_name(&source.url) {
         Some(name) => format!(" (registry `{name}`)"),
@@ -106,6 +124,40 @@ fn copy_tree(
     Ok(())
 }
 
+/// Copies the package `package` of a git checkout to `to`: its files as
+/// `cargo package` lists them, less git's own, and its manifest
+/// rewritten. Records the SHA-256 of each.
+fn copy_checkout(
+    package: &crate::manifest::Package,
+    to: &Path,
+    sums: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let failed =
+        |path: &Path, e: std::io::Error| format!("failed to copy `{}`: {e}", path.display());
+    let (files, manifest) = super::package::vendored(package)?;
+    std::fs::create_dir_all(to).map_err(|e| failed(to, e))?;
+    for file in files {
+        let name = file.rel.rsplit('/').next().unwrap_or(&file.rel);
+        if LEFT_OUT.contains(&name) {
+            continue;
+        }
+        let dest = to.join(&file.rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| failed(parent, e))?;
+        }
+        let data = if file.rel == "Cargo.toml" {
+            std::fs::write(&dest, &manifest).map_err(|e| failed(&dest, e))?;
+            manifest.clone().into_bytes()
+        } else {
+            let data = std::fs::read(&file.path).map_err(|e| failed(&file.path, e))?;
+            std::fs::copy(&file.path, &dest).map_err(|e| failed(&file.path, e))?;
+            data
+        };
+        sums.insert(file.rel, hex(&purecrypto::hash::sha256(&data)));
+    }
+    Ok(())
+}
+
 /// `.cargo-checksum.json`, as cargo writes it.
 fn checksum_file(sums: &BTreeMap<String, String>, package: Option<&str>) -> String {
     let mut out = String::from(
@@ -130,32 +182,45 @@ fn checksum_file(sums: &BTreeMap<String, String>, package: Option<&str>) -> Stri
 
 /// The configuration that replaces `sources` with the directory `dir`.
 fn config_text(sources: &BTreeSet<SourceId>, dir: &str) -> String {
-    let mut tables = BTreeMap::new();
+    // Each table: its name, and the lines that say what it is.
+    let quoted = |text: &str| toml::Value::String(text.to_string()).to_string();
+    let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for source in sources {
         if source.url == SourceId::CRATES_IO {
-            tables.insert("crates-io".to_string(), None);
-        } else {
-            let url = match source.kind {
-                SourceKind::SparseRegistry => format!("sparse+{}", source.url),
-                _ => source.url.clone(),
-            };
-            let key = match source.kind {
-                SourceKind::SparseRegistry => url.clone(),
-                _ => format!("registry+{url}"),
-            };
-            tables.insert(key, Some(url));
+            tables.insert("crates-io".to_string(), Vec::new());
+            continue;
+        }
+        match &source.kind {
+            SourceKind::Git(reference) => {
+                let mut lines = vec![format!("git = {}", quoted(&source.url))];
+                match reference {
+                    GitReference::Branch(name) => lines.push(format!("branch = {}", quoted(name))),
+                    GitReference::Tag(name) => lines.push(format!("tag = {}", quoted(name))),
+                    GitReference::Rev(name) => lines.push(format!("rev = {}", quoted(name))),
+                    GitReference::DefaultBranch => {}
+                }
+                tables.insert(source.without_precise().to_string(), lines);
+            }
+            SourceKind::SparseRegistry => {
+                let url = format!("sparse+{}", source.url);
+                let line = format!("registry = {}", quoted(&url));
+                tables.insert(url, vec![line]);
+            }
+            SourceKind::Registry => {
+                let key = format!("registry+{}", source.url);
+                tables.insert(key, vec![format!("registry = {}", quoted(&source.url))]);
+            }
         }
     }
     let mut out = String::new();
-    let quoted = |text: &str| toml::Value::String(text.to_string()).to_string();
-    for (key, registry) in &tables {
-        match registry {
-            None => out.push_str(&format!("[source.{key}]\n")),
-            Some(url) => out.push_str(&format!(
-                "[source.{}]\nregistry = {}\n",
-                quoted(key),
-                quoted(url)
-            )),
+    for (key, lines) in &tables {
+        match key.as_str() {
+            "crates-io" => out.push_str("[source.crates-io]\n"),
+            key => out.push_str(&format!("[source.{}]\n", quoted(key))),
+        }
+        for line in lines {
+            out.push_str(line);
+            out.push('\n');
         }
         out.push_str("replace-with = \"vendored-sources\"\n\n");
     }
@@ -178,18 +243,13 @@ pub fn vendor(session: &mut Session, args: &VendorArgs) -> Outcome {
     let mut wanted: BTreeMap<(String, String), Wanted> = BTreeMap::new();
     let mut shown_sources = BTreeMap::new();
     for manifest in &manifests {
-        let graph = deps::load(session, manifest.as_deref(), false, false)?;
-        let options = graph.registry.options();
-        let replaced = options.local.is_some()
-            || options.replacement.is_some()
-            || options.index_url.trim_end_matches('/') != registry::CRATES_IO_INDEX;
-        if replaced && !args.respect_source_config {
-            return Err(Failure::new(
-                "the configuration replaces crates.io with another source, and vendoring from \
-                 crates.io itself in spite of it is not supported yet; pass \
-                 `--respect-source-config` to vendor from the configured source",
-            ));
-        }
+        let graph = deps::load_from(
+            session,
+            manifest.as_deref(),
+            false,
+            false,
+            args.respect_source_config,
+        )?;
         let remote: Vec<PackageId> = graph
             .resolved
             .packages()
@@ -197,15 +257,6 @@ pub fn vendor(session: &mut Session, args: &VendorArgs) -> Outcome {
             .filter(|package| package.manifest.is_none())
             .map(|package| package.id.clone())
             .collect();
-        if let Some(git) = remote
-            .iter()
-            .find(|id| id.source.as_ref().is_some_and(SourceId::is_git))
-        {
-            return Err(Failure::new(format!(
-                "vendoring a package from a git repository (`{} v{}`) is not supported yet",
-                git.name, git.version
-            )));
-        }
         let loaded = deps::load_packages(session, &graph, &remote)?;
         for id in remote {
             let (Some(package), Some(resolved), Some(source)) =
@@ -237,11 +288,13 @@ pub fn vendor(session: &mut Session, args: &VendorArgs) -> Outcome {
                     name(&id.source)
                 )));
             }
+            let git = source.is_git().then(|| package.clone());
             wanted.insert(
                 key,
                 Wanted {
                     dir: package.dir.clone(),
                     checksum: resolved.summary.checksum.clone(),
+                    git,
                     id,
                 },
             );
@@ -294,11 +347,22 @@ pub fn vendor(session: &mut Session, args: &VendorArgs) -> Outcome {
         );
         sources.extend(source);
         stale.remove(&to);
+        // With `--respect-source-config` and a configuration that names
+        // this very directory, the package is read from where it is to
+        // go: it is there already, and must not be removed to be copied.
+        if let (Ok(from), Ok(there)) = (std::fs::canonicalize(&one.dir), std::fs::canonicalize(&to))
+            && from == there
+        {
+            continue;
+        }
         if to.exists() {
             std::fs::remove_dir_all(&to).map_err(failed)?;
         }
         let mut sums = BTreeMap::new();
-        copy_tree(&one.dir, &to, "", &mut sums)?;
+        match &one.git {
+            Some(package) => copy_checkout(package, &to, &mut sums)?,
+            None => copy_tree(&one.dir, &to, "", &mut sums)?,
+        }
         std::fs::write(
             to.join(".cargo-checksum.json"),
             checksum_file(&sums, one.checksum.as_deref()),
@@ -341,11 +405,19 @@ mod tests {
         let sources: BTreeSet<SourceId> = [
             SourceId::sparse("http://127.0.0.1:18765/"),
             SourceId::crates_io(),
+            SourceId::git(
+                "file:///r/gdep",
+                GitReference::Tag("v1".to_string()),
+                Some("6e68ae64956d9046dabe1c1d9b8602e668dbbc60"),
+            ),
         ]
         .into();
+        // The order and the text `cargo vendor` 1.101 printed.
         assert_eq!(
             config_text(&sources, "out\\v2"),
             "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
+             [source.\"git+file:///r/gdep?tag=v1\"]\ngit = \"file:///r/gdep\"\n\
+             tag = \"v1\"\nreplace-with = \"vendored-sources\"\n\n\
              [source.\"sparse+http://127.0.0.1:18765/\"]\n\
              registry = \"sparse+http://127.0.0.1:18765/\"\n\
              replace-with = \"vendored-sources\"\n\n\

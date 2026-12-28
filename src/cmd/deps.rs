@@ -75,9 +75,27 @@ pub fn load(
     anew: bool,
     ignore_rust_version: bool,
 ) -> Result<Graph, Failure> {
+    load_from(session, manifest_path, anew, ignore_rust_version, true)
+}
+
+/// [`load`], with the `[source]` replacements of the configuration
+/// (`replaced`) or with every source being itself: what `ship vendor`
+/// copies from.
+pub fn load_from(
+    session: &mut Session,
+    manifest_path: Option<&Path>,
+    anew: bool,
+    ignore_rust_version: bool,
+    replaced: bool,
+) -> Result<Graph, Failure> {
     let ws = workspace(session, manifest_path)?;
     let cfg = &session.ctx.cfg;
-    let mut options = registry::Options::from_config(cfg).map_err(Failure::new)?;
+    let options = if replaced {
+        registry::Options::from_config(cfg)
+    } else {
+        registry::Options::from_config_unreplaced(cfg)
+    };
+    let mut options = options.map_err(Failure::new)?;
     options.offline |= session.global.is_offline();
     let registry = Registry::with_options(options);
     let resolve_options = ResolveOptions {

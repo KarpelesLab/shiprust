@@ -108,6 +108,11 @@ pub trait Source {
     /// can answer for them next time.
     fn remember(&mut self, selected: &[&Summary]);
 
+    /// Told what the lock file has for this source (`id`, with its locked
+    /// commit when it is a git repository). Only a source that stands for
+    /// a git repository without being one needs to know.
+    fn pin(&mut self, _id: &SourceId) {}
+
     /// Makes the code of each package available and says where it is, in
     /// the order of `packages`.
     fn download(
@@ -538,11 +543,39 @@ impl<'a> Sources<'a> {
     /// Tells the git source `id` names to use the commit `id` is locked
     /// at: what a lock file records.
     pub(super) fn pin(&mut self, id: &SourceId) {
-        if id.is_git()
-            && let Some(git) = &mut self.git
-        {
+        if !id.is_git() {
+            return;
+        }
+        if self.replaced_by(id).is_some() {
+            if let Some(source) = self.remote(id) {
+                source.pin(id);
+            }
+            return;
+        }
+        if let Some(git) = &mut self.git {
             git.pin(id);
         }
+    }
+
+    /// The directory of unpacked packages the configuration puts in place
+    /// of the source `id` (a git repository, a registry other than
+    /// crates.io), and the source as the configuration names it.
+    fn replaced_by(&self, id: &SourceId) -> Option<(SourceId, PathBuf)> {
+        let options = self.registries.as_ref()?;
+        options.replaced.iter().find_map(|replaced| {
+            let source = match &replaced.source {
+                registry::ReplacedSource::Git(url, reference) => {
+                    super::git_source::source_id(url, reference.clone())
+                }
+                registry::ReplacedSource::Registry(index) => {
+                    match super::summary::index_location(index) {
+                        (Location::Remote(source), _) => source,
+                        _ => return None,
+                    }
+                }
+            };
+            same_source(&source, id).then(|| (source, replaced.directory.clone()))
+        })
     }
 
     /// Adds a provider. The one added last wins for its [`SourceId`].
@@ -556,6 +589,12 @@ impl<'a> Sources<'a> {
     fn remote(&mut self, id: &SourceId) -> Option<&mut (dyn Source + 'a)> {
         if let Some(index) = self.remotes.iter().position(|s| same_source(s.id(), id)) {
             return Some(&mut *self.remotes[index]);
+        }
+        if let Some((source, dir)) = self.replaced_by(id) {
+            // A vendored source: the directory answers for it.
+            self.remotes
+                .push(Box::new(DirectorySource::new(dir, source)));
+            return self.remotes.last_mut().map(|source| &mut **source);
         }
         if id.kind == SourceKind::SparseRegistry
             && let Some(options) = &self.registries

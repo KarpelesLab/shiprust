@@ -107,12 +107,17 @@
 //!   them ([`Options::replacement`]). Those are not this module's: the
 //!   resolver reads them (`resolve::dir_source`).
 //!
+//! A git repository or another registry replaced by such a directory
+//! (`[source."git+URL?tag=v1"] git = "URL"`, `tag = "v1"`, `replace-with =
+//! "vendored-sources"`: what `cargo vendor` says to write) is an
+//! [`Options::replaced`], for the resolver too.
+//!
 //! # Not supported yet
 //!
 //! Each of these is an [`Error::Unsupported`]: a registry with a git index
 //! (`registries.crates-io.protocol = "git"`, an index URL without
-//! `sparse+`), the replacement of a source other than crates.io, and a
-//! replacement by a git repository.
+//! `sparse+`), the replacement of a source other than crates.io by
+//! anything but a directory, and a replacement by a git repository.
 //!
 //! # Authentication and the web API
 //!
@@ -225,6 +230,26 @@ impl From<String> for Error {
     }
 }
 
+/// A source other than crates.io that the configuration replaces with a
+/// directory of unpacked packages: `[source.<name>]` with `git` (and
+/// `branch`, `tag` or `rev`) or `registry`, and `replace-with`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    /// What is replaced.
+    pub source: ReplacedSource,
+    /// The directory that stands for it.
+    pub directory: PathBuf,
+}
+
+/// What a [`Replaced`] replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplacedSource {
+    /// The git repository at this URL, followed at this reference.
+    Git(String, crate::lock::GitReference),
+    /// The registry whose index is written so (`sparse+https://...`).
+    Registry(String),
+}
+
 /// Where the registry is and how to talk to it.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -250,6 +275,10 @@ pub struct Options {
     /// The directory of unpacked packages that replaces crates.io
     /// (`[source.<name>] directory`), for the resolver.
     pub replacement: Option<PathBuf>,
+    /// The other sources a directory of unpacked packages replaces (a git
+    /// repository, another registry: what `cargo vendor` says to write),
+    /// for the resolver.
+    pub replaced: Vec<Replaced>,
     /// The configuration, where the token of a registry that requires
     /// authentication is looked for ([`auth`]); without it no token is
     /// ever sent.
@@ -269,6 +298,7 @@ impl Options {
             registries: Vec::new(),
             local: None,
             replacement: None,
+            replaced: Vec::new(),
             credentials: None,
         }
     }
@@ -319,6 +349,17 @@ impl Options {
     /// Configurations `ship` cannot honour yet are an
     /// [`Error::Unsupported`].
     pub fn from_config(cfg: &Config) -> Result<Options, Error> {
+        Options::read(cfg, true)
+    }
+
+    /// [`Options::from_config`] without the `[source]` replacements of
+    /// the configuration: every source is itself. What `ship vendor`
+    /// reads its packages from, as `cargo vendor` does.
+    pub fn from_config_unreplaced(cfg: &Config) -> Result<Options, Error> {
+        Options::read(cfg, false)
+    }
+
+    fn read(cfg: &Config, replace: bool) -> Result<Options, Error> {
         let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let setting = |key: &str, var: &str| {
             env(var).or_else(|| match cfg.get(key)? {
@@ -372,23 +413,63 @@ impl Options {
                 }
             }
         }
+        if !replace {
+            return Ok(options);
+        }
         if let Some(toml::Value::Table(sources)) = cfg.get("source") {
             // A source that says where it is and what replaces it is some
-            // other source being replaced.
-            const PLACES: [&str; 4] = ["registry", "local-registry", "directory", "git"];
+            // other source being replaced: by a directory, or not at all.
             for (name, source) in sources {
-                if name != "crates-io"
-                    && source.get("replace-with").is_some()
-                    && PLACES.iter().any(|key| source.get(key).is_some())
+                if name == "crates-io" {
+                    continue;
+                }
+                let Some(with) = source.get("replace-with").and_then(toml::Value::as_str) else {
+                    continue;
+                };
+                let text = |key: &str| source.get(key).and_then(toml::Value::as_str);
+                let replaced = if let Some(url) = text("git") {
+                    use crate::lock::GitReference;
+                    let reference = match (text("branch"), text("tag"), text("rev")) {
+                        (Some(branch), None, None) => GitReference::Branch(branch.to_string()),
+                        (None, Some(tag), None) => GitReference::Tag(tag.to_string()),
+                        (None, None, Some(rev)) => GitReference::Rev(rev.to_string()),
+                        (None, None, None) => GitReference::DefaultBranch,
+                        _ => {
+                            return Err(Error::Other(format!(
+                                "source `{name}` specifies more than one of `branch`, `tag` \
+                                 and `rev`"
+                            )));
+                        }
+                    };
+                    ReplacedSource::Git(url.to_string(), reference)
+                } else if let Some(index) = text("registry") {
+                    ReplacedSource::Registry(index.to_string())
+                } else if source.get("local-registry").is_some()
+                    || source.get("directory").is_some()
                 {
                     return Err(Error::Unsupported(format!(
-                        "replacing a source other than crates.io ([source.{name:?}] replace-with)"
+                        "replacing a local registry or a directory ([source.{name:?}] \
+                         replace-with)"
                     )));
+                } else {
+                    continue;
+                };
+                match replacement_of(cfg, &options, name, with)? {
+                    Replacement::Directory(directory) => options.replaced.push(Replaced {
+                        source: replaced,
+                        directory,
+                    }),
+                    _ => {
+                        return Err(Error::Unsupported(format!(
+                            "replacing a source other than crates.io by anything but a \
+                             directory ([source.{name:?}] replace-with)"
+                        )));
+                    }
                 }
             }
         }
         if let Some(name) = replaced {
-            match replacement_of(cfg, &options, &name)? {
+            match replacement_of(cfg, &options, "crates-io", &name)? {
                 Replacement::Sparse(url) => {
                     let mirror = options.for_index(&url);
                     options.root = mirror.root;
@@ -422,11 +503,16 @@ enum Replacement {
     Directory(PathBuf),
 }
 
-/// What `[source.crates-io] replace-with = "<name>"` leads to, with
-/// cargo's errors for a configuration that says nothing usable.
-fn replacement_of(cfg: &Config, options: &Options, name: &str) -> Result<Replacement, Error> {
+/// What `[source.<from>] replace-with = "<name>"` leads to, with cargo's
+/// errors for a configuration that says nothing usable.
+fn replacement_of(
+    cfg: &Config,
+    options: &Options,
+    from: &str,
+    name: &str,
+) -> Result<Replacement, Error> {
     let mut name = name.to_string();
-    let mut seen = vec!["crates-io".to_string()];
+    let mut seen = vec![from.to_string()];
     loop {
         if seen.contains(&name) {
             return Err(Error::Other(format!(
@@ -445,7 +531,7 @@ fn replacement_of(cfg: &Config, options: &Options, name: &str) -> Result<Replace
                 Some(index) => sparse_index(&index).map(Replacement::Sparse),
                 None => Err(Error::Other(format!(
                     "could not find a configured source with the name `{name}` when attempting \
-                     to lookup `crates-io` (configuration key `source.{name}`)"
+                     to lookup `{from}` (configuration key `source.{name}`)"
                 ))),
             };
         };

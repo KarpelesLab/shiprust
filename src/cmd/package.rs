@@ -304,6 +304,39 @@ fn package_strings(raw: &Table, root: Option<&Table>, key: &str) -> Vec<String> 
     }
 }
 
+/// A package of a git checkout as `cargo vendor` copies it: the files
+/// `cargo package` would list, and the text of its rewritten `Cargo.toml`
+/// ([`manifest::normalize_for_vendor`]).
+pub(super) fn vendored(package: &Package) -> Result<(Vec<files::Listed>, String), String> {
+    let read = |path: &Path| {
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read `{}`: {e}", path.display()))
+    };
+    let parse = |path: &Path, text: &str| -> Result<Table, String> {
+        text.parse()
+            .map_err(|e| format!("failed to parse manifest at `{}`: {e}", path.display()))
+    };
+    let original = read(&package.manifest_path)?;
+    let raw = parse(&package.manifest_path, &original)?;
+    // The workspace root, for what is inherited: the package's own
+    // manifest when nothing above claims it.
+    let root_path = crate::manifest::find_root(&package.manifest_path)
+        .unwrap_or_else(|_| package.manifest_path.clone());
+    let root = if root_path == package.manifest_path {
+        raw.clone()
+    } else {
+        parse(&root_path, &read(&root_path)?)?
+    };
+    let root_dir = root_path.parent().unwrap_or(&package.dir);
+    let include = package_strings(&raw, Some(&root), "include");
+    let exclude = package_strings(&raw, Some(&root), "exclude");
+    let listed = files::list_checkout(&package.dir, &include, &exclude)?;
+    let on_disk: BTreeSet<String> = listed.iter().map(|file| file.rel.clone()).collect();
+    let normalized =
+        manifest::normalize_for_vendor(package, &original, Some(&root), root_dir, &on_disk)?;
+    Ok((listed, normalized.text))
+}
+
 /// Whether anything in `value` is `workspace = true`.
 fn inherits_anything(value: &Value) -> bool {
     match value {

@@ -1761,7 +1761,7 @@ fn says_what_is_not_supported() {
             "not supported yet",
         ),
         (
-            "[source.\"git+https://example.com/repo\"]\ngit = \"https://example.com/repo\"\nreplace-with = \"v\"\n",
+            "[source.\"git+https://example.com/repo\"]\ngit = \"https://example.com/repo\"\nreplace-with = \"v\"\n[source.v]\nregistry = \"sparse+https://example.com/\"\n",
             "replacing a source other than crates.io",
         ),
         (

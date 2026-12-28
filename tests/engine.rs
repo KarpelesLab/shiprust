@@ -619,6 +619,123 @@ fn tiny_repository(dir: &std::path::Path) -> (String, String) {
     (url, parents[0].to_string())
 }
 
+/// Every file under `dir`, as `path: text`, sorted.
+fn snapshot(dir: &std::path::Path) -> Vec<String> {
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().to_str().unwrap();
+                let text = std::fs::read_to_string(&path).unwrap();
+                out.push(format!("{}: {text}", rel.replace('\\', "/")));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// `ship vendor` copies a package of a git repository as `cargo vendor`
+/// 1.101 does (the files of the package, its manifest rewritten, a
+/// checksum file without a package checksum), says how to replace the
+/// repository, and `ship` then builds from the directory: with the lock
+/// file, which is what says which commit was vendored.
+#[test]
+fn vendors_and_builds_a_git_dependency() {
+    let sandbox = Sandbox::new("vendorgit");
+    let (url, _) = tiny_repository(&sandbox.path("origin"));
+    sandbox.package(
+        "app",
+        "app",
+        &format!("\n[dependencies]\ntiny = {{ git = \"{url}\", tag = \"v1\" }}\n"),
+    );
+    sandbox.write("app/src/lib.rs", "");
+    // The repository is a directory of this machine.
+    let online = |args: &[&str]| {
+        let mut cmd = sandbox.ship("app", args);
+        cmd.env("CARGO_NET_OFFLINE", "false");
+        cmd
+    };
+
+    let said = ok(&mut online(&["vendor"]));
+    assert!(
+        said.stderr
+            .contains(&format!("   Vendoring tiny v0.1.0 ({url}?tag=v1#")),
+        "{}",
+        said.stderr
+    );
+    let config = format!(
+        "[source.\"git+{url}?tag=v1\"]\ngit = \"{url}\"\ntag = \"v1\"\n\
+         replace-with = \"vendored-sources\"\n\n\
+         [source.vendored-sources]\ndirectory = \"vendor\"\n"
+    );
+    assert_eq!(said.stdout, config);
+    let vendored = snapshot(&sandbox.path("app/vendor"));
+    let names: Vec<&str> = vendored
+        .iter()
+        .map(|file| file.split(": ").next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "tiny/.cargo-checksum.json",
+            "tiny/Cargo.toml",
+            "tiny/src/main.rs"
+        ]
+    );
+    assert!(
+        vendored[0].ends_with("\"package\":null}"),
+        "{}",
+        vendored[0]
+    );
+    // The manifest as cargo rewrites it for a vendored git package.
+    assert!(
+        vendored[1].ends_with(
+            "[package]\nedition = \"2021\"\nname = \"tiny\"\nversion = \"0.1.0\"\n\
+             build = false\nautolib = false\nautobins = false\nautoexamples = false\n\
+             autotests = false\nautobenches = false\nreadme = false\n\n\
+             [features]\nloud = []\n\n[[bin]]\nname = \"tiny\"\npath = \"src/main.rs\"\n"
+        ),
+        "{}",
+        vendored[1]
+    );
+
+    // With the configuration in place nothing is fetched: the directory
+    // answers for the repository, under the commit of the lock file.
+    sandbox.write("app/.cargo/config.toml", &config);
+    let lock = std::fs::read_to_string(sandbox.path("app/Cargo.lock")).unwrap();
+    let tree = ok(&mut sandbox.ship("app", &["tree"]));
+    assert!(
+        tree.stdout.contains(&format!("tiny v0.1.0 ({url}?tag=v1#")),
+        "{}",
+        tree.stdout
+    );
+    ok(&mut sandbox.ship("app", &["check", "--locked"]));
+    assert_eq!(
+        std::fs::read_to_string(sandbox.path("app/Cargo.lock")).unwrap(),
+        lock
+    );
+    // Vendoring again, from the repository or from the directory itself,
+    // leaves the same files.
+    ok(&mut online(&["vendor"]));
+    assert_eq!(snapshot(&sandbox.path("app/vendor")), vendored);
+    ok(&mut sandbox.ship("app", &["vendor", "--respect-source-config"]));
+    assert_eq!(snapshot(&sandbox.path("app/vendor")), vendored);
+
+    // Without the lock file, which commit the directory holds is unknown.
+    std::fs::remove_file(sandbox.path("app/Cargo.lock")).unwrap();
+    fails(
+        &mut sandbox.ship("app", &["check"]),
+        101,
+        "requires a lock file to be present first before it can be\nused against vendored \
+         source code",
+    );
+}
+
 /// Every `Cargo.lock` and `target` under `dir`.
 fn written(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {

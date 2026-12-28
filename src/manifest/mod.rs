@@ -55,7 +55,7 @@ pub use features::FeatureValue;
 pub use package::Package;
 pub use profile::{DebugInfo, Lto, Panic, ProfileQuery, ProfileSettings, Profiles, Strip};
 pub use targets::{Target, TargetKind};
-pub use workspace::{PatchTable, Resolver, Workspace, config_patches};
+pub use workspace::{PatchTable, Resolver, Workspace, config_patches, find_root};
 // The rest of the module's vocabulary, which its documentation and its
 // tests name; nothing else needs it by name.
 #[allow(unused_imports)]

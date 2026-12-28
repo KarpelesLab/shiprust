@@ -167,7 +167,10 @@ itself.
 - `ship yank` (`--version`, `--undo`), `ship owner` (`--add`, `--remove`,
   `--list`) and `ship search` (`--limit`).
 - `ship vendor`: `[path]`, `--sync`, `--no-delete`, `--versioned-dirs`,
-  `--respect-source-config`, for packages of registries.
+  `--respect-source-config`, for packages of registries and of git
+  repositories, with cargo's files and configuration. Building from the
+  vendored directory works for both (a vendored git repository needs the
+  `Cargo.lock`, as with cargo).
 - `ship toolchain`, `ship component` and `ship target`: see
   [Toolchains](#toolchains).
 - `ship gc`: see [Cleanup](#cleanup).
@@ -182,15 +185,15 @@ itself.
   `report`, `verify-project`. Each is refused:
   ``ship: `miri` is not supported yet``.
 - Credential providers other than cargo's `cargo:token`, and asymmetric
-  tokens. `ship vendor` of a git dependency, or without
-  `--respect-source-config` when the configuration replaces crates.io.
+  tokens.
 - `-p` naming a dependency that is in the graph but that the selected
   features and platform do not build (one for another platform).
 - `ship rustc --print`, `ship fix --edition` across packages on different
   editions (and its rewriting of the manifest), `ship fmt
   --message-format`, `ship update --breaking`.
-- Registries with a git index, the replacement of a source other than
-  crates.io (so a vendored git dependency) or by a git repository.
+- Registries with a git index, and the replacement of a source by a git
+  repository, or of a source other than crates.io by anything but a
+  directory.
 - `ship tree` with several `--target` or `-e public`; `ship add
   --registry`, `--public` and `--base`.
 - Git dependencies over SSH or with credentials.
@@ -224,6 +227,9 @@ Besides what the top of this page lists, in small things:
 - A git repository that cannot be fetched is reported in cargo's words, but
   the last line, the cause, is `ship`'s own. `net.git-fetch-with-cli` is
   not used.
+- `ship vendor --respect-source-config`, when the configuration already
+  names the directory being written, leaves the packages that are there;
+  cargo removes them and then fails to copy them.
 - The caches are `ship`'s own (see [Caches](#caches)).
 
 ## Configuration

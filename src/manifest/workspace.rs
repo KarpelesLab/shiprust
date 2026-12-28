@@ -146,7 +146,7 @@ fn is_excluded(members: &[String], exclude: &[String], root_dir: &Path, manifest
 /// `[workspace]` table that does not exclude the package. The walk does not
 /// go above the cargo home nor out of a `target/package` directory. Whether
 /// the root really lists the package is for the caller to check.
-pub(super) fn find_root(manifest: &Path) -> Result<PathBuf, Error> {
+pub fn find_root(manifest: &Path) -> Result<PathBuf, Error> {
     let dir = manifest.parent().unwrap_or(manifest);
     let table = read_table(manifest)?;
     if table.contains_key("workspace") {

@@ -395,6 +395,29 @@ const DEP_KEYS: [&str; 11] = [
     "target",
 ];
 
+/// The keys of a dependency of a vendored manifest, which keeps where it
+/// comes from.
+const VENDOR_DEP_KEYS: [&str; 18] = [
+    "version",
+    "registry",
+    "registry-index",
+    "path",
+    "base",
+    "git",
+    "branch",
+    "tag",
+    "rev",
+    "features",
+    "optional",
+    "default-features",
+    "default_features",
+    "public",
+    "package",
+    "artifact",
+    "lib",
+    "target",
+];
+
 /// The keys of a profile.
 const PROFILE_KEYS: [&str; 19] = [
     "opt-level",
@@ -564,6 +587,9 @@ struct Rewriter<'a> {
     files: &'a BTreeSet<String>,
     /// The index of the registry the configuration gives a name.
     registry_index: &'a dyn Fn(&str) -> Result<String, String>,
+    /// For `ship vendor`, not for an archive: dependencies keep where
+    /// they come from. Holds the directory of the workspace root.
+    vendor: Option<&'a Path>,
     warnings: Vec<String>,
     deps: Vec<PublishedDep>,
 }
@@ -792,7 +818,20 @@ impl Rewriter<'_> {
                     merged.insert(key.into(), value.clone());
                 }
             }
+            // A path of the workspace is told from the workspace root.
+            if let (Some(root), Some(Value::String(path))) = (self.vendor, merged.get("path")) {
+                let there = crate::manifest::normalize(&root.join(path));
+                let rebased = relative(&self.package.dir, &there);
+                merged.insert("path".into(), Value::String(rebased));
+            }
             table = merged;
+        }
+        if self.vendor.is_some() {
+            let entries = VENDOR_DEP_KEYS
+                .iter()
+                .filter_map(|key| Some((key.to_string(), plain(table.get(*key)?))))
+                .collect();
+            return Ok(Some(Item::Table(entries)));
         }
         let path = table.remove("path").is_some();
         let git = table.remove("git").is_some();
@@ -873,6 +912,19 @@ impl Rewriter<'_> {
     }
 }
 
+/// `to` as seen from the directory `from`, with `/`: both absolute.
+fn relative(from: &Path, to: &Path) -> String {
+    let (from, to): (Vec<_>, Vec<_>) = (from.components().collect(), to.components().collect());
+    let shared = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts: Vec<String> = vec!["..".to_string(); from.len() - shared];
+    parts.extend(
+        to[shared..]
+            .iter()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+    );
+    parts.join("/")
+}
+
 /// Rewrites the manifest of `package`, whose text is `original`, for an
 /// archive that holds `files`. `root` is the manifest of the workspace
 /// root, for what is inherited; `registry_index` gives the index of a
@@ -883,6 +935,34 @@ pub fn normalize(
     root: Option<&Table>,
     files: &BTreeSet<String>,
     registry_index: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<Normalized, String> {
+    rewrite(package, original, root, files, registry_index, None)
+}
+
+/// Rewrites the manifest of `package` for `ship vendor`, as `cargo vendor`
+/// rewrites the one of a package of a git repository: what is inherited
+/// is written out and the targets are declared, as for an archive, but
+/// the dependencies keep where they come from (a path of the workspace is
+/// told from the package) and `[workspace]`, `[patch]` and `[replace]`
+/// stay. `root_dir` is the directory of the workspace root.
+pub fn normalize_for_vendor(
+    package: &Package,
+    original: &str,
+    root: Option<&Table>,
+    root_dir: &Path,
+    files: &BTreeSet<String>,
+) -> Result<Normalized, String> {
+    let no_index = |name: &str| Ok(name.to_string());
+    rewrite(package, original, root, files, &no_index, Some(root_dir))
+}
+
+fn rewrite(
+    package: &Package,
+    original: &str,
+    root: Option<&Table>,
+    files: &BTreeSet<String>,
+    registry_index: &dyn Fn(&str) -> Result<String, String>,
+    vendor: Option<&Path>,
 ) -> Result<Normalized, String> {
     let failed = |e: &dyn std::fmt::Display| {
         format!(
@@ -909,6 +989,7 @@ pub fn normalize(
         root,
         files,
         registry_index,
+        vendor,
         warnings: Vec::new(),
         deps: Vec::new(),
     };
@@ -950,6 +1031,30 @@ pub fn normalize(
     if let Some(hints) = raw.get("hints") {
         doc.push(("hints".into(), plain(hints)));
     }
+    let kept = |doc: &mut Vec<(String, Item)>, name: &str| {
+        if let (Some(_), Some(value)) = (vendor, raw.get(name)) {
+            let item = match value {
+                // In the order of cargo's type.
+                Value::Table(table) if name == "workspace" => ordered(
+                    table,
+                    &[
+                        "members",
+                        "exclude",
+                        "default-members",
+                        "resolver",
+                        "metadata",
+                        "package",
+                        "dependencies",
+                        "lints",
+                    ],
+                    &|_, value| plain(value),
+                ),
+                _ => plain(value),
+            };
+            doc.push((name.into(), item));
+        }
+    };
+    kept(&mut doc, "workspace");
     if let Some(Value::Table(profiles)) = raw.get("profile") {
         let entries = profiles
             .iter()
@@ -957,6 +1062,8 @@ pub fn normalize(
             .collect();
         doc.push(("profile".into(), Item::Table(entries)));
     }
+    kept(&mut doc, "patch");
+    kept(&mut doc, "replace");
     extra.sort_by(|a, b| by_components(&a.0, &b.0));
     Ok(Normalized {
         text: render(HEADER, &doc),
