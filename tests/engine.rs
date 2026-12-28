@@ -227,6 +227,160 @@ fn rustc_rustdoc_and_timings() {
     assert!(said.stderr.contains("Generated"), "{}", said.stderr);
 }
 
+/// Checks that `page` is well-formed: every tag is closed by its own
+/// closing tag, in order (the void elements of HTML aside), attributes
+/// are `name="value"` with nothing unescaped inside, text has no bare
+/// `<` or `&`, and the sizes and places of the drawing are numbers that
+/// make sense (no `NaN`, nothing negative). Returns how many elements it
+/// saw.
+fn well_formed(page: &str) -> usize {
+    const VOID: [&str; 2] = ["meta", "br"];
+    const NUMBERS: [&str; 10] = [
+        "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry",
+    ];
+    let entity = |text: &str, at: usize| {
+        let rest = &text[at..];
+        ["&amp;", "&lt;", "&gt;", "&quot;"]
+            .iter()
+            .any(|known| rest.starts_with(known))
+    };
+    let escaped = |text: &str, what: &str| {
+        for (at, c) in text.char_indices() {
+            assert!(c != '<' && c != '>', "bare {c:?} in {what}: {text:?}");
+            assert!(c != '&' || entity(text, at), "bare & in {what}: {text:?}");
+        }
+    };
+    let body = page
+        .strip_prefix("<!DOCTYPE html>\n")
+        .expect("the page starts with its doctype");
+    let mut open: Vec<String> = Vec::new();
+    let mut seen = 0;
+    let mut rest = body;
+    while let Some(start) = rest.find('<') {
+        // The style sheet is not markup: `>` is a combinator there.
+        if open.last().is_none_or(|tag| tag != "style") {
+            escaped(&rest[..start], "text");
+        }
+        let end = start + rest[start..].find('>').expect("a tag is closed by >");
+        let tag = &rest[start + 1..end];
+        rest = &rest[end + 1..];
+        if let Some(name) = tag.strip_prefix('/') {
+            assert_eq!(
+                open.pop().as_deref(),
+                Some(name),
+                "</{name}> closes another"
+            );
+            continue;
+        }
+        seen += 1;
+        let (tag, closed) = match tag.strip_suffix('/') {
+            Some(tag) => (tag, true),
+            None => (tag, false),
+        };
+        let (name, mut attributes) = tag.split_once(' ').unwrap_or((tag, ""));
+        assert!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "tag name {name:?}"
+        );
+        let mut names = Vec::new();
+        while !attributes.trim_start().is_empty() {
+            let (key, after) = attributes
+                .trim_start()
+                .split_once("=\"")
+                .unwrap_or_else(|| panic!("attribute without a quoted value: {attributes:?}"));
+            let (value, after) = after.split_once('"').expect("a closed value");
+            assert!(
+                !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "attribute name {key:?}"
+            );
+            assert!(!names.contains(&key), "<{name}> has {key} twice");
+            names.push(key);
+            escaped(value, key);
+            assert!(
+                !value.contains("NaN") && !value.contains("inf"),
+                "{key}={value}"
+            );
+            let svg = !matches!(name, "meta" | "html" | "div" | "i");
+            if svg && NUMBERS.contains(&key) {
+                let number: f64 = value
+                    .parse()
+                    .unwrap_or_else(|_| panic!("<{name} {key}={value:?}> is not a number"));
+                assert!(
+                    number.is_finite() && number >= 0.0,
+                    "<{name} {key}={value}>"
+                );
+            }
+            if key == "d" {
+                for part in value.split(' ') {
+                    let number = part.trim_start_matches(['M', 'L']);
+                    let number: f64 = number.parse().expect("a number in a path");
+                    assert!(number.is_finite() && number >= 0.0, "path {value}");
+                }
+            }
+            if key == "viewBox" {
+                assert_eq!(value.split(' ').count(), 4, "viewBox {value}");
+            }
+            attributes = after;
+        }
+        if !closed && !VOID.contains(&name) {
+            open.push(name.to_string());
+        }
+    }
+    assert_eq!(rest, "\n", "text after the last tag");
+    assert!(open.is_empty(), "left open: {open:?}");
+    seen
+}
+
+/// The page of `--timings`, from a real build of more than six units
+/// with build scripts, a procedural macro and a unit that fails, is one
+/// well-formed document that says in words what its colours say.
+#[test]
+fn timings_page_is_well_formed() {
+    let sandbox = Sandbox::new("timings");
+    freshness_workspace(&sandbox);
+    // A name that would break markup written without care.
+    sandbox.write(
+        "ws/app/examples/a&b.rs",
+        "fn main() { let x: u32 = \"\"; }\n",
+    );
+    sandbox.write("ws/app/examples/fine.rs", "fn main() {}\n");
+    let said = fails(
+        &mut sandbox.ship(
+            "ws",
+            &[
+                "build",
+                "--all-targets",
+                "--keep-going",
+                "--timings",
+                "--target-dir",
+                "t",
+            ],
+        ),
+        101,
+        "Timing report saved to",
+    );
+    let page =
+        std::fs::read_to_string(sandbox.path("ws/t/cargo-timings/ship-timing.html")).unwrap();
+    let elements = well_formed(&page);
+    assert!(elements > 60, "{elements} elements\n{}", said.stderr);
+    // One row of the chart per unit that ran.
+    let rows = page.matches("<g class=\"u\">").count();
+    assert!(rows >= 8, "{rows} rows\n{page}");
+    for needle in [
+        "(build script)",
+        "(build script run)",
+        "(example &quot;a&amp;b&quot;)",
+        "\u{2715} failed</text>",
+        "<td>\u{2715} failed</td>",
+        "<td>ok</td>",
+        "@media (prefers-color-scheme:dark)",
+        "role=\"img\"",
+    ] {
+        assert!(page.contains(needle), "{needle:?} is missing\n{page}");
+    }
+    assert!(!page.contains("http"), "the page loads nothing");
+}
+
 /// Whether `stderr` says that `src/lib.rs` got `count` (`2 fixes`), with
 /// the separator of the platform, as the compiler names the file.
 fn fixed(stderr: &str, count: &str) -> bool {

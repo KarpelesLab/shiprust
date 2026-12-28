@@ -15,6 +15,10 @@
 //! - how many units ran at each moment;
 //! - the same as a table.
 //!
+//! Nothing is said by colour alone: a bar in two parts carries `(metadata
+//! 0.50s)` beside it, a failed unit `failed`, and the table has both. The
+//! colours have a light and a dark set (`prefers-color-scheme`).
+//!
 //! Units that were up to date took no time and are only counted.
 //!
 //! # What differs from cargo
@@ -101,11 +105,11 @@ fn tick_step(total: f64) -> f64 {
 }
 
 const STYLE: &str = "\
-:root{--bg:#ffffff;--ink:#1f2328;--muted:#59636e;--grid:#d9dee3;--front:#2f6fb7;\
---back:#8c6bb1;--failed:#b3261e;--hold:#b26a00;--holdfill:#b26a0026;--line:#3b4754}\
-@media (prefers-color-scheme:dark){:root{--bg:#14171a;--ink:#e6e9ec;--muted:#9aa4ae;\
---grid:#2e353c;--front:#6ea8e6;--back:#b79ad6;--failed:#f2867d;--hold:#e0a040;\
---holdfill:#e0a04033;--line:#b8c2cc}}\
+:root{--bg:#ffffff;--ink:#191919;--muted:#666666;--grid:#dcdcdc;--front:#257de0;\
+--back:#f47230;--failed:#dc3c3d;--hold:#8a6a00;--holdfill:#f2a60026;--line:#4d4d4d}\
+@media (prefers-color-scheme:dark){:root{--bg:#191919;--ink:#efefef;--muted:#9c9c9c;\
+--grid:#383838;--front:#338ced;--back:#e76624;--failed:#eb6263;--hold:#d28e05;\
+--holdfill:#d28e0533;--line:#c4c4c4}}\
 body{background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif;margin:24px}\
 h1{font-size:20px;margin:0 0 4px}h2{font-size:15px;margin:28px 0 8px}\
 p.sub{color:var(--muted);margin:0 0 16px}\
@@ -174,7 +178,7 @@ fn page(outcome: &Outcome, profile: &str) -> String {
 
     // The chart: a row per unit, the time axis on top.
     const LEFT: f64 = 250.0;
-    const RIGHT: f64 = 70.0;
+    const RIGHT: f64 = 190.0;
     const ROW: f64 = 18.0;
     const TOP: f64 = 22.0;
     let plot = (total * 90.0).clamp(520.0, 1600.0);
@@ -234,7 +238,7 @@ fn page(outcome: &Outcome, profile: &str) -> String {
          library)</span>\
          <span><i style=\"background:var(--back)\"></i>generating code, dependents already \
          started</span>\
-         <span><i style=\"background:var(--failed)\"></i>failed</span>\
+         <span><i style=\"background:var(--failed)\"></i>\u{2715} failed</span>\
          <span><i style=\"background:var(--holdfill);outline:1px dashed var(--hold)\"></i>jobs \
          held back (memory gate or job tokens)</span></div>\n",
     );
@@ -305,12 +309,20 @@ fn page(outcome: &Outcome, profile: &str) -> String {
                 );
             }
         }
+        // In words what the colours say: the seam, and a failure.
+        let mut label = seconds(duration);
+        if let (Some(_), Some(metadata)) = (seam, timing.metadata) {
+            let _ = write!(label, " (metadata {})", seconds(metadata - timing.start));
+        }
+        if !timing.ok {
+            label.push_str(" \u{2715} failed");
+        }
         let _ = write!(
             out,
             "<text class=\"m\" x=\"{:.1}\" y=\"{:.1}\">{}</text></g>",
             to.max(from + 1.5) + 5.0,
             y + 9.5,
-            escape(&seconds(duration)),
+            escape(&label),
         );
     }
     out.push_str("</svg></div>\n");
@@ -381,7 +393,7 @@ fn page(outcome: &Outcome, profile: &str) -> String {
             timing
                 .metadata
                 .map_or_else(String::new, |at| seconds(at - timing.start)),
-            if timing.ok { "ok" } else { "failed" },
+            if timing.ok { "ok" } else { "\u{2715} failed" },
         );
     }
     out.push_str("</table>\n");
@@ -486,7 +498,9 @@ mod tests {
         assert!(page.contains("metadata after 0.50s"));
         assert!(page.contains("waiting for memory"));
         assert!(page.contains("not enough memory"));
-        assert!(page.contains(">failed<"));
+        assert!(page.contains(">\u{2715} failed<"));
+        assert!(page.contains("1.00s (metadata 0.50s)"));
+        assert!(page.contains("prefers-color-scheme:dark"));
         assert_eq!(page.matches("<svg").count(), page.matches("</svg>").count());
         assert_eq!(page.matches("<g").count(), page.matches("</g>").count());
 
