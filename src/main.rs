@@ -11,11 +11,22 @@
 //! - [`gc`]: removes old build artifacts (`ship gc`, and automatically).
 //! - [`prio`]: lowers the CPU and I/O priority of the build.
 
+// The build engine is being written; drop this once the pieces are joined.
+#![allow(dead_code)]
+
+mod cfgexpr;
 mod config;
 mod gc;
 mod install;
+mod json;
+mod lock;
+mod manifest;
 mod mem;
 mod prio;
+mod registry;
+mod rustc;
+mod sched;
+mod semver;
 mod target;
 mod toolchain;
 
