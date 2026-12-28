@@ -151,22 +151,9 @@ impl Term {
 /// The width of the terminal stderr is open on, in columns; `None` when
 /// stderr is not a terminal or the terminal does not know.
 pub fn terminal_width() -> Option<usize> {
-    #[cfg(unix)]
-    let raw = {
-        use std::os::fd::AsRawFd;
-        std::io::stderr().as_raw_fd()
-    };
-    #[cfg(windows)]
-    let raw = {
-        use std::os::windows::io::AsRawHandle;
-        std::io::stderr().as_raw_handle()
-    };
     #[cfg(any(unix, windows))]
     {
-        // SAFETY: standard error stays open for as long as the process
-        // lives, which is longer than this borrow.
-        let handle = unsafe { oscall::BorrowedHandle::borrow_raw(raw) };
-        let size = oscall::io::terminal_size(handle).ok()?;
+        let size = oscall::io::terminal_size(oscall::io::stderr()?).ok()?;
         Some(usize::from(size.columns())).filter(|columns| *columns > 0)
     }
     #[cfg(not(any(unix, windows)))]
