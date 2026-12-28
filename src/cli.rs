@@ -889,6 +889,14 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                 Subcommand::Publishing(kind) => kind.mode(),
             };
             let usage = sub.usage();
+            let spread;
+            let rest = match sub {
+                Subcommand::Fmt => {
+                    spread = fmt_packages(rest);
+                    spread.as_slice()
+                }
+                _ => rest,
+            };
             let parsed = parse_options(&options(sub), rest, mode, usage)?;
             merge_global(&mut global, &mut unstable, &parsed, usage)?;
             if parsed.help {
@@ -3106,6 +3114,35 @@ fn remove_args(parsed: &Parsed, usage: &'static str) -> Result<Command, CliError
 }
 
 /// What `ship fmt` was given.
+/// The arguments of `ship fmt` with one `-p` per package: cargo-fmt takes
+/// several packages after one `-p` (`-p a b`).
+fn fmt_packages(args: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        out.push(arg.clone());
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            out.extend(args.cloned());
+            break;
+        }
+        let names = if text == "-p" || text == "--package" {
+            // Its own value first.
+            out.extend(args.next().cloned());
+            true
+        } else {
+            text.starts_with("--package=") || (text.starts_with("-p") && !text.starts_with("--"))
+        };
+        while names
+            && let Some(next) = args.next_if(|next| !next.to_string_lossy().starts_with('-'))
+        {
+            out.push("-p".into());
+            out.push(next.clone());
+        }
+    }
+    out
+}
+
 fn fmt_args(parsed: &Parsed, usage: &'static str) -> Result<Command, CliError> {
     if parsed.has(Id::MessageFormat) {
         return Err(CliError::Unsupported("fmt --message-format".into()));
@@ -4855,6 +4892,22 @@ Manifest Options:
         assert!(matches!(
             cli(&["fmt", "--all"]).command,
             Command::Fmt(FmtArgs { all: true, .. })
+        ));
+        // cargo-fmt's `-p a b`.
+        for line in [
+            &["fmt", "-p", "a", "b", "--check", "--", "c"][..],
+            &["fmt", "--package=a", "b", "--check", "--", "c"][..],
+            &["fmt", "--check", "-pa", "b", "--", "c"][..],
+        ] {
+            let Command::Fmt(args) = cli(line).command else {
+                panic!("not fmt");
+            };
+            assert_eq!(args.packages, ["a", "b"], "{line:?}");
+            assert!(args.check && args.args == os(&["c"]), "{line:?}");
+        }
+        assert!(matches!(
+            err(&["fmt", "b", "-p", "a"]),
+            CliError::UnexpectedArgument { .. }
         ));
         assert_eq!(
             err(&["fmt", "--message-format", "short"]),

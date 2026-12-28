@@ -17,8 +17,6 @@
 //!
 //! # What differs from cargo-fmt
 //!
-//! - `-p` takes one package each time (`-p a -p b`); cargo-fmt takes
-//!   several after one (`-p a b`).
 //! - A package `-p` does not find is an error line; cargo-fmt prints its
 //!   usage after the same words.
 //! - `--message-format` is not supported yet.

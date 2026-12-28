@@ -44,8 +44,11 @@
 //!   cargo may print two for a file that two targets share.
 //! - `--edition` does not rewrite the manifest for the next edition
 //!   (cargo renames the keys the 2024 edition no longer reads, such as
-//!   `dev_dependencies`): the selected packages must all be on the same
-//!   edition.
+//!   `dev_dependencies`, and says `Fixed Cargo.toml`): the selected
+//!   packages must all be on the same edition. The `Migrating` line is
+//!   said of each manifest, not of each source file as well. Neither
+//!   cargo nor `ship` changes `edition` in the manifest: that is left to
+//!   do by hand once the migration is done.
 //! - With `--broken-code`, fixes that break a crate are kept and the last
 //!   check shows the errors of the files as they now are, and fails;
 //!   cargo keeps them too, but shows the diagnostics of before the fixes

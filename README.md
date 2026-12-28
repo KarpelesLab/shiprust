@@ -231,7 +231,6 @@ Besides what the top of this page lists, in small things:
   the paths of the `[source]` and `[patch]` tables are absolute.
 - `ship info` writes no `Cargo.lock`, and marks with `+` the `default`
   feature only, not the features the workspace asks of a dependency.
-- `ship fmt -p` takes one package each time (`-p a -p b`).
 - `ship new` does not read the system's git configuration
   (`/etc/gitconfig`) for the branch, and writes no sample hooks. A package
   name outside ASCII is checked with a shorter rule than cargo's Unicode
