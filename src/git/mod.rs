@@ -117,7 +117,9 @@ pub(crate) mod tests;
 pub use crate::lock::GitReference;
 // Nothing uses the re-exports until the engine is joined; drop this then.
 #[allow(unused_imports)]
-pub use search::{Found, find_package, packages};
+#[cfg(test)]
+pub use search::find_package;
+pub use search::{Found, packages};
 
 use crate::install::download::hex;
 use crate::install::unpack::{self, Made};
@@ -127,7 +129,9 @@ use puregit::oid::{HashAlgo, ObjectId};
 use puregit::refs::Reference;
 use remote::Remote;
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::SystemTime;
 use toctou::Dir;
 
@@ -183,7 +187,8 @@ impl Cache {
     }
 
     /// The directory of the cache.
-    pub fn root(&self) -> &Path {
+    #[cfg(test)]
+    pub fn root(&self) -> &std::path::Path {
         &self.root
     }
 
@@ -207,6 +212,7 @@ impl Cache {
 
     /// The checkout of the commit `commit` (a full id) of the repository at
     /// `url`, if it is in the cache. Nothing is fetched or written.
+    #[cfg(test)]
     pub fn cached(&self, url: &str, commit: &str) -> Option<PathBuf> {
         self.ready(&ident(url), &parse_commit(commit).ok()?)
     }

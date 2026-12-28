@@ -28,10 +28,6 @@ mod cli;
 mod cmd;
 mod config;
 mod gc;
-// `git`, `registry` and `resolve` are kept whole: each is a part with an
-// API of its own, of which the driver uses what a build needs and the
-// tests of the part the rest.
-#[allow(dead_code)]
 mod git;
 mod install;
 mod json;
@@ -39,9 +35,7 @@ mod lock;
 mod manifest;
 mod mem;
 mod prio;
-#[allow(dead_code)]
 mod registry;
-#[allow(dead_code)]
 mod resolve;
 mod rustc;
 mod sched;

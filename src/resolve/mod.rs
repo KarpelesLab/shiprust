@@ -3,7 +3,7 @@
 //!
 //! Two steps, as in cargo, with a download in between:
 //!
-//! 1. **Versions** ([`resolve`], or [`resolve_workspace`] which reads the
+//! 1. **Versions** ([`resolve`]; the tests' `resolve_workspace` reads the
 //!    lock file itself). From a loaded [`Workspace`], the text of its
 //!    `Cargo.lock` if there is one, and the [`Sources`] to ask for
 //!    packages, this gives a [`Resolve`]: every package of the graph
@@ -18,7 +18,7 @@
 //!    read, into a [`PackageSet`].
 //! 3. **Features** ([`resolve_features`]). For the selected members, the
 //!    command-line features and a target platform, this gives an
-//!    [`Activation`]: every package that is actually built, for the host
+//!    [`features::Activation`]: every package that is actually built, for the host
 //!    or for the target, with its features and its dependencies under the
 //!    names its code uses.
 //!
@@ -41,7 +41,7 @@
 //! already has), what nothing reaches anymore is dropped. With a lock file
 //! that is complete, every dependency is pinned and the registry is not
 //! asked anything: the summaries of the pinned versions come from a cache
-//! the previous resolution left (see [`RegistrySource`]).
+//! the previous resolution left (see [`source::RegistrySource`]).
 //!
 //! [`ResolveOptions::locked`] (`--locked`) makes a missing or outdated
 //! lock file an error. `--offline` is a property of the registry client
@@ -83,22 +83,19 @@ mod version;
 #[cfg(test)]
 mod tests;
 
-// Nothing uses the re-exports until the engine is joined; drop this then.
-#[allow(unused_imports)]
 pub use error::ResolveError;
-#[allow(unused_imports)]
-pub use features::{
-    Activation, ActiveDep, ActivePackage, CliFeatures, Context, FeatureRequest, resolve_features,
-};
-#[allow(unused_imports)]
-pub use source::{RegistrySource, Source, Sources};
-#[allow(unused_imports)]
-pub use summary::{Dep, Location, RustVersion, Summary};
+#[cfg(test)]
+pub use features::Activation;
+pub use features::{CliFeatures, Context, FeatureRequest, resolve_features};
+pub use source::{Source, Sources};
+pub use summary::{Location, RustVersion, Summary};
 
 use crate::cfgexpr::CfgSet;
 use crate::lock::{self, LockVersion, Lockfile, PackageId};
 use crate::manifest::{self, DepKind, Resolver, Workspace};
-use crate::registry::{Progress, Registry};
+use crate::registry::Progress;
+#[cfg(test)]
+use crate::registry::Registry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -221,6 +218,7 @@ pub struct ResolvedPackage {
     pub deps: Vec<ResolvedDep>,
     /// The features it has when every member has all of its own: what the
     /// lock file was made for, a superset of what a build enables.
+    #[cfg(test)]
     pub features: BTreeSet<String>,
     /// Whether it is a workspace member.
     pub member: bool,
@@ -236,6 +234,7 @@ pub struct Resolve {
     current: Option<usize>,
     is_virtual: bool,
     resolver: Resolver,
+    #[cfg(test)]
     lock: Lockfile,
     lock_text: String,
     lock_path: PathBuf,
@@ -279,6 +278,7 @@ impl Resolve {
     }
 
     /// The member named `name`.
+    #[cfg(test)]
     pub fn member(&self, name: &str) -> Option<&ResolvedPackage> {
         self.members().find(|package| package.id.name == name)
     }
@@ -309,11 +309,13 @@ impl Resolve {
     }
 
     /// The lock file of this graph.
+    #[cfg(test)]
     pub fn lock(&self) -> &Lockfile {
         &self.lock
     }
 
     /// The text of the lock file, as cargo writes it.
+    #[cfg(test)]
     pub fn lock_text(&self) -> &str {
         &self.lock_text
     }
@@ -382,6 +384,7 @@ impl Resolve {
 
 /// Resolves the workspace against the `Cargo.lock` at its root, with
 /// crates.io as the only remote source. See [`resolve`].
+#[cfg(test)]
 pub fn resolve_workspace(
     ws: &Workspace,
     registry: &Registry,
@@ -567,6 +570,7 @@ pub fn resolve(
         resolver: ws.resolver,
         packages,
         by_id,
+        #[cfg(test)]
         lock,
         lock_text,
         lock_path,
@@ -784,6 +788,7 @@ fn graph(
                     decls: decls.into_iter().collect(),
                 })
                 .collect(),
+            #[cfg(test)]
             features: solution.features.get(&pkg).cloned().unwrap_or_default(),
             member: roots.contains(&pkg),
             summary,
@@ -939,19 +944,10 @@ impl PackageSet {
         self.packages.get(id)
     }
 
-    /// Every package, sorted.
-    pub fn iter(&self) -> impl Iterator<Item = (&PackageId, &Arc<manifest::Package>)> {
-        self.packages.iter()
-    }
-
     /// How many packages there are.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.packages.len()
-    }
-
-    /// Whether there is no package.
-    pub fn is_empty(&self) -> bool {
-        self.packages.is_empty()
     }
 }
 

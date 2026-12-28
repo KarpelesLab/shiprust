@@ -388,6 +388,7 @@ pub(super) struct Solution {
     /// `(package, dependent, index of the dependency in the dependent)`.
     pub edges: Vec<(Pkg, Pkg, usize)>,
     /// The features each package was resolved with.
+    #[cfg(test)]
     pub features: HashMap<Pkg, BTreeSet<String>>,
 }
 
@@ -413,6 +414,7 @@ pub(super) fn solve(
             return Ok(Solution {
                 packages: packages.into_iter().map(|(_, pkg)| pkg).collect(),
                 edges: state.edges,
+                #[cfg(test)]
                 features: state.features,
             });
         }

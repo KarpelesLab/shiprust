@@ -208,16 +208,6 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// The package's name.
-    pub fn name(&self) -> &str {
-        &self.id.name
-    }
-
-    /// The package's version.
-    pub fn version(&self) -> &Version {
-        &self.id.version
-    }
-
     /// Whether the package is a local one.
     pub fn is_local(&self) -> bool {
         self.location.is_path()

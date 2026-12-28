@@ -2521,10 +2521,13 @@ fn path_helpers() {
 /// `[profile]` table's contents by profile) layered over for a build with
 /// `requested`.
 fn layered(manifest: &str, config: &str, requested: &str) -> Result<Profiles, String> {
-    let mut profiles = package("profiles-config", manifest)
-        .load()
-        .unwrap()
-        .profiles;
+    // One directory per call: the tests run side by side.
+    let tag = format!(
+        "profiles-config-{}-{requested}-{}",
+        manifest.len(),
+        config.len()
+    );
+    let mut profiles = package(&tag, manifest).load().unwrap().profiles;
     let config: toml::Table = config.parse().unwrap();
     let findings = profiles
         .apply_config(requested, Path::new("config"), &mut |name| {

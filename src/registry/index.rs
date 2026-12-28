@@ -83,6 +83,7 @@ pub struct IndexEntry {
 
 impl IndexEntry {
     /// What [`super::Registry::download`] needs to fetch this version.
+    #[cfg(test)]
     pub fn crate_ref(&self) -> CrateRef {
         CrateRef {
             name: self.name.clone(),

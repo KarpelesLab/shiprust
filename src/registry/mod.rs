@@ -133,8 +133,6 @@ pub const CRATES_IO_INDEX: &str = "https://index.crates.io";
 
 /// The most an index file may weigh (the largest are a few MiB).
 const MAX_INDEX_FILE: u64 = 256 << 20;
-/// The most `config.json` may weigh.
-const MAX_CONFIG: u64 = 1 << 20;
 /// The most a crate file may weigh (crates.io accepts 10 MiB by default,
 /// more for some crates).
 const MAX_CRATE_FILE: u64 = 2 << 30;
@@ -290,6 +288,7 @@ pub enum Lookup {
 
 impl Lookup {
     /// The published versions; none for a crate that does not exist.
+    #[cfg(test)]
     pub fn entries(&self) -> &[IndexEntry] {
         match self {
             Lookup::Found(file) => &file.entries,
@@ -359,6 +358,7 @@ pub struct Registry {
 impl Registry {
     /// The registry the configuration describes: crates.io, cached under
     /// `$CARGO_HOME/ship/registry/crates.io`.
+    #[cfg(test)]
     pub fn new(cfg: &Config) -> Result<Registry, Error> {
         Ok(Registry::with_options(Options::from_config(cfg)?))
     }
@@ -437,6 +437,7 @@ impl Registry {
     /// that does not exist is [`Lookup::NotFound`], not an error. The name
     /// is looked up as given, in any case: `-` and `_` are different names
     /// in the index.
+    #[cfg(test)]
     pub fn query(&self, name: &str) -> Result<Lookup, Error> {
         self.query_counted(name).map(|(lookup, _)| lookup)
     }
@@ -548,6 +549,7 @@ impl Registry {
     /// The crate file must have the SHA-256 `krate.checksum`, or nothing is
     /// kept and the result is an [`Error::Checksum`]. Offline, a crate that
     /// was never downloaded is an [`Error::Offline`].
+    #[cfg(test)]
     pub fn download(&self, krate: &CrateRef) -> Result<PathBuf, Error> {
         self.download_counted(krate, &mut |_| {})
     }

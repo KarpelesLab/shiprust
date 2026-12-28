@@ -53,6 +53,7 @@ pub fn packages(checkout: &Path) -> Result<Vec<Found>, String> {
 
 /// The `Cargo.toml` of the package `name` under `checkout`: the first in
 /// the order of the walk when several packages have that name.
+#[cfg(test)]
 pub fn find_package(checkout: &Path, name: &str) -> Result<PathBuf, String> {
     let all = packages(checkout)?;
     if let Some(found) = all.iter().find(|found| found.name == name) {

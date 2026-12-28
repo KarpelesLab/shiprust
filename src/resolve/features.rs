@@ -96,6 +96,7 @@ impl CliFeatures {
     }
 
     /// `--all-features`.
+    #[cfg(test)]
     pub fn all() -> CliFeatures {
         CliFeatures {
             features: BTreeSet::new(),
@@ -184,6 +185,7 @@ pub struct Activation {
 
 impl Activation {
     /// The package `id` as built for `context`, if the build needs that.
+    #[cfg(test)]
     pub fn get(&self, id: &PackageId, context: Context) -> Option<&ActivePackage> {
         self.packages.get(&(id.clone(), context))
     }
@@ -195,13 +197,9 @@ impl Activation {
     }
 
     /// How many (package, context) pairs there are.
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.packages.len()
-    }
-
-    /// Whether nothing is built.
-    pub fn is_empty(&self) -> bool {
-        self.packages.is_empty()
     }
 }
 
