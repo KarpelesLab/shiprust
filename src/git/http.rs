@@ -23,8 +23,15 @@
 //! the server are tried again, and a request says nothing about the user
 //! (no credentials, a generic `User-Agent`). A dumb HTTP server (plain
 //! files) is not supported.
+//!
+//! No request waits long for nothing: an attempt is given up when the
+//! connection does not open within a limit (3 seconds, then 5 and 8), or
+//! when the server stays silent for ten times as long (a server may take
+//! a while to put a pack together, but not minutes without a byte), and
+//! is made again; after the third the fetch fails, saying `no answer for
+//! 80s`.
 
-use crate::install::download::USER_AGENT;
+use crate::install::download::{self, USER_AGENT};
 use puregit::oid::HashAlgo;
 use puregit::protocol::pktline::{self, Packet};
 use puregit::protocol::{Capabilities, FetchRequest, RefAdvertisement, v2};
@@ -33,8 +40,16 @@ use puregit::{Error, Result};
 use std::io::Read;
 use std::time::Duration;
 
-/// How many times a request is tried.
-const ATTEMPTS: u32 = 3;
+/// How long a connection may take to open, attempt after attempt: as many
+/// attempts as limits.
+const CONNECT_LIMITS: [Duration; 3] = [
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+    Duration::from_secs(8),
+];
+/// How many times longer than its connection limit an attempt waits for a
+/// server that says nothing.
+const SILENCE_FACTOR: u32 = 10;
 /// How many redirects of the discovery request are followed.
 const MAX_REDIRECTS: usize = 5;
 /// The most a list of references may weigh.
@@ -248,22 +263,39 @@ fn request(
     body: Option<&[u8]>,
     limit: u64,
 ) -> Result<Reply> {
-    let mut attempt = 1;
-    loop {
-        match request_once(method, url, headers, body, limit) {
+    request_within(&CONNECT_LIMITS, method, url, headers, body, limit)
+}
+
+/// [`request`], with explicit connection limits: one attempt for each.
+fn request_within(
+    limits: &[Duration],
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    limit: u64,
+) -> Result<Reply> {
+    let mut last = String::from("not tried");
+    for (attempt, connect) in (1u32..).zip(limits) {
+        if attempt > 1 {
+            let pause = 100 * u64::from((attempt - 1) * (attempt - 1));
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+        match request_once(*connect, method, url, headers, body, limit) {
             Ok(reply) => return Ok(reply),
-            Err(Failure::Transient(_)) if attempt < ATTEMPTS => {
-                std::thread::sleep(Duration::from_millis(100 * u64::from(attempt * attempt)));
-                attempt += 1;
-            }
-            Err(Failure::Transient(e) | Failure::Permanent(e)) => {
-                return Err(Error::Io(format!("{url}: {e}")));
-            }
+            Err(Failure::Transient(e)) => last = e,
+            Err(Failure::Permanent(e)) => return Err(Error::Io(format!("{url}: {e}"))),
         }
     }
+    let tries = if limits.len() == 1 { "try" } else { "tries" };
+    Err(Error::Io(format!(
+        "{url}: {last} ({} {tries})",
+        limits.len()
+    )))
 }
 
 fn request_once(
+    connect: Duration,
     method: &str,
     url: &str,
     headers: &[(&str, &str)],
@@ -271,12 +303,26 @@ fn request_once(
     limit: u64,
 ) -> std::result::Result<Reply, Failure> {
     let transient = |e: &dyn std::fmt::Display| Failure::Transient(e.to_string());
+    let silence = connect * SILENCE_FACTOR;
+    // A limit that passed while connecting is the shorter one; rsurl does
+    // not say which it was, so the time tells.
+    let started = std::time::Instant::now();
+    let timed_out = |started: std::time::Instant| {
+        let limit = if started.elapsed() < silence {
+            connect
+        } else {
+            silence
+        };
+        Failure::Transient(download::no_answer(limit))
+    };
     let mut request = rsurl::Request::new(method, url)
         .map_err(|e| Failure::Permanent(e.to_string()))?
         .header("User-Agent", USER_AGENT)
         .header("Accept-Encoding", "identity")
         .decompress(false)
-        .follow_redirects(false);
+        .follow_redirects(false)
+        .connect_timeout(connect)
+        .read_timeout(Some(silence));
     // Only when the environment names a proxy for this URL: a request given
     // a resolver does not share connections, even if the answer is "direct".
     if crate::registry::http::proxied(url) {
@@ -292,6 +338,7 @@ fn request_once(
         rsurl::Error::InvalidUrl(_) | rsurl::Error::UnsupportedScheme(_) => {
             Failure::Permanent(e.to_string())
         }
+        rsurl::Error::Io(e) if download::is_timeout(&e) => timed_out(started),
         e => transient(&e),
     })?;
     let status = reader.status();
@@ -312,7 +359,14 @@ fn request_once(
     (&mut reader)
         .take(limit + 1)
         .read_to_end(&mut data)
-        .map_err(|e| transient(&e))?;
+        .map_err(|e| match e {
+            e if download::is_timeout(&e) => Failure::Transient(format!(
+                "{} after {} bytes",
+                download::no_answer(silence),
+                data.len()
+            )),
+            e => transient(&e),
+        })?;
     if data.len() as u64 > limit {
         return Err(Failure::Permanent(
             "the answer is larger than expected".into(),
@@ -331,4 +385,51 @@ fn request_once(
         location,
         body: data,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::Instant;
+
+    /// A server that takes connections and never answers is given up
+    /// after the limits, not after rsurl's defaults.
+    #[test]
+    fn a_silent_server_is_given_up() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/repo/info/refs", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            for (number, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { continue };
+                // The third answers half of what it announces, then stops.
+                if number == 2 {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf");
+                }
+                kept.push(stream);
+            }
+        });
+        let limits = [Duration::from_millis(30), Duration::from_millis(50)];
+        let started = Instant::now();
+        let Err(err) = request_within(&limits, "GET", &url, &[], None, 1 << 20) else {
+            panic!("a silent server answered");
+        };
+        let err = err.to_string();
+        // Ten times the connection limit of the last attempt.
+        assert!(err.contains("no answer for 500ms (2 tries)"), "{err}");
+        let Err(err) = request_within(&limits[..1], "GET", &url, &[], None, 1 << 20) else {
+            panic!("half an answer was taken for one");
+        };
+        let err = err.to_string();
+        assert!(
+            err.contains("no answer for 300ms after 4 bytes (1 try)"),
+            "{err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 }

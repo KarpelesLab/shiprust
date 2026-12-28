@@ -3,16 +3,85 @@
 //! Certificates are verified (rsurl's default, against the CA bundle
 //! embedded by purecrypto) and redirects are not followed. A request says
 //! nothing about the user or the machine: its only headers besides `Host`
-//! are a generic `User-Agent`, `Accept` and `Accept-Encoding: identity`.
+//! are a generic `User-Agent`, `Accept` and `Accept-Encoding: identity`
+//! (and, to go on with an interrupted transfer, `Range` and `If-Range`).
+//!
+//! # A network that does not answer
+//!
+//! As for the registry ([`crate::registry::http`]): an attempt is given up
+//! when the connection does not open, or the other side stays silent, for
+//! longer than a limit ([`Patience`]: 3 seconds, then 5, 8 and 12), and the
+//! download is tried again after a short pause. It fails, saying `no
+//! answer for 12s`, once as many attempts in a row as there are limits
+//! brought nothing; an attempt that brought something starts the count
+//! again, so a slow or flaky line gets a large file through in pieces.
+//!
+//! An interrupted transfer goes on from where it stopped when the server
+//! said it serves ranges (`Accept-Ranges: bytes`) and gave the file a
+//! validator (`ETag` or `Last-Modified`), which is sent back as `If-Range`:
+//! a file that changed meanwhile is then sent whole again. Otherwise it
+//! starts again from nothing. Either way what was received is hashed, and
+//! the caller compares the hash.
 
 use purecrypto::hash::{Digest, Sha256};
 use std::io::{Read, Write};
+use std::time::Duration;
 
 /// The `User-Agent` of every request.
 pub const USER_AGENT: &str = concat!("ship/", env!("CARGO_PKG_VERSION"));
 
-/// How many times a download is tried.
-const ATTEMPTS: u32 = 3;
+/// The most attempts one download gets, however much each brings.
+const MAX_ATTEMPTS: u32 = 64;
+
+/// How long a download waits for a server, see the [module](self).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Patience {
+    /// How long a connection may take to open and the other side may stay
+    /// silent: the limit of the first attempt, then of each attempt that
+    /// follows one that brought nothing. A download fails after as many
+    /// such attempts in a row as there are limits.
+    pub limits: Vec<Duration>,
+    /// The pause before the second attempt; it grows with the square of
+    /// the attempts made in a row, up to a second.
+    pub pause: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Patience {
+        Patience {
+            limits: [3, 5, 8, 12].map(Duration::from_secs).to_vec(),
+            pause: Duration::from_millis(100),
+        }
+    }
+}
+
+impl Patience {
+    /// The limit of an attempt that follows `failures` attempts in a row
+    /// that brought nothing; `None` when that was the last.
+    pub fn limit(&self, failures: usize) -> Option<Duration> {
+        self.limits.get(failures).copied()
+    }
+
+    /// The pause after `failures` attempts in a row that brought nothing.
+    pub fn pause_after(&self, failures: usize) -> Duration {
+        let n = u32::try_from(failures).unwrap_or(u32::MAX).max(1);
+        (self.pause * n.saturating_mul(n)).min(Duration::from_secs(1))
+    }
+}
+
+/// Whether an error is a time limit that passed: rsurl reports the socket's
+/// own error, which is "would block" on Unix and "timed out" on Windows.
+pub fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// What to say of a time limit that passed.
+pub fn no_answer(limit: Duration) -> String {
+    format!("no answer for {limit:?}")
+}
 
 /// Why a download failed.
 #[derive(Debug)]
@@ -36,12 +105,33 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Why an attempt failed.
+enum Failure {
+    /// Worth another try.
+    Transient(String),
+    /// Final.
+    Permanent(Error),
+}
+
+/// What is known of a transfer across its attempts.
+struct Transfer {
+    hasher: Sha256,
+    /// The bytes written to the sink so far.
+    received: u64,
+    /// The length of the whole file, when the server said it.
+    total: Option<u64>,
+    /// What to send as `If-Range` to go on: set when the server serves
+    /// ranges and gave the file a validator.
+    resume: Option<String>,
+}
+
 /// Downloads `url` into `sink` and returns the SHA-256 of the body in
 /// hexadecimal. `progress` is called with the bytes received so far and the
 /// length the server announced. `sink` receives at most `limit` bytes.
 ///
-/// A failed transfer is tried again from the start: `reset` is called first
-/// to empty the sink.
+/// A failed transfer is tried again (see the [module](self)): from where
+/// it stopped when the server allows, else from the start, and then
+/// `reset` is called first to empty the sink.
 pub fn fetch<W: Write>(
     url: &str,
     sink: &mut W,
@@ -49,74 +139,178 @@ pub fn fetch<W: Write>(
     reset: &mut dyn FnMut(&mut W) -> std::io::Result<()>,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<String, Error> {
-    let mut attempt = 1;
+    fetch_with(&Patience::default(), url, sink, limit, reset, progress)
+}
+
+/// [`fetch`], with explicit time limits.
+pub fn fetch_with<W: Write>(
+    patience: &Patience,
+    url: &str,
+    sink: &mut W,
+    limit: u64,
+    reset: &mut dyn FnMut(&mut W) -> std::io::Result<()>,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<String, Error> {
+    let mut transfer = Transfer {
+        hasher: Sha256::new(),
+        received: 0,
+        total: None,
+        resume: None,
+    };
+    // Attempts in a row that brought nothing.
+    let mut failures = 0;
+    let mut attempts = 0;
     loop {
-        match fetch_once(url, sink, limit, progress) {
-            Ok(hash) => return Ok(hash),
-            Err(Error::Other(_)) if attempt < ATTEMPTS => {
-                attempt += 1;
-                reset(sink).map_err(|e| Error::Other(e.to_string()))?;
+        // (No limit at all is one attempt, with the longest default.)
+        let wait = patience.limit(failures).unwrap_or(Duration::from_secs(12));
+        let before = transfer.received;
+        attempts += 1;
+        match fetch_once(url, sink, limit, wait, &mut transfer, reset, progress) {
+            Ok(()) => return Ok(hex(transfer.hasher.finalize().as_ref())),
+            Err(Failure::Permanent(e)) => return Err(e),
+            Err(Failure::Transient(msg)) => {
+                // An attempt that brought something is not held against
+                // the server.
+                if transfer.received > before {
+                    failures = 0;
+                } else {
+                    failures += 1;
+                }
+                if patience.limit(failures).is_none() || attempts >= MAX_ATTEMPTS {
+                    let tries = if attempts == 1 { "try" } else { "tries" };
+                    return Err(Error::Other(format!("{msg} ({attempts} {tries})")));
+                }
+                std::thread::sleep(patience.pause_after(failures));
             }
-            Err(e) => return Err(e),
         }
     }
 }
 
+/// A response header that can be kept: trimmed, not empty, on one line.
+fn header(body: &rsurl::BodyReader, name: &str) -> Option<String> {
+    body.header(name)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !v.contains(['\r', '\n']))
+}
+
+/// One attempt: asks for the file, or for the rest of it, and appends what
+/// comes to the sink.
 fn fetch_once<W: Write>(
     url: &str,
     sink: &mut W,
     limit: u64,
+    wait: Duration,
+    transfer: &mut Transfer,
+    reset: &mut dyn FnMut(&mut W) -> std::io::Result<()>,
     progress: &mut dyn FnMut(u64, Option<u64>),
-) -> Result<String, Error> {
-    let other = |e: &dyn std::fmt::Display| Error::Other(e.to_string());
+) -> Result<(), Failure> {
+    let transient = |e: &dyn std::fmt::Display| Failure::Transient(e.to_string());
+    let local = |e: std::io::Error| Failure::Permanent(Error::Other(format!("cannot write: {e}")));
     let mut request = rsurl::Request::get(url)
-        .map_err(|e| other(&e))?
+        .map_err(|e| Failure::Permanent(Error::Other(e.to_string())))?
         .header("User-Agent", USER_AGENT)
         .header("Accept-Encoding", "identity")
         .decompress(false)
-        .follow_redirects(false);
+        .follow_redirects(false)
+        .connect_timeout(wait)
+        .read_timeout(Some(wait));
+    let resuming = match &transfer.resume {
+        Some(validator) if transfer.received > 0 => {
+            request = request
+                .header("Range", &format!("bytes={}-", transfer.received))
+                .header("If-Range", validator);
+            true
+        }
+        _ => false,
+    };
     // The proxy the environment names (`https_proxy`, `no_proxy`, ...), as
     // rustup and cargo use it. Only when there is one: a request given a
     // resolver does not share connections, even if the answer is "direct".
     if crate::registry::http::proxied(url) {
         request = request.proxy_resolver(std::sync::Arc::new(rsurl::net::from_env()));
     }
-    let mut body = request.send_reader().map_err(|e| other(&e))?;
+    let mut body = request.send_reader().map_err(|e| match e {
+        rsurl::Error::InvalidUrl(_) | rsurl::Error::UnsupportedScheme(_) => {
+            Failure::Permanent(Error::Other(e.to_string()))
+        }
+        rsurl::Error::Io(e) if is_timeout(&e) => Failure::Transient(no_answer(wait)),
+        e => transient(&e),
+    })?;
+    let length: Option<u64> = header(&body, "content-length").and_then(|v| v.parse().ok());
     match body.status() {
-        200 => {}
-        404 => return Err(Error::NotFound),
-        status => return Err(Error::Other(format!("HTTP status {status}"))),
+        // The rest of the file, from where the last attempt stopped.
+        206 if resuming => {
+            let range = header(&body, "content-range").unwrap_or_default();
+            let expected = format!("bytes {}-", transfer.received);
+            if !range.starts_with(&expected) {
+                return Err(Failure::Permanent(Error::Other(format!(
+                    "unexpected answer to a range request: {range:?}"
+                ))));
+            }
+        }
+        // The whole file: the first attempt, or a server that would not go
+        // on (the file changed, or it does not do ranges after all).
+        200 => {
+            if transfer.received > 0 {
+                reset(sink).map_err(local)?;
+                transfer.hasher = Sha256::new();
+                transfer.received = 0;
+            }
+            transfer.total = length;
+            let ranges =
+                header(&body, "accept-ranges").is_some_and(|v| v.eq_ignore_ascii_case("bytes"));
+            // A weak entity tag cannot be used in `If-Range`.
+            let validator = header(&body, "etag")
+                .filter(|tag| !tag.starts_with("W/"))
+                .or_else(|| header(&body, "last-modified"));
+            transfer.resume = if ranges { validator } else { None };
+        }
+        404 => return Err(Failure::Permanent(Error::NotFound)),
+        status @ (408 | 429 | 500..=599) => {
+            return Err(Failure::Transient(format!("HTTP status {status}")));
+        }
+        status => {
+            return Err(Failure::Permanent(Error::Other(format!(
+                "HTTP status {status}"
+            ))));
+        }
     }
-    let total: Option<u64> = body
-        .header("content-length")
-        .and_then(|v| v.trim().parse().ok());
-    let mut hasher = Sha256::new();
-    let mut received: u64 = 0;
+    let end = length.map(|length| transfer.received + length);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = match body.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(other(&e)),
+            Err(e) if is_timeout(&e) => {
+                return Err(Failure::Transient(format!(
+                    "{} after {} bytes",
+                    no_answer(wait),
+                    transfer.received
+                )));
+            }
+            Err(e) => return Err(transient(&e)),
         };
-        received += n as u64;
-        if received > limit {
-            return Err(Error::Other("file is larger than expected".into()));
+        if transfer.received + n as u64 > limit {
+            return Err(Failure::Permanent(Error::Other(
+                "file is larger than expected".into(),
+            )));
         }
-        hasher.update(&buf[..n]);
-        sink.write_all(&buf[..n]).map_err(|e| other(&e))?;
-        progress(received, total);
+        sink.write_all(&buf[..n]).map_err(local)?;
+        transfer.hasher.update(&buf[..n]);
+        transfer.received += n as u64;
+        progress(transfer.received, transfer.total);
     }
-    if let Some(total) = total
-        && received != total
+    if let Some(end) = end
+        && transfer.received != end
     {
-        return Err(Error::Other(format!(
-            "connection closed after {received} of {total} bytes"
+        return Err(Failure::Transient(format!(
+            "connection closed after {} of {end} bytes",
+            transfer.received
         )));
     }
-    sink.flush().map_err(|e| other(&e))?;
-    Ok(hex(hasher.finalize().as_ref()))
+    sink.flush().map_err(local)?;
+    Ok(())
 }
 
 /// Downloads a small file into memory.
