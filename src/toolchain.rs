@@ -1,4 +1,10 @@
-//! Picks the cargo to run, including `ship +toolchain ...`.
+//! Picks the toolchain to build with, including `ship +toolchain ...`.
+//!
+//! Two entry points live here while `ship` moves from running cargo to
+//! running the compiler itself: [`select`] picks the toolchain and returns
+//! its `rustc` and `rustdoc` with no cargo involved (see "Selecting a
+//! compiler" below), and [`command`] is the older one that returns the real
+//! cargo to run (everything up to that section describes it).
 //!
 //! `ship` understands rustup's `+toolchain` syntax by itself: neither the
 //! `rustup` binary nor its `cargo`/`rustc` proxies have to be installed, only
@@ -90,6 +96,42 @@
 //! A custom toolchain without a cargo of its own (a linked compiler build)
 //! borrows the cargo of the installed `nightly`, `beta` or `stable`
 //! toolchain, in that order, as rustup does.
+//!
+//! # Selecting a compiler
+//!
+//! [`select`] answers "which `rustc` builds this?" for the build engine. The
+//! first rule that applies wins:
+//!
+//! 1. `ship +<spec>`, matched against the installed toolchains as above.
+//! 2. `[ship] rustc = "/path/to/rustc"` (or `SHIP_RUSTC`): that compiler as
+//!    it is, with the `rustdoc` next to it. It must not be a rustup proxy.
+//! 3. The `RUSTUP_TOOLCHAIN` environment variable (a name, or an absolute
+//!    path to a toolchain).
+//! 4. Walking up from the current directory: a `rustup override`, then a
+//!    `rust-toolchain` file, then a `rust-toolchain.toml` file, as above.
+//! 5. rustup's default toolchain (`default_toolchain` in `settings.toml`).
+//! 6. The first `rustc` on `PATH`, if it is not a rustup proxy (a
+//!    distribution's compiler). A proxy there is never run: with rules 3 to
+//!    5 applied, what it would select has been selected already.
+//! 7. The `stable` toolchain for the host.
+//!
+//! A toolchain that rules 1, 3, 4, 5 or 7 name and that is not installed is
+//! downloaded and installed by `ship` (the `install` module), unless
+//! `[ship] auto-install` is `false` or the name is not one the distribution
+//! server has (a custom toolchain): then selection fails, saying what asked
+//! for the toolchain. Nothing falls back to another compiler than the one
+//! asked for. The `components`, `targets` and `profile` (`minimal` or
+//! `default`) of a toolchain file are passed to that installation; when the
+//! toolchain is already installed, they are not added to it, and a target of
+//! the file without a standard library there is reported in
+//! [`Selected::warnings`].
+//!
+//! The compiler returned is always a real one, never a rustup proxy: what is
+//! known about a compiler is cached by the path, size and modification time
+//! of its binary. [`Selected::env`] is the environment that keeps compiler,
+//! build script and test processes on the same toolchain, as described under
+//! "How a toolchain is run"; it is empty for a compiler found by rules 2
+//! and 6.
 
 use crate::Ctx;
 use std::env::consts::EXE_SUFFIX;
@@ -155,6 +197,8 @@ struct Env {
     env_toolchain: Option<String>,
     /// `[ship] cargo`.
     cargo_override: Option<PathBuf>,
+    /// `[ship] rustc`.
+    rustc_override: Option<PathBuf>,
 }
 
 /// The host triples for a `ship` built for `target`. A musl `ship` usually
@@ -199,6 +243,11 @@ impl Env {
             cargo_override: ctx
                 .cfg
                 .ship_str("cargo")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            rustc_override: ctx
+                .cfg
+                .ship_str("rustc")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
         }
@@ -287,14 +336,40 @@ impl Env {
                 toolchain.name
             ));
         };
-        let proxied = self
-            .find_on_path("rustc")
-            .is_some_and(|rustc| is_rustup_proxy(&rustc));
         Ok(Plan::Direct {
             cargo,
             toolchain,
-            path_bin: !proxied,
+            path_bin: !self.rustc_is_proxied(),
         })
+    }
+
+    /// Whether the `rustc` on `PATH` is a rustup proxy: it then follows
+    /// `RUSTUP_TOOLCHAIN`, and `PATH` is left alone.
+    fn rustc_is_proxied(&self) -> bool {
+        self.find_on_path("rustc")
+            .is_some_and(|rustc| is_rustup_proxy(&rustc))
+    }
+
+    /// The environment that keeps a process and its children on `toolchain`:
+    /// `RUSTUP_TOOLCHAIN`, the library search path and, with `path_bin`,
+    /// `PATH` (see "How a toolchain is run" in the module documentation).
+    fn toolchain_env(&self, toolchain: &Toolchain, path_bin: bool) -> Vec<(OsString, OsString)> {
+        let mut vars = vec![("RUSTUP_TOOLCHAIN".into(), OsString::from(&toolchain.name))];
+        if let Some((var, fallback)) = LIBRARY_PATH {
+            let current = std::env::var_os(var)
+                .filter(|v| !v.is_empty())
+                .or_else(|| fallback.map(OsString::from));
+            let lib = toolchain.dir.join("lib");
+            if let Some(value) = prepend_path(&lib, current.as_deref()) {
+                vars.push((var.into(), value));
+            }
+        }
+        if path_bin
+            && let Some(value) = prepend_path(&toolchain.dir.join("bin"), self.path.as_deref())
+        {
+            vars.push(("PATH".into(), value));
+        }
+        vars
     }
 
     /// The message for a toolchain (`what`) that is not installed.
@@ -458,10 +533,12 @@ fn implicit(env: &Env) -> Result<Option<Plan>, Problem> {
             };
             Some((request, "RUSTUP_TOOLCHAIN".to_string()))
         }
-        None => find_override(&env.cwd, settings.as_ref()).map_err(|message| Problem {
-            message,
-            warn: true,
-        })?,
+        None => find_override(&env.cwd, settings.as_ref())
+            .map_err(|message| Problem {
+                message,
+                warn: true,
+            })?
+            .map(|(request, source, _)| (request, source)),
     };
     let from_env = env.env_toolchain.is_some();
     let (request, source) = match found {
@@ -502,12 +579,24 @@ fn implicit(env: &Env) -> Result<Option<Plan>, Problem> {
         })
 }
 
+/// What a toolchain file asks for besides the toolchain itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Extras {
+    /// `components`: to install besides the profile's.
+    components: Vec<String>,
+    /// `targets`: to install the standard library for.
+    targets: Vec<String>,
+    /// `profile`.
+    profile: Option<String>,
+}
+
 /// Finds the toolchain rustup would select for `cwd` from its directory
-/// overrides and toolchain files, with a description of where it comes from.
+/// overrides and toolchain files, with a description of where it comes from
+/// and what else a toolchain file asks for.
 fn find_override(
     cwd: &Path,
     settings: Option<&toml::Table>,
-) -> Result<Option<(Request, String)>, String> {
+) -> Result<Option<(Request, String, Extras)>, String> {
     let overrides = settings
         .and_then(|s| s.get("overrides")?.as_table())
         .filter(|table| !table.is_empty());
@@ -525,7 +614,11 @@ fn find_override(
                 .next();
             if let Some(name) = name {
                 let source = format!("rustup override for {}", dir.display());
-                return Ok(Some((Request::Name(name.to_string()), source)));
+                return Ok(Some((
+                    Request::Name(name.to_string()),
+                    source,
+                    Extras::default(),
+                )));
             }
         }
         // rustup prefers the legacy file when both exist.
@@ -536,9 +629,9 @@ fn find_override(
             }
             let text = std::fs::read_to_string(&file)
                 .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
-            let request = parse_toolchain_file(&text, legacy, dir)
+            let (request, extras) = parse_toolchain_file_full(&text, legacy, dir)
                 .map_err(|e| format!("cannot use {}: {e}", file.display()))?;
-            return Ok(Some((request, format!("from {}", file.display()))));
+            return Ok(Some((request, format!("from {}", file.display()), extras)));
         }
     }
     Ok(None)
@@ -547,12 +640,22 @@ fn find_override(
 /// Parses a `rust-toolchain.toml`, or a legacy `rust-toolchain` which may
 /// also hold just a toolchain name. `dir` is the directory of the file.
 fn parse_toolchain_file(text: &str, legacy: bool, dir: &Path) -> Result<Request, String> {
+    parse_toolchain_file_full(text, legacy, dir).map(|(request, _)| request)
+}
+
+/// [`parse_toolchain_file`], with the `components`, `targets` and `profile`
+/// of the file.
+fn parse_toolchain_file_full(
+    text: &str,
+    legacy: bool,
+    dir: &Path,
+) -> Result<(Request, Extras), String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err("the file is empty".to_string());
     }
     if legacy && trimmed.lines().count() == 1 && !trimmed.contains('=') && !trimmed.contains('[') {
-        return Ok(Request::Name(trimmed.to_string()));
+        return Ok((Request::Name(trimmed.to_string()), Extras::default()));
     }
     let table: toml::Table = text.parse().map_err(|e| format!("{e}"))?;
     let toolchain = table
@@ -560,11 +663,252 @@ fn parse_toolchain_file(text: &str, legacy: bool, dir: &Path) -> Result<Request,
         .and_then(|t| t.as_table())
         .ok_or("it has no [toolchain] table")?;
     let string = |key: &str| toolchain.get(key).and_then(|v| v.as_str());
-    match (string("channel"), string("path")) {
-        (Some(channel), None) if !channel.is_empty() => Ok(Request::Name(channel.to_string())),
-        (None, Some(path)) if !path.is_empty() => Ok(Request::Path(dir.join(path))),
-        (Some(_), Some(_)) => Err("[toolchain] has both channel and path".to_string()),
-        _ => Err("[toolchain] has neither channel nor path".to_string()),
+    let list = |key: &str| -> Vec<String> {
+        let values = toolchain.get(key).and_then(|v| v.as_array());
+        let strings = values.into_iter().flatten().filter_map(|v| v.as_str());
+        strings.map(str::to_string).collect()
+    };
+    let request = match (string("channel"), string("path")) {
+        (Some(channel), None) if !channel.is_empty() => Request::Name(channel.to_string()),
+        (None, Some(path)) if !path.is_empty() => Request::Path(dir.join(path)),
+        (Some(_), Some(_)) => return Err("[toolchain] has both channel and path".to_string()),
+        _ => return Err("[toolchain] has neither channel nor path".to_string()),
+    };
+    let extras = Extras {
+        components: list("components"),
+        targets: list("targets"),
+        profile: string("profile").map(str::to_string),
+    };
+    Ok((request, extras))
+}
+
+/// The toolchain to build with: what [`select`] returns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Selected {
+    /// The name of the toolchain, to show and to tell compilers apart: the
+    /// name of its directory under `toolchains` (`stable-<host>`), the path
+    /// of a toolchain given by path, or the path of `rustc` for a compiler
+    /// that belongs to no rustup toolchain.
+    pub name: String,
+    /// The directory of the toolchain (holding `bin` and `lib`); `None` for
+    /// a compiler that belongs to no rustup toolchain.
+    pub dir: Option<PathBuf>,
+    /// The compiler: a real `rustc`, never a rustup proxy.
+    pub rustc: PathBuf,
+    /// The `rustdoc` next to the compiler, if there is one.
+    pub rustdoc: Option<PathBuf>,
+    /// The variables to set on compiler, build script and test processes so
+    /// that the tools they look up (a `rustc` or `cargo` proxy, the
+    /// toolchain's shared libraries) are those of this toolchain: see
+    /// [`Selected::apply_env`]. Empty when [`Selected::dir`] is `None`.
+    pub env: Vec<(OsString, OsString)>,
+    /// What made this the toolchain: `+1.95`, `RUSTUP_TOOLCHAIN`,
+    /// `from /proj/rust-toolchain.toml`, `the rustup default`, ...
+    pub source: String,
+    /// What to tell the user: a target the toolchain file lists and the
+    /// installed toolchain has no standard library for.
+    pub warnings: Vec<String>,
+}
+
+impl Selected {
+    /// Sets [`Selected::env`] on `cmd`.
+    pub fn apply_env(&self, cmd: &mut Command) {
+        cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
+    }
+}
+
+/// Selects the toolchain this invocation builds with, installing it when it
+/// is asked for and missing (see "Selecting a compiler" in the module
+/// documentation). No cargo is looked for or run.
+pub fn select(ctx: &Ctx) -> Result<Selected, String> {
+    let env = Env::from_process(ctx);
+    let mut install = |want: &Install<'_>| {
+        let mut options = crate::install::Options::from_config(&ctx.cfg)?;
+        // rustup has profiles ship does not (`complete`): the configured one
+        // is kept for those.
+        if let Some(profile) = want.extras.profile.as_deref()
+            && let Ok(profile) = crate::install::manifest::Profile::parse(profile)
+        {
+            options.profile = profile;
+        }
+        options
+            .components
+            .extend(want.extras.components.iter().cloned());
+        options.targets.extend(want.extras.targets.iter().cloned());
+        crate::install::install_with(&options, want.spec, want.host, want.rustup_home)
+    };
+    select_with(&env, ctx.toolchain.as_deref(), &mut install)
+}
+
+/// A toolchain to install: what [`select_with`] asks of its installer, which
+/// returns the directory of the installed toolchain.
+#[derive(Debug)]
+struct Install<'a> {
+    /// The toolchain, as after `+`.
+    spec: &'a str,
+    /// The host triple to install it for, unless `spec` names one.
+    host: &'a str,
+    rustup_home: &'a Path,
+    /// What the toolchain file asks for besides.
+    extras: &'a Extras,
+}
+
+type Installer<'a> = dyn FnMut(&Install<'_>) -> Result<PathBuf, String> + 'a;
+
+/// [`select`] for an explicit environment and installer; `plus` is the
+/// `+toolchain` argument.
+fn select_with(
+    env: &Env,
+    plus: Option<&str>,
+    install: &mut Installer<'_>,
+) -> Result<Selected, String> {
+    let none = Extras::default();
+    if let Some(spec) = plus {
+        if spec.is_empty() {
+            return Err("no toolchain name after '+'".to_string());
+        }
+        let request = Request::Name(spec.to_string());
+        return env.obtain(&request, format!("+{spec}"), &none, install);
+    }
+    if let Some(rustc) = &env.rustc_override {
+        if !is_executable(rustc) {
+            return Err(format!(
+                "[ship] rustc = {} is not an executable file",
+                rustc.display()
+            ));
+        }
+        if is_rustup_proxy(rustc) {
+            return Err(format!(
+                "[ship] rustc = {} is a rustup proxy; point it at the rustc of a toolchain",
+                rustc.display()
+            ));
+        }
+        return Ok(plain_compiler(rustc.clone(), "[ship] rustc".to_string()));
+    }
+    if let Some(value) = &env.env_toolchain {
+        let request = if Path::new(value).is_absolute() {
+            Request::Path(PathBuf::from(value))
+        } else {
+            Request::Name(value.clone())
+        };
+        return env.obtain(&request, "RUSTUP_TOOLCHAIN".to_string(), &none, install);
+    }
+    let settings = env.settings();
+    if let Some((request, source, extras)) = find_override(&env.cwd, settings.as_ref())? {
+        return env.obtain(&request, source, &extras, install);
+    }
+    let default = settings
+        .as_ref()
+        .and_then(|s| s.get("default_toolchain")?.as_str())
+        .filter(|name| !name.is_empty());
+    if let Some(name) = default {
+        let request = Request::Name(name.to_string());
+        return env.obtain(&request, "the rustup default".to_string(), &none, install);
+    }
+    if let Some(rustc) = env.find_on_path("rustc")
+        && !is_rustup_proxy(&rustc)
+    {
+        return Ok(plain_compiler(rustc, "PATH".to_string()));
+    }
+    let request = Request::Name("stable".to_string());
+    let source = "no toolchain is selected and PATH has no rustc".to_string();
+    env.obtain(&request, source, &none, install)
+}
+
+/// A compiler that belongs to no rustup toolchain, run as it is.
+fn plain_compiler(rustc: PathBuf, source: String) -> Selected {
+    let rustdoc = rustc.with_file_name(format!("rustdoc{EXE_SUFFIX}"));
+    Selected {
+        name: rustc.to_string_lossy().into_owned(),
+        dir: None,
+        rustdoc: (is_executable(&rustdoc) && !is_rustup_proxy(&rustdoc)).then_some(rustdoc),
+        rustc,
+        env: Vec::new(),
+        source,
+        warnings: Vec::new(),
+    }
+}
+
+impl Env {
+    /// The toolchain `request` names (`source` says what asked for it),
+    /// installed first if it is missing and can be.
+    fn obtain(
+        &self,
+        request: &Request,
+        source: String,
+        extras: &Extras,
+        install: &mut Installer<'_>,
+    ) -> Result<Selected, String> {
+        let installed = self.installed();
+        let toolchain = match (self.locate(request, &installed), request) {
+            (Some(toolchain), _) => toolchain,
+            (None, Request::Path(dir)) => {
+                return Err(format!(
+                    "toolchain {} ({source}) is not a directory",
+                    dir.display()
+                ));
+            }
+            (None, Request::Name(spec)) => {
+                let what = format!("toolchain '{spec}' ({source})");
+                let (Some(home), Some(host)) = (&self.rustup_home, self.hosts.first()) else {
+                    return Err(self.not_installed(&what, &installed));
+                };
+                // Not a name the distribution server has: a custom toolchain.
+                if parse_name(spec).is_none() {
+                    return Err(self.not_installed(&what, &installed));
+                }
+                let dir = install(&Install {
+                    spec,
+                    host,
+                    rustup_home: home,
+                    extras,
+                })
+                .map_err(|e| format!("{e} ({what} is needed)"))?;
+                let installed = self.installed();
+                self.locate(request, &installed).unwrap_or_else(|| {
+                    let name = dir.file_name().unwrap_or(dir.as_os_str());
+                    Toolchain {
+                        name: name.to_string_lossy().into_owned(),
+                        dir: dir.clone(),
+                    }
+                })
+            }
+        };
+        let tool = |name: &str| {
+            let file = toolchain
+                .dir
+                .join("bin")
+                .join(format!("{name}{EXE_SUFFIX}"));
+            is_executable(&file).then_some(file)
+        };
+        let Some(rustc) = tool("rustc") else {
+            return Err(format!(
+                "toolchain '{}' ({source}) has no rustc in {}",
+                toolchain.name,
+                toolchain.dir.join("bin").display()
+            ));
+        };
+        let warnings = extras
+            .targets
+            .iter()
+            .filter(|target| !toolchain.dir.join("lib/rustlib").join(target).is_dir())
+            .map(|target| {
+                format!(
+                    "toolchain '{}' has no standard library for the target {target} that the \
+                     toolchain file asks for ({source})",
+                    toolchain.name
+                )
+            })
+            .collect();
+        Ok(Selected {
+            env: self.toolchain_env(&toolchain, !self.rustc_is_proxied()),
+            rustdoc: tool("rustdoc"),
+            rustc,
+            name: toolchain.name,
+            dir: Some(toolchain.dir),
+            source,
+            warnings,
+        })
     }
 }
 
@@ -588,22 +932,7 @@ impl Plan {
                 path_bin,
             } => {
                 let mut cmd = Command::new(cargo);
-                cmd.env("RUSTUP_TOOLCHAIN", &toolchain.name);
-                if let Some((var, fallback)) = LIBRARY_PATH {
-                    let current = std::env::var_os(var)
-                        .filter(|v| !v.is_empty())
-                        .or_else(|| fallback.map(OsString::from));
-                    let lib = toolchain.dir.join("lib");
-                    if let Some(value) = prepend_path(&lib, current.as_deref()) {
-                        cmd.env(var, value);
-                    }
-                }
-                if path_bin
-                    && let Some(value) =
-                        prepend_path(&toolchain.dir.join("bin"), env.path.as_deref())
-                {
-                    cmd.env("PATH", value);
-                }
+                cmd.envs(env.toolchain_env(&toolchain, path_bin));
                 cmd
             }
         }
@@ -1148,6 +1477,7 @@ mod tests {
                 cwd: self.path("proj"),
                 env_toolchain: None,
                 cargo_override: None,
+                rustc_override: None,
             }
         }
     }
@@ -1481,6 +1811,381 @@ mod tests {
         }
         let cmd = direct(&s, STABLE, false).into_command(&env);
         assert_eq!(get(&cmd, "PATH"), None);
+    }
+
+    // ---- select: the compiler, without cargo ----
+
+    /// An installer that must not be called.
+    fn no_install(want: &Install<'_>) -> Result<PathBuf, String> {
+        panic!("unexpected installation of {}", want.spec)
+    }
+
+    fn sel(env: &Env, plus: Option<&str>) -> Result<Selected, String> {
+        select_with(env, plus, &mut no_install)
+    }
+
+    fn tool(s: &Scratch, name: &str, tool: &str) -> PathBuf {
+        s.path(&format!("rustup/toolchains/{name}/bin/{tool}{EXE_SUFFIX}"))
+    }
+
+    fn var(selected: &Selected, key: &str) -> Option<OsString> {
+        let found = selected.env.iter().find(|(k, _)| k == key);
+        found.map(|(_, value)| value.clone())
+    }
+
+    #[test]
+    fn select_plus_spec() {
+        let s = Scratch::new("sel-plus");
+        s.exe("a/rustc");
+        s.toolchain(STABLE);
+        s.toolchain(V195);
+        s.exe(&format!("rustup/toolchains/{V195}/bin/rustdoc"));
+        let mut env = s.env(&["a"]);
+        // Everything else loses to `+spec`.
+        env.rustc_override = Some(s.path("a/rustc"));
+        env.env_toolchain = Some("stable".to_string());
+        let got = sel(&env, Some("1.95")).unwrap();
+        assert_eq!(got.name, V195);
+        assert_eq!(got.dir, Some(s.path(&format!("rustup/toolchains/{V195}"))));
+        assert_eq!(got.rustc, tool(&s, V195, "rustc"));
+        assert_eq!(got.rustdoc, Some(tool(&s, V195, "rustdoc")));
+        assert_eq!(got.source, "+1.95");
+        assert!(got.warnings.is_empty());
+        // The environment of a direct run.
+        assert_eq!(var(&got, "RUSTUP_TOOLCHAIN"), Some(V195.into()));
+        let path: Vec<_> = std::env::split_paths(&var(&got, "PATH").unwrap()).collect();
+        let dir = s.path(&format!("rustup/toolchains/{V195}"));
+        assert_eq!(path, [dir.join("bin"), s.path("a")]);
+        if let Some((name, _)) = LIBRARY_PATH {
+            let value = var(&got, name).unwrap();
+            assert_eq!(std::env::split_paths(&value).next(), Some(dir.join("lib")));
+        }
+        let mut cmd = Command::new("x");
+        got.apply_env(&mut cmd);
+        assert_eq!(cmd.get_envs().count(), got.env.len());
+
+        // No rustdoc in that one.
+        assert_eq!(sel(&env, Some("stable")).unwrap().rustdoc, None);
+        assert!(sel(&env, Some("")).is_err());
+    }
+
+    #[test]
+    fn select_installs_a_missing_toolchain() {
+        let s = Scratch::new("sel-install");
+        s.toolchain(STABLE);
+        let env = s.env(&[]);
+        let mut asked = Vec::new();
+        let mut install = |want: &Install<'_>| {
+            asked.push((want.spec.to_string(), want.host.to_string()));
+            assert_eq!(want.rustup_home, s.path("rustup"));
+            assert_eq!(*want.extras, Extras::default());
+            s.toolchain("nightly-x86_64-unknown-linux-gnu");
+            Ok(s.path("rustup/toolchains/nightly-x86_64-unknown-linux-gnu"))
+        };
+        let got = select_with(&env, Some("nightly"), &mut install).unwrap();
+        assert_eq!(got.name, "nightly-x86_64-unknown-linux-gnu");
+        assert_eq!(
+            got.rustc,
+            tool(&s, "nightly-x86_64-unknown-linux-gnu", "rustc")
+        );
+        assert_eq!(asked, [("nightly".to_string(), HOST.to_string())]);
+
+        // The installer's refusal (auto-install off, no network) is the
+        // error, with what asked for the toolchain.
+        let mut refuse = |_: &Install<'_>| Err("told not to install".to_string());
+        let err = select_with(&env, Some("beta"), &mut refuse).unwrap_err();
+        assert!(err.contains("told not to install"), "{err}");
+        assert!(err.contains("'beta' (+beta)"), "{err}");
+
+        // A custom name cannot be installed: the installer is not asked.
+        let err = sel(&env, Some("mine")).unwrap_err();
+        assert!(err.contains("'mine' (+mine) is not installed"), "{err}");
+        assert!(err.contains(STABLE), "{err}");
+
+        // A toolchain without a compiler is no toolchain to build with.
+        fs::create_dir_all(s.path("rustup/toolchains/empty/bin")).unwrap();
+        let err = sel(&env, Some("empty")).unwrap_err();
+        assert!(err.contains("has no rustc"), "{err}");
+    }
+
+    #[test]
+    fn select_config_override() {
+        let s = Scratch::new("sel-override");
+        let rustc = s.exe("opt/bin/rustc");
+        let rustdoc = s.exe("opt/bin/rustdoc");
+        s.toolchain(STABLE);
+        s.write("proj/rust-toolchain", "stable");
+        let mut env = s.env(&[]);
+        env.env_toolchain = Some("stable".to_string());
+        env.rustc_override = Some(rustc.clone());
+        let got = sel(&env, None).unwrap();
+        assert_eq!(got.rustc, rustc);
+        assert_eq!(got.rustdoc, Some(rustdoc));
+        assert_eq!(got.dir, None);
+        assert_eq!(got.name, rustc.to_str().unwrap());
+        assert!(got.env.is_empty());
+        assert_eq!(got.source, "[ship] rustc");
+
+        env.rustc_override = Some(s.path("opt/bin/missing"));
+        assert!(sel(&env, None).unwrap_err().contains("not an executable"));
+    }
+
+    #[test]
+    fn select_implicit_requests_in_rustup_order() {
+        let s = Scratch::new("sel-implicit");
+        s.exe("a/rustc");
+        s.toolchain(STABLE);
+        s.toolchain(V195);
+        let beta = "beta-x86_64-unknown-linux-gnu";
+        s.toolchain(beta);
+        let mut env = s.env(&["a"]);
+        env.cwd = s.path("proj/sub/dir");
+        fs::create_dir_all(&env.cwd).unwrap();
+        let name = |env: &Env| sel(env, None).map(|got| got.name);
+
+        // Nothing asks for a toolchain: the compiler on PATH.
+        let got = sel(&env, None).unwrap();
+        assert_eq!(got.rustc, s.path(&format!("a/rustc{EXE_SUFFIX}")));
+        assert_eq!(
+            (got.dir, got.rustdoc, got.source.as_str()),
+            (None, None, "PATH")
+        );
+        assert!(got.env.is_empty());
+
+        // rustup's default beats it.
+        s.write(
+            "rustup/settings.toml",
+            "default_toolchain = \"beta-x86_64-unknown-linux-gnu\"\n",
+        );
+        assert_eq!(name(&env).unwrap(), beta);
+        assert_eq!(sel(&env, None).unwrap().source, "the rustup default");
+        // A toolchain file beats the default; a nearer one wins.
+        s.write(
+            "proj/rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.95\"\n",
+        );
+        assert_eq!(name(&env).unwrap(), V195);
+        s.write("proj/sub/rust-toolchain", "stable\n");
+        let got = sel(&env, None).unwrap();
+        assert_eq!(got.name, STABLE);
+        assert!(got.source.contains("rust-toolchain"), "{}", got.source);
+        // A directory override beats the files.
+        let settings = format!(
+            "default_toolchain = \"{beta}\"\n[overrides]\n{:?} = \"{V195}\"\n",
+            s.path("proj/sub").to_str().unwrap()
+        );
+        s.write("rustup/settings.toml", &settings);
+        assert_eq!(name(&env).unwrap(), V195);
+        // RUSTUP_TOOLCHAIN beats them all, by name or by path.
+        env.env_toolchain = Some("beta".to_string());
+        assert_eq!(name(&env).unwrap(), beta);
+        let dir = s.path(&format!("rustup/toolchains/{STABLE}"));
+        env.env_toolchain = Some(dir.to_str().unwrap().to_string());
+        let got = sel(&env, None).unwrap();
+        assert_eq!(got.name, dir.to_str().unwrap());
+        assert_eq!(got.rustc, tool(&s, STABLE, "rustc"));
+        assert_eq!(var(&got, "RUSTUP_TOOLCHAIN"), Some(dir.into()));
+        env.env_toolchain = Some(s.path("nowhere").to_str().unwrap().to_string());
+        assert!(sel(&env, None).unwrap_err().contains("is not a directory"));
+
+        // A broken toolchain file is an error: nothing else is built with.
+        env.env_toolchain = None;
+        s.write("proj/sub/dir/rust-toolchain.toml", "[toolchain\n");
+        let err = sel(&env, None).unwrap_err();
+        assert!(err.contains("rust-toolchain.toml"), "{err}");
+    }
+
+    #[test]
+    fn select_toolchain_file_installs_with_its_extras() {
+        let s = Scratch::new("sel-file");
+        s.exe("a/rustc");
+        s.write(
+            "proj/rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.95.0\"\nprofile = \"minimal\"\n\
+             components = [\"rust-src\", \"llvm-tools\"]\n\
+             targets = [\"wasm32-unknown-unknown\"]\n",
+        );
+        let env = s.env(&["a"]);
+        let mut asked = None;
+        let mut install = |want: &Install<'_>| {
+            asked = Some((want.spec.to_string(), want.extras.clone()));
+            s.toolchain(V195);
+            fs::create_dir_all(s.path(&format!(
+                "rustup/toolchains/{V195}/lib/rustlib/wasm32-unknown-unknown"
+            )))
+            .unwrap();
+            Ok(s.path(&format!("rustup/toolchains/{V195}")))
+        };
+        // Not the compiler on PATH: the file's toolchain, installed.
+        let got = select_with(&env, None, &mut install).unwrap();
+        assert_eq!(got.rustc, tool(&s, V195, "rustc"));
+        assert!(got.warnings.is_empty(), "{:?}", got.warnings);
+        let (spec, extras) = asked.unwrap();
+        assert_eq!(spec, "1.95.0");
+        assert_eq!(extras.components, ["rust-src", "llvm-tools"]);
+        assert_eq!(extras.targets, ["wasm32-unknown-unknown"]);
+        assert_eq!(extras.profile.as_deref(), Some("minimal"));
+
+        // Installed already, without a target the file lists: a warning.
+        s.write(
+            "proj/rust-toolchain.toml",
+            "[toolchain]\nchannel = \"1.95.0\"\ntargets = [\"thumbv7em-none-eabi\"]\n",
+        );
+        let got = sel(&env, None).unwrap();
+        assert_eq!(got.warnings.len(), 1);
+        assert!(got.warnings[0].contains("thumbv7em-none-eabi"));
+    }
+
+    #[test]
+    fn select_falls_back_to_stable() {
+        let s = Scratch::new("sel-stable");
+        let env = s.env(&[]);
+        // Nothing at all: stable is installed.
+        let mut asked = Vec::new();
+        let mut install = |want: &Install<'_>| {
+            asked.push(want.spec.to_string());
+            s.toolchain(STABLE);
+            Ok(s.path(&format!("rustup/toolchains/{STABLE}")))
+        };
+        let got = select_with(&env, None, &mut install).unwrap();
+        assert_eq!(got.rustc, tool(&s, STABLE, "rustc"));
+        assert_eq!(asked, ["stable"]);
+        // Installed toolchains but nothing selecting one: the stable one.
+        s.toolchain(V195);
+        assert_eq!(sel(&env, None).unwrap().name, STABLE);
+    }
+
+    #[test]
+    fn select_with_the_real_installer_and_auto_install_off() {
+        // `select` itself, for a toolchain that is missing: with
+        // auto-install off it fails before any download.
+        let s = Scratch::new("sel-real");
+        let env = s.env(&[]);
+        let cfg = crate::config::Config::from_toml("[ship]\nauto-install = false\n").unwrap();
+        if std::env::var_os("SHIP_AUTO_INSTALL").is_some() {
+            return; // The environment would win over this configuration.
+        }
+        let mut install = |want: &Install<'_>| {
+            let options = crate::install::Options::from_config(&cfg)?;
+            crate::install::install_with(&options, want.spec, want.host, want.rustup_home)
+        };
+        let err = select_with(&env, None, &mut install).unwrap_err();
+        assert!(err.contains("told not to install"), "{err}");
+        assert!(err.contains("PATH has no rustc"), "{err}");
+        assert!(!s.path("rustup/toolchains").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn select_never_returns_a_rustup_proxy() {
+        use std::os::unix::fs::symlink;
+        let s = Scratch::new("sel-proxy");
+        s.exe("cargo/bin/rustup");
+        symlink("rustup", s.path("cargo/bin/rustc")).unwrap();
+        symlink("rustup", s.path("cargo/bin/rustdoc")).unwrap();
+        s.toolchain(STABLE);
+        s.toolchain(V195);
+        let mut env = s.env(&["cargo/bin"]);
+        // The proxy would run the default toolchain: so does ship, and it
+        // leaves PATH alone, since the proxy follows RUSTUP_TOOLCHAIN.
+        s.write(
+            "rustup/settings.toml",
+            "default_toolchain = \"1.95.0-x86_64-unknown-linux-gnu\"\n",
+        );
+        let got = sel(&env, None).unwrap();
+        assert_eq!(got.rustc, tool(&s, V195, "rustc"));
+        assert_eq!(var(&got, "RUSTUP_TOOLCHAIN"), Some(V195.into()));
+        assert_eq!(var(&got, "PATH"), None);
+        // No default: the proxy is still not the compiler.
+        fs::remove_file(s.path("rustup/settings.toml")).unwrap();
+        assert_eq!(sel(&env, None).unwrap().rustc, tool(&s, STABLE, "rustc"));
+        // Nor as the configured compiler.
+        env.rustc_override = Some(s.path("cargo/bin/rustc"));
+        assert!(sel(&env, None).unwrap_err().contains("rustup proxy"));
+        // A plain rustc next to a rustdoc proxy: no rustdoc.
+        let rustc = s.exe("mixed/rustc");
+        symlink(s.path("cargo/bin/rustup"), s.path("mixed/rustdoc")).unwrap();
+        env.rustc_override = Some(rustc);
+        assert_eq!(sel(&env, None).unwrap().rustdoc, None);
+    }
+
+    /// The toolchains of this machine, read-only: selects among them and
+    /// runs the compilers selected. Only `toolchains` of the rustup home is
+    /// looked at (through a link in a scratch rustup home, which has no
+    /// settings), and `PATH` is an empty directory. Run by hand:
+    /// `cargo test --bin ship toolchain::tests::select_on_this_machine -- --ignored --nocapture`
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "runs the rustup toolchains of this machine"]
+    fn select_on_this_machine() {
+        let s = Scratch::new("sel-machine");
+        let real = rustup_home().unwrap().join("toolchains");
+        fs::create_dir_all(s.path("rustup")).unwrap();
+        fs::create_dir_all(s.path("empty")).unwrap();
+        std::os::unix::fs::symlink(&real, s.path("rustup/toolchains")).unwrap();
+        let mut env = s.env(&["empty"]);
+        env.hosts = host_triples(host_triple());
+        let run = |got: &Selected, tool: &Path| {
+            let mut cmd = Command::new(tool);
+            got.apply_env(&mut cmd);
+            let out = cmd.arg("-vV").output().unwrap();
+            out.status
+                .success()
+                .then(|| String::from_utf8(out.stdout).unwrap())
+        };
+        let installed = env.installed();
+        println!("{} toolchains in {}", installed.len(), real.display());
+
+        // No default, no rustc on PATH: the stable toolchain.
+        let got = sel(&env, None).unwrap();
+        println!("nothing selected: {} ({})", got.name, got.rustc.display());
+        assert!(got.name.starts_with("stable-"), "{}", got.name);
+        assert!(!is_rustup_proxy(&got.rustc));
+        let text = run(&got, &got.rustc).unwrap();
+        assert!(text.starts_with("rustc "), "{text}");
+        let rustdoc = got.rustdoc.clone().unwrap();
+        assert!(run(&got, &rustdoc).unwrap().starts_with("rustdoc "));
+
+        // Each installed toolchain, by its full name and through a
+        // toolchain file.
+        let mut ran = 0;
+        for name in &installed {
+            let got = match sel(&env, Some(name)) {
+                Ok(got) => got,
+                Err(e) => {
+                    println!("+{name}: {e}");
+                    continue;
+                }
+            };
+            assert_eq!(got.name, *name);
+            assert_eq!(got.dir, Some(s.path("rustup/toolchains").join(name)));
+            let Some(text) = run(&got, &got.rustc) else {
+                println!("+{name}: its rustc does not run");
+                assert!(parse_name(name).is_none(), "{name}");
+                continue;
+            };
+            println!("+{name}: {}", text.lines().next().unwrap_or(""));
+            assert!(text.starts_with("rustc "), "{text}");
+            // A lookup through the environment stays on the toolchain.
+            let mut nested = Command::new("rustc");
+            got.apply_env(&mut nested);
+            let nested = nested.arg("-vV").output().unwrap();
+            assert_eq!(String::from_utf8(nested.stdout).unwrap(), text);
+
+            s.write("proj/rust-toolchain", name);
+            let by_file = sel(&env, None).unwrap();
+            assert_eq!((by_file.rustc, by_file.env), (got.rustc, got.env));
+            fs::remove_file(s.path("proj/rust-toolchain")).unwrap();
+            ran += 1;
+        }
+        assert!(ran > 0);
+        // Short names, as after `+` and in RUSTUP_TOOLCHAIN.
+        env.env_toolchain = Some("stable".to_string());
+        assert!(sel(&env, None).unwrap().name.starts_with("stable-"));
+        if let Ok(got) = sel(&env, Some("nightly")) {
+            let text = run(&got, &got.rustc).unwrap();
+            assert!(text.contains("-nightly"), "{text}");
+        }
     }
 
     #[test]
