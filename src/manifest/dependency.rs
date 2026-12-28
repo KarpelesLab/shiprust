@@ -35,8 +35,8 @@ pub enum GitRef {
 /// Where a dependency comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepSource {
-    /// A registry: crates.io when both fields are `None`. Anything else is
-    /// reported as [`Unsupported`](super::Unsupported).
+    /// A registry: crates.io when both fields are `None`. The resolver
+    /// finds the index a name stands for in the configuration.
     Registry {
         /// `registry = "name"`, unless the name is `crates-io`.
         registry: Option<String>,
@@ -406,12 +406,6 @@ fn parse(
     } else if let Some(path) = path {
         DepSource::Path(normalize(&base.join(path)))
     } else {
-        if registry.is_some() {
-            diag.unsupported(tbl.key("registry"), "registries other than crates.io");
-        }
-        if index.is_some() {
-            diag.unsupported(tbl.key("registry-index"), "registries other than crates.io");
-        }
         DepSource::Registry { registry, index }
     };
     tbl.finish(diag);

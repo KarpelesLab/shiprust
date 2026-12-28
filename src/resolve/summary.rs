@@ -55,7 +55,9 @@ impl fmt::Display for Location {
             Location::Remote(id) if id.is_registry() && id.url == SourceId::CRATES_IO => {
                 f.write_str("crates.io index")
             }
-            Location::Remote(id) if id.is_registry() => write!(f, "registry `{}`", id.url),
+            Location::Remote(id) if id.is_registry() => {
+                write!(f, "registry `{}`", id.url.trim_end_matches('/'))
+            }
             Location::Remote(id) => write!(f, "{}", id.url),
         }
     }
@@ -138,8 +140,10 @@ pub struct Dep {
     pub default_features: bool,
     /// Whether a feature must enable it.
     pub optional: bool,
-    /// What makes this dependency unusable for now (`registries other than
-    /// crates.io`), if anything: resolving fails when it is needed.
+    /// What makes this dependency unusable for now (`registries with a
+    /// git index`), if anything: resolving fails when it is needed. A text
+    /// that starts with [`DEP_ERROR`] is the whole error instead (a
+    /// registry no configuration knows).
     pub unsupported: Option<String>,
 }
 
@@ -211,6 +215,28 @@ pub struct Summary {
     pub yanked: bool,
 }
 
+/// What [`Dep::unsupported`] starts with when it is an error of its own.
+pub(super) const DEP_ERROR: &str = "error: ";
+
+/// What the URL of the source of a dependency on a registry named in the
+/// manifest starts with, until the configuration says where its index is.
+pub(super) const NAMED_REGISTRY: &str = "registry:";
+
+/// The registry whose index is written `index` (`sparse+<url>`, or the
+/// URL of a git index), and what makes it unusable, if anything.
+pub(super) fn index_location(index: &str) -> (Location, Option<String>) {
+    if index == SourceId::CRATES_IO {
+        return (Location::crates_io(), None);
+    }
+    match registry::sparse_index(index) {
+        Ok(url) => (Location::Remote(SourceId::sparse(url)), None),
+        Err(_) => (
+            Location::Remote(SourceId::registry(index)),
+            Some(format!("registries with a git index ({index})")),
+        ),
+    }
+}
+
 /// Where a dependency declared with `source` is looked for, and what makes
 /// that unusable for now, if anything.
 pub(super) fn dep_location(source: &DepSource) -> (Location, Option<String>) {
@@ -220,16 +246,18 @@ pub(super) fn dep_location(source: &DepSource) -> (Location, Option<String>) {
             registry: None,
             index: None,
         } => (Location::crates_io(), None),
-        DepSource::Registry { registry, index } => {
-            let url = index
-                .clone()
-                .or_else(|| registry.as_ref().map(|name| format!("registry:{name}")))
-                .unwrap_or_default();
-            (
-                Location::Remote(SourceId::registry(url)),
-                Some("registries other than crates.io".to_string()),
-            )
-        }
+        DepSource::Registry {
+            index: Some(index), ..
+        } => index_location(index),
+        DepSource::Registry {
+            registry: Some(name),
+            index: None,
+        } => (
+            // The configuration has the index: `Sources::settle` puts it
+            // here.
+            Location::Remote(SourceId::registry(format!("{NAMED_REGISTRY}{name}"))),
+            Some(format!("registries without a known index (`{name}`)")),
+        ),
         DepSource::Git { url, reference } => {
             let reference = match reference {
                 GitRef::Default => GitReference::DefaultBranch,
@@ -338,11 +366,12 @@ impl Summary {
             let (location, unsupported) = match &dep.registry {
                 None => (Location::Remote(source.clone()), None),
                 Some(url) if url == &source.url => (Location::Remote(source.clone()), None),
-                Some(url) if url == SourceId::CRATES_IO => (Location::crates_io(), None),
-                Some(url) => (
-                    Location::Remote(SourceId::registry(url.clone())),
-                    Some("registries other than crates.io".to_string()),
-                ),
+                Some(url) => match index_location(url) {
+                    (Location::Remote(id), None) if id == *source => {
+                        (Location::Remote(source.clone()), None)
+                    }
+                    other => other,
+                },
             };
             deps.push(Dep {
                 name: dep.name.clone(),

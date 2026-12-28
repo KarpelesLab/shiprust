@@ -159,6 +159,16 @@ impl SourceId {
         }
     }
 
+    /// The registry whose sparse (HTTP) index is at `url`, written without
+    /// `sparse+`.
+    pub fn sparse(url: impl Into<String>) -> SourceId {
+        SourceId {
+            kind: SourceKind::SparseRegistry,
+            url: url.into(),
+            precise: None,
+        }
+    }
+
     /// The git repository at `url`, following `reference`, locked at the
     /// commit `precise`.
     pub fn git(url: impl Into<String>, reference: GitReference, precise: Option<&str>) -> SourceId {

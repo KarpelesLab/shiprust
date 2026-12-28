@@ -1651,13 +1651,86 @@ fn follows_the_download_template() {
 #[test]
 fn says_what_is_not_supported() {
     let options = |toml: &str| Options::from_config(&Config::from_toml(toml).unwrap());
+    // crates.io replaced: by a mirror, a directory, a local registry.
     let error = options("[source.crates-io]\nreplace-with = \"vendored\"\n").unwrap_err();
-    assert!(matches!(error, Error::Unsupported(_)));
-    let error = error.to_string();
     assert!(
-        error.contains("vendored") && error.contains("not supported yet"),
+        error
+            .to_string()
+            .contains("could not find a configured source with the name `vendored`"),
         "{error}"
     );
+    let mirror = options(
+        "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\nreplace-with = \"m\"\n\
+         [source.m]\nregistry = \"sparse+https://mirror.example/index/\"\n",
+    )
+    .unwrap();
+    assert_eq!(mirror.index_url, "https://mirror.example/index");
+    let dir = mirror
+        .root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        dir.starts_with("mirror.example-") && dir.len() == 31,
+        "{dir}"
+    );
+    let named = options(
+        "[source.crates-io]\nreplace-with = \"m\"\n\
+         [registries.m]\nindex = \"sparse+https://mirror.example/index/\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        (named.index_url, named.root),
+        (mirror.index_url, mirror.root.clone())
+    );
+    assert_eq!(
+        named.registries,
+        [(
+            "m".to_string(),
+            "sparse+https://mirror.example/index/".to_string()
+        )]
+    );
+    let vendored = options(
+        "[source.crates-io]\nreplace-with = \"v\"\n[source.v]\ndirectory = \"/some/vendor\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        vendored.replacement.as_deref(),
+        Some(Path::new("/some/vendor"))
+    );
+    assert_eq!(vendored.index_url, CRATES_IO_INDEX);
+    let local = options(
+        "[source.crates-io]\nreplace-with = \"l\"\n[source.l]\nlocal-registry = \"/some/reg\"\n",
+    )
+    .unwrap();
+    assert_eq!(local.local.as_deref(), Some(Path::new("/some/reg")));
+    assert_ne!(local.root, vendored.root);
+    for (toml, needle) in [
+        (
+            "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\nreplace-with = \"crates-io\"\n",
+            "detected a cycle of `replace-with` sources",
+        ),
+        (
+            "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\nregistry = \"https://example.com/index\"\n",
+            "a registry with a git index (https://example.com/index; only `sparse+http(s)://` indexes are read) is not supported yet",
+        ),
+        (
+            "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\ngit = \"https://example.com/repo\"\n",
+            "not supported yet",
+        ),
+        (
+            "[source.\"git+https://example.com/repo\"]\ngit = \"https://example.com/repo\"\nreplace-with = \"v\"\n",
+            "replacing a source other than crates.io",
+        ),
+        (
+            "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\nbranch = \"x\"\n",
+            "no source location specified for `source.a`",
+        ),
+    ] {
+        let error = options(toml).unwrap_err().to_string();
+        assert!(error.contains(needle), "{error}");
+    }
     let error = options("[registries.crates-io]\nprotocol = \"git\"\n").unwrap_err();
     assert!(matches!(error, Error::Unsupported(_)), "{error}");
 

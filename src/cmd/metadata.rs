@@ -26,6 +26,7 @@ use super::{Failure, Outcome, Session};
 use crate::cli::MetadataArgs;
 use crate::lock::{PackageId, SourceId};
 use crate::manifest::{self, DepKind, DepSource, Package, Publish, TargetKind};
+use crate::registry;
 use crate::resolve::{
     self, CliFeatures, FeatureRequest, Location, PackageInfo, PackageSet, Resolve,
 };
@@ -188,7 +189,7 @@ fn source_of(id: &PackageId) -> Json {
 }
 
 /// One declared dependency.
-fn dependency(dep: &manifest::Dependency, of: &PackageId) -> Json {
+fn dependency(dep: &manifest::Dependency, of: &PackageId, registries: &registry::Options) -> Json {
     let req = match &dep.version_req {
         Some(text) => VersionReq::parse(text).map_or_else(|_| text.clone(), |req| req.to_string()),
         None => "*".to_string(),
@@ -205,10 +206,11 @@ fn dependency(dep: &manifest::Dependency, of: &PackageId) -> Json {
                 Json::Null
             }
         },
-        other => match resolve::dependency_source(other) {
+        other => match resolve::dependency_source(other, registries) {
             Some(source) => {
                 if source.is_registry() && source.url != SourceId::CRATES_IO {
-                    registry = Json::str(source.url.as_str());
+                    // The index, as the configuration writes it.
+                    registry = Json::Str(source.to_string());
                 }
                 Json::Str(source.to_string())
             }
@@ -294,6 +296,7 @@ fn package(
     id: &PackageId,
     location: &Location,
     root: Option<&toml::Table>,
+    registries: &registry::Options,
 ) -> Json {
     let extra = extra(package, root);
     Json::Object(vec![
@@ -310,7 +313,7 @@ fn package(
                 package
                     .dependencies
                     .iter()
-                    .map(|dep| dependency(dep, id))
+                    .map(|dep| dependency(dep, id, registries))
                     .collect(),
             ),
         ),
@@ -501,6 +504,7 @@ pub fn metadata(session: &mut Session, args: &MetadataArgs) -> Outcome {
     let (ws, packages_json, resolve_json, members, default_members) = if args.no_deps {
         let ws = deps::workspace(session, args.manifest_path.as_deref())?;
         let root = manifest::read_table(&ws.root_manifest).ok();
+        let registries = registry::Options::from_config(&session.ctx.cfg).map_err(Failure::new)?;
         let id_of = |member: &Package| -> Result<(PackageId, Location), Failure> {
             let version = member.version.parse().map_err(|e| {
                 Failure::new(format!(
@@ -517,7 +521,10 @@ pub fn metadata(session: &mut Session, args: &MetadataArgs) -> Outcome {
         let mut listed = Vec::new();
         for member in &ws.members {
             let (id, location) = id_of(member)?;
-            listed.push((id.clone(), package(member, &id, &location, root.as_ref())));
+            listed.push((
+                id.clone(),
+                package(member, &id, &location, root.as_ref(), &registries),
+            ));
         }
         listed.sort_by(|a, b| a.0.cmp(&b.0));
         let ids = |members: Vec<&Package>| -> Result<Vec<Json>, Failure> {
@@ -567,7 +574,13 @@ pub fn metadata(session: &mut Session, args: &MetadataArgs) -> Outcome {
                 continue;
             };
             let root = if entry.member { root.as_ref() } else { None };
-            listed.push(package(manifest, &entry.id, &entry.summary.location, root));
+            listed.push(package(
+                manifest,
+                &entry.id,
+                &entry.summary.location,
+                root,
+                graph.registry.options(),
+            ));
         }
         let id_of =
             |package: &resolve::ResolvedPackage| spec(&package.summary.location, &package.id);

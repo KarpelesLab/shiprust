@@ -339,3 +339,299 @@ fn a_complete_lock_asks_the_registry_nothing() {
         Err(ResolveError::Locked { missing: true, .. })
     ));
 }
+
+/// The lock file entry of the package `name`.
+fn lock_entry(lock: &str, name: &str) -> String {
+    lock.split("\n\n")
+        .find(|entry| entry.contains(&format!("name = \"{name}\"")))
+        .unwrap_or_else(|| panic!("no {name} in {lock}"))
+        .to_string()
+}
+
+#[test]
+fn another_registry_of_the_configuration() {
+    let temp = Temp::new("other-registry");
+    temp.package(
+        "ws",
+        &manifest(
+            "root",
+            "0.1.0",
+            "[dependencies]\na = \"1\"\nx = { version = \"1\", registry = \"mine\" }\n\
+             [patch.mine]\ny = { path = \"../y\" }\n",
+        ),
+    );
+    temp.package("y", &manifest("y", "1.0.9", ""));
+    let mut main = Server::start();
+    main.publish(krate("a", "1.0.0"), "");
+    main.publish(krate("y", "3.0.0"), "");
+    let mut mine = Server::start();
+    mine.publish(
+        krate("x", "1.0.0").dep(dep("y", "1")).dep(dep("z", "1")),
+        "[dependencies]\ny = \"1\"\nz = \"1\"\n",
+    );
+    mine.publish(krate("y", "1.0.0"), "");
+    mine.publish(krate("z", "1.0.0"), "");
+    let ws = Workspace::load(&temp.dir("ws"), None).unwrap();
+    let cache = temp.dir("registry").join("crates.io");
+    let index = format!("sparse+{}/", mine.url);
+    let options = |offline: bool| Options {
+        registries: vec![("mine".to_string(), index.clone())],
+        offline,
+        ..main.options(cache.clone())
+    };
+
+    let registry = Registry::with_options(options(false));
+    let resolved = resolve_workspace(&ws, &registry, &ResolveOptions::default(), &mut |_| {})
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        versions(&resolved),
+        ["a 1.0.0", "root 0.1.0", "x 1.0.0", "y 1.0.9", "z 1.0.0"]
+    );
+    // The lock file names the registry by its index, as cargo does; the
+    // patch of that registry is a local package.
+    assert!(resolved.write_lock().unwrap());
+    let lock = fs::read_to_string(temp.dir("ws/Cargo.lock")).unwrap();
+    let source = format!("source = \"sparse+{}/\"", mine.url);
+    assert!(lock_entry(&lock, "x").contains(&source), "{lock}");
+    assert!(lock_entry(&lock, "z").contains(&source), "{lock}");
+    assert!(
+        lock_entry(&lock, "a").contains("registry+https://github.com/rust-lang/crates.io-index")
+    );
+    assert!(!lock_entry(&lock, "y").contains("source"), "{lock}");
+    assert!(mine.requests().iter().all(|path| !path.contains("/a")));
+    assert!(main.requests().iter().all(|path| !path.ends_with("/x")));
+
+    // Its packages are kept apart from those of crates.io.
+    let members = resolved.default_members();
+    let cfg = CfgSet::from_rustc("unix\n").unwrap();
+    let linux = TargetCfg {
+        triple: "x86_64-unknown-linux-gnu",
+        cfg: &cfg,
+    };
+    let needed = resolved.reachable(&members, false, &[linux]);
+    let mut sources = Sources::with_registry(&registry);
+    let packages = load_packages(&resolved, &needed, &mut sources, &mut |_| {})
+        .unwrap_or_else(|e| panic!("{e}"));
+    let dir_of = |name: &str| {
+        let id = &resolved
+            .packages()
+            .iter()
+            .find(|p| p.id.name == name)
+            .unwrap()
+            .id;
+        packages.get(id).unwrap().dir.clone()
+    };
+    assert_eq!(dir_of("a"), cache.join("src").join("a-1.0.0"));
+    let x = dir_of("x");
+    assert!(
+        x.ends_with("src/x-1.0.0") && !x.starts_with(&cache),
+        "{x:?}"
+    );
+    assert!(x.starts_with(temp.dir("registry")), "{x:?}");
+
+    // With the lock file and the caches, offline: nothing is asked.
+    let asked = (main.requests().len(), mine.requests().len());
+    let registry = Registry::with_options(options(true));
+    let resolved = resolve_workspace(&ws, &registry, &ResolveOptions::default(), &mut |_| {})
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(resolved.lock_status(), LockStatus::Unchanged);
+    let mut sources = Sources::with_registry(&registry);
+    load_packages(&resolved, &needed, &mut sources, &mut |_| {}).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(asked, (main.requests().len(), mine.requests().len()));
+
+    // A registry nothing configures, and one with a git index.
+    temp.package(
+        "ws",
+        &manifest(
+            "root",
+            "0.1.0",
+            "[dependencies]\nx = { version = \"1\", registry = \"nope\" }\n",
+        ),
+    );
+    let ws = Workspace::load(&temp.dir("ws"), None).unwrap();
+    let error = resolve_workspace(&ws, &registry, &ResolveOptions::default(), &mut |_| {})
+        .map(|r| versions(&r))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("registry index was not found in any configuration: `nope`"),
+        "{error}"
+    );
+    let registry = Registry::with_options(Options {
+        registries: vec![(
+            "nope".to_string(),
+            "https://example.com/index.git".to_string(),
+        )],
+        ..options(true)
+    });
+    let error = resolve_workspace(&ws, &registry, &ResolveOptions::default(), &mut |_| {})
+        .map(|r| versions(&r))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("registries with a git index") && error.contains("not supported yet"),
+        "{error}"
+    );
+}
+
+/// Writes the unpacked package `name` in `dir`, with its checksums.
+fn vendor(temp: &Temp, dir: &str, name: &str, version: &str, rest: &str, checksum: &str) {
+    let files = [
+        ("Cargo.toml", manifest(name, version, rest)),
+        ("src/lib.rs", "pub fn f() {}\n".to_string()),
+    ];
+    let mut sums = Vec::new();
+    for (path, text) in &files {
+        temp.file(&format!("{dir}/{path}"), text);
+        sums.push(format!(
+            "\"{path}\":\"{}\"",
+            download::hex(&purecrypto::hash::sha256(text.as_bytes()))
+        ));
+    }
+    temp.file(
+        &format!("{dir}/.cargo-checksum.json"),
+        &format!(
+            "{{\"files\":{{{}}},\"package\":\"{checksum}\"}}",
+            sums.join(",")
+        ),
+    );
+}
+
+#[test]
+fn a_directory_in_place_of_crates_io() {
+    let temp = Temp::new("directory-source");
+    temp.package(
+        "ws",
+        &manifest("root", "0.1.0", "[dependencies]\na = \"1\"\n"),
+    );
+    let sum = |c: char| c.to_string().repeat(64);
+    vendor(
+        &temp,
+        "vendor/a",
+        "a",
+        "1.2.0",
+        "[dependencies]\nb = \"0.3\"\n",
+        &sum('a'),
+    );
+    vendor(&temp, "vendor/a-1.0.0", "a", "1.0.0", "", &sum('c'));
+    vendor(&temp, "vendor/b", "b", "0.3.1", "", &sum('b'));
+    vendor(&temp, "vendor/ab", "ab", "1.0.0", "", &sum('d'));
+    let ws = Workspace::load(&temp.dir("ws"), None).unwrap();
+    // Offline, and with an index nothing listens at: it is never asked.
+    let registry = Registry::with_options(Options {
+        replacement: Some(temp.dir("vendor")),
+        offline: true,
+        index_url: "http://127.0.0.1:9".to_string(),
+        ..Options::new(temp.dir("registry"))
+    });
+    let resolved = resolve_workspace(&ws, &registry, &ResolveOptions::default(), &mut |_| {})
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(versions(&resolved), ["a 1.2.0", "b 0.3.1", "root 0.1.0"]);
+    assert!(resolved.write_lock().unwrap());
+    let lock = fs::read_to_string(temp.dir("ws/Cargo.lock")).unwrap();
+    assert_eq!(
+        lock_entry(&lock, "a"),
+        format!(
+            "[[package]]\nname = \"a\"\nversion = \"1.2.0\"\n\
+             source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+             checksum = \"{}\"\ndependencies = [\n \"b\",\n]",
+            sum('a')
+        )
+    );
+    let resolved = resolve_workspace(&ws, &registry, &ResolveOptions::default(), &mut |_| {})
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(resolved.lock_status(), LockStatus::Unchanged);
+
+    // The packages are used where they are, once their files are checked.
+    let members = resolved.default_members();
+    let cfg = CfgSet::from_rustc("unix\n").unwrap();
+    let linux = TargetCfg {
+        triple: "x86_64-unknown-linux-gnu",
+        cfg: &cfg,
+    };
+    let needed = resolved.reachable(&members, false, &[linux]);
+    let mut sources = Sources::with_registry(&registry);
+    let packages = load_packages(&resolved, &needed, &mut sources, &mut |_| {})
+        .unwrap_or_else(|e| panic!("{e}"));
+    let a = &resolved
+        .packages()
+        .iter()
+        .find(|p| p.id.name == "a")
+        .unwrap()
+        .id;
+    assert_eq!(packages.get(a).unwrap().dir, temp.dir("vendor/a"));
+    temp.file("vendor/b/src/lib.rs", "pub fn changed() {}\n");
+    let mut sources = Sources::with_registry(&registry);
+    let error = load_packages(&resolved, &needed, &mut sources, &mut |_| {})
+        .map(|set| set.len())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("the listed checksum of") && error.contains("has changed"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_local_registry_in_place_of_crates_io() {
+    let temp = Temp::new("local-registry");
+    temp.package(
+        "ws",
+        &manifest("root", "0.1.0", "[dependencies]\na = \"1\"\n"),
+    );
+    let body = crate_file(
+        "a-1.0.0",
+        &[
+            ("Cargo.toml", &manifest("a", "1.0.0", "")),
+            ("src/lib.rs", ""),
+        ],
+    );
+    let mut published = krate("a", "1.0.0");
+    published.checksum = download::hex(&purecrypto::hash::sha256(&body));
+    let local = temp.dir("local");
+    fs::create_dir_all(local.join("index/1")).unwrap();
+    fs::write(local.join("index/1/a"), published.line() + "\n").unwrap();
+    fs::write(local.join("a-1.0.0.crate"), &body).unwrap();
+    let ws = Workspace::load(&temp.dir("ws"), None).unwrap();
+    let registry = Registry::with_options(Options {
+        local: Some(local.clone()),
+        offline: true,
+        index_url: "http://127.0.0.1:9".to_string(),
+        ..Options::new(temp.dir("registry"))
+    });
+    let resolved = resolve_workspace(&ws, &registry, &ResolveOptions::default(), &mut |_| {})
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(versions(&resolved), ["a 1.0.0", "root 0.1.0"]);
+    let members = resolved.default_members();
+    let cfg = CfgSet::from_rustc("unix\n").unwrap();
+    let linux = TargetCfg {
+        triple: "x86_64-unknown-linux-gnu",
+        cfg: &cfg,
+    };
+    let needed = resolved.reachable(&members, false, &[linux]);
+    let mut sources = Sources::with_registry(&registry);
+    let packages = load_packages(&resolved, &needed, &mut sources, &mut |_| {})
+        .unwrap_or_else(|e| panic!("{e}"));
+    let a = &resolved
+        .packages()
+        .iter()
+        .find(|p| p.id.name == "a")
+        .unwrap()
+        .id;
+    assert_eq!(
+        packages.get(a).unwrap().dir,
+        temp.dir("registry").join("src").join("a-1.0.0")
+    );
+    assert_eq!(registry.stats(), registry::Stats::default());
+
+    // A crate file that is not the one of the index is refused.
+    fs::remove_dir_all(temp.dir("registry")).unwrap();
+    fs::write(local.join("a-1.0.0.crate"), b"something else").unwrap();
+    let registry = Registry::with_options(registry.options().clone());
+    let mut sources = Sources::with_registry(&registry);
+    let error = load_packages(&resolved, &needed, &mut sources, &mut |_| {})
+        .map(|set| set.len())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("checksum"), "{error}");
+}

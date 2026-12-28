@@ -145,6 +145,7 @@ pub(super) fn register(
         for dep in &table.deps {
             let name = &dep.package;
             let (location, unsupported) = dep_location(&dep.source);
+            let (location, unsupported) = pool.sources().settle(location, unsupported)?;
             if let Some(what) = unsupported {
                 return Err(ResolveError::Unsupported(format!(
                     "patch `{name}` for `{patched}`: {what} are not supported yet"

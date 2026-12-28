@@ -913,24 +913,13 @@ art = { version = "1", artifact = "bin" }
         .iter()
         .map(|u| (u.key.clone(), u.what.clone()))
         .collect();
-    for (key, what) in [
-        (
-            "dependencies.alt.registry",
-            "registries other than crates.io",
-        ),
-        (
-            "dependencies.idx.registry-index",
-            "registries other than crates.io",
-        ),
-        ("dependencies.art.artifact", "artifact dependencies"),
-    ] {
-        assert!(
-            found.contains(&(key.to_string(), what.to_string())),
-            "{key} not in {found:?}"
-        );
-    }
-    // Git dependencies are not among them.
-    assert_eq!(found.len(), 3);
+    let artifact = (
+        "dependencies.art.artifact".to_string(),
+        "artifact dependencies".to_string(),
+    );
+    assert!(found.contains(&artifact), "{found:?}");
+    // Git dependencies and other registries are not among them.
+    assert_eq!(found.len(), 1);
     let shown = p.unsupported[0].to_string();
     assert!(
         shown.contains("Cargo.toml") && shown.contains("are not supported yet"),

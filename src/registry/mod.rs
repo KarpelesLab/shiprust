@@ -85,15 +85,35 @@
 //! as long: some proxies only take so many connections a minute.
 //! [`Stats::retries`] counts the attempts made again.
 //!
+//! # Other registries, and crates.io replaced
+//!
+//! A [`Registry`] is one index and one cache directory. crates.io is at
+//! `ship/registry/crates.io`; [`Options::for_index`] gives the options of
+//! another sparse registry (`[registries.<name>] index =
+//! "sparse+https://..."`, whose names [`Options::registries`] holds), kept
+//! in a directory of its own, named after its URL.
+//!
+//! `[source.crates-io] replace-with = "<name>"` has crates.io's packages
+//! come from somewhere else, the lock file naming crates.io all the same.
+//! [`Options::from_config`] follows it to what `[source.<name>]` says:
+//!
+//! - `registry = "sparse+https://..."` (or a `[registries]` name): a
+//!   mirror. The options are simply those of that index.
+//! - `local-registry = "<dir>"`: a directory with an `index/` laid out as
+//!   a registry's and the `<name>-<version>.crate` files next to it
+//!   ([`Options::local`]). Nothing is requested; crate files are still
+//!   checked and unpacked into the cache.
+//! - `directory = "<dir>"`: unpacked packages, as `cargo vendor` leaves
+//!   them ([`Options::replacement`]). Those are not this module's: the
+//!   resolver reads them (`resolve::dir_source`).
+//!
 //! # Not supported yet
 //!
-//! Only crates.io, over the sparse protocol, without credentials. Each of
-//! these is an [`Error::Unsupported`]: source replacement
-//! (`[source.crates-io] replace-with`), the git index
-//! (`registries.crates-io.protocol = "git"`), a registry that requires
-//! authentication (`auth-required` in its `config.json`). A dependency on
-//! another registry shows as [`Dep::registry`]; it is for the resolver to
-//! refuse.
+//! Each of these is an [`Error::Unsupported`]: a registry with a git index
+//! (`registries.crates-io.protocol = "git"`, an index URL without
+//! `sparse+`), a registry that requires authentication (`auth-required`
+//! in its `config.json`; no token is ever sent), the replacement of a
+//! source other than crates.io, and a replacement by a git repository.
 //!
 //! # Configuration
 //!
@@ -207,6 +227,16 @@ pub struct Options {
     pub timeouts: http::Timeouts,
     /// The `[patch]` tables of the cargo configuration, for the resolver.
     pub patches: Vec<crate::manifest::PatchTable>,
+    /// The registries the configuration names (`[registries.<name>]
+    /// index`), with their index as written there, for the resolver.
+    pub registries: Vec<(String, String)>,
+    /// A directory that stands for the registry: its index is read from
+    /// `<dir>/index` and its crate files are in `<dir>`. Nothing is asked
+    /// of [`Options::index_url`].
+    pub local: Option<PathBuf>,
+    /// The directory of unpacked packages that replaces crates.io
+    /// (`[source.<name>] directory`), for the resolver.
+    pub replacement: Option<PathBuf>,
 }
 
 impl Options {
@@ -219,7 +249,52 @@ impl Options {
             connections: default_connections(CRATES_IO_INDEX),
             timeouts: http::Timeouts::default(),
             patches: Vec::new(),
+            registries: Vec::new(),
+            local: None,
+            replacement: None,
         }
+    }
+
+    /// The options of another sparse registry, whose index is at `url`
+    /// (without `sparse+`): the same as these, with a cache directory of
+    /// its own next to this one's.
+    pub fn for_index(&self, url: &str) -> Options {
+        let index_url = url.trim_end_matches('/').to_string();
+        Options {
+            root: self.root.with_file_name(cache_dir_name(&index_url)),
+            connections: self.connections,
+            local: None,
+            replacement: None,
+            index_url,
+            ..self.clone()
+        }
+    }
+
+    /// The name the configuration gives the registry whose sparse index
+    /// is at `url` (without `sparse+`), if it has one.
+    pub fn registry_name(&self, url: &str) -> Option<&str> {
+        self.registries
+            .iter()
+            .find(|(_, index)| index.strip_prefix("sparse+") == Some(url))
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The index of the registry the configuration or the environment
+    /// (`CARGO_REGISTRIES_<NAME>_INDEX`) calls `name`, as written there.
+    pub fn registry_index(&self, name: &str) -> Option<String> {
+        let var = format!(
+            "CARGO_REGISTRIES_{}_INDEX",
+            name.to_ascii_uppercase().replace('-', "_")
+        );
+        std::env::var(var)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                self.registries
+                    .iter()
+                    .find(|(known, _)| known == name)
+                    .map(|(_, index)| index.clone())
+            })
     }
 
     /// The options the cargo configuration and the environment ask for.
@@ -233,14 +308,10 @@ impl Options {
                 other => Some(other.to_string()),
             })
         };
-        if let Some(source) = setting(
+        let replaced = setting(
             "source.crates-io.replace-with",
             "CARGO_SOURCE_CRATES_IO_REPLACE_WITH",
-        ) {
-            return Err(Error::Unsupported(format!(
-                "replacing crates.io with another source ([source.crates-io] replace-with = \"{source}\")"
-            )));
-        }
+        );
         if let Some(protocol) = setting(
             "registries.crates-io.protocol",
             "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
@@ -275,8 +346,158 @@ impl Options {
                     .map_err(|e| Error::Other(e.to_string()))?;
             options.patches = tables;
         }
+        if let Some(toml::Value::Table(registries)) = cfg.get("registries") {
+            for (name, value) in registries {
+                if let Some(index) = value.get("index").and_then(toml::Value::as_str) {
+                    options.registries.push((name.clone(), index.to_string()));
+                }
+            }
+        }
+        if let Some(toml::Value::Table(sources)) = cfg.get("source") {
+            // A source that says where it is and what replaces it is some
+            // other source being replaced.
+            const PLACES: [&str; 4] = ["registry", "local-registry", "directory", "git"];
+            for (name, source) in sources {
+                if name != "crates-io"
+                    && source.get("replace-with").is_some()
+                    && PLACES.iter().any(|key| source.get(key).is_some())
+                {
+                    return Err(Error::Unsupported(format!(
+                        "replacing a source other than crates.io ([source.{name:?}] replace-with)"
+                    )));
+                }
+            }
+        }
+        if let Some(name) = replaced {
+            match replacement_of(cfg, &options, &name)? {
+                Replacement::Sparse(url) => {
+                    let mirror = options.for_index(&url);
+                    options.root = mirror.root;
+                    options.index_url = mirror.index_url;
+                    options.connections = if cfg.ship("registry-connections").is_some() {
+                        options.connections
+                    } else {
+                        default_connections(&options.index_url)
+                    };
+                }
+                Replacement::Local(dir) => {
+                    options.root = options
+                        .root
+                        .with_file_name(cache_dir_name(&format!("local {}", dir.display())));
+                    options.local = Some(dir);
+                }
+                Replacement::Directory(dir) => options.replacement = Some(dir),
+            }
+        }
         Ok(options)
     }
+}
+
+/// What stands for crates.io.
+enum Replacement {
+    /// A sparse index, without `sparse+`.
+    Sparse(String),
+    /// A `local-registry` directory.
+    Local(PathBuf),
+    /// A `directory` of unpacked packages.
+    Directory(PathBuf),
+}
+
+/// What `[source.crates-io] replace-with = "<name>"` leads to, with
+/// cargo's errors for a configuration that says nothing usable.
+fn replacement_of(cfg: &Config, options: &Options, name: &str) -> Result<Replacement, Error> {
+    let mut name = name.to_string();
+    let mut seen = vec!["crates-io".to_string()];
+    loop {
+        if seen.contains(&name) {
+            return Err(Error::Other(format!(
+                "detected a cycle of `replace-with` sources, the source `{name}` is eventually \
+                 replaced with itself"
+            )));
+        }
+        seen.push(name.clone());
+        let table = cfg
+            .get("source")
+            .and_then(|sources| sources.get(&name))
+            .and_then(toml::Value::as_table);
+        let Some(table) = table else {
+            // A registry of `[registries]` can be named as well.
+            return match options.registry_index(&name) {
+                Some(index) => sparse_index(&index).map(Replacement::Sparse),
+                None => Err(Error::Other(format!(
+                    "could not find a configured source with the name `{name}` when attempting \
+                     to lookup `crates-io` (configuration key `source.{name}`)"
+                ))),
+            };
+        };
+        if let Some(next) = table.get("replace-with").and_then(toml::Value::as_str) {
+            name = next.to_string();
+            continue;
+        }
+        let text = |key: &str| table.get(key).and_then(toml::Value::as_str);
+        let kinds: Vec<&str> = ["registry", "local-registry", "directory", "git"]
+            .into_iter()
+            .filter(|key| table.contains_key(*key))
+            .collect();
+        return match kinds.as_slice() {
+            ["registry"] => {
+                sparse_index(text("registry").unwrap_or_default()).map(Replacement::Sparse)
+            }
+            ["local-registry"] => Ok(Replacement::Local(PathBuf::from(
+                text("local-registry").unwrap_or_default(),
+            ))),
+            ["directory"] => Ok(Replacement::Directory(PathBuf::from(
+                text("directory").unwrap_or_default(),
+            ))),
+            ["git"] => Err(Error::Unsupported(format!(
+                "replacing crates.io with a git repository ([source.{name}] git)"
+            ))),
+            [] => Err(Error::Other(format!(
+                "no source location specified for `source.{name}`, need `registry`, \
+                 `local-registry`, `directory`, or `git` defined"
+            ))),
+            _ => Err(Error::Other(format!(
+                "more than one source location specified for `source.{name}`"
+            ))),
+        };
+    }
+}
+
+/// The URL of a sparse index written `sparse+<url>`; anything else is a
+/// git index.
+pub fn sparse_index(index: &str) -> Result<String, Error> {
+    match index.strip_prefix("sparse+") {
+        Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
+            Ok(url.to_string())
+        }
+        _ => Err(Error::Unsupported(format!(
+            "a registry with a git index ({index}; only `sparse+http(s)://` indexes are read)"
+        ))),
+    }
+}
+
+/// The name of the cache directory of the registry `key` names: what can
+/// be read of it, and a hash of all of it.
+fn cache_dir_name(key: &str) -> String {
+    let host: String = key
+        .split("://")
+        .nth(1)
+        .unwrap_or("local")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    let hash = crate::install::download::hex(&purecrypto::hash::sha256(key.as_bytes()));
+    format!("{host}-{}", &hash[..16])
 }
 
 /// How many requests run at once when the configuration does not say:
@@ -504,6 +725,14 @@ impl Registry {
     /// it. `None` when the index has no such file. `what` names the file in
     /// an [`Error::Offline`].
     fn index_file(&self, path: &str, what: &str) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        if let Some(local) = &self.options.local {
+            let file = local.join("index").join(path);
+            return match fs::read(&file) {
+                Ok(body) => Ok(Some((body, 0))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(Error::Other(format!("cannot read {}: {e}", file.display()))),
+            };
+        }
         let file = self.options.root.join("index").join(path);
         let cached = cache::read(&file);
         if self.options.offline {
@@ -670,6 +899,20 @@ impl Registry {
             }
             fs::remove_file(tarball)
                 .map_err(|e| format!("cannot remove {}: {e}", tarball.display()))?;
+        }
+        if let Some(local) = &self.options.local {
+            let file = local.join(format!("{name}.crate"));
+            let actual = source::hash_file(&file)
+                .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+            if !actual.eq_ignore_ascii_case(&krate.checksum) {
+                return Err(Error::Checksum {
+                    krate: name,
+                    expected: krate.checksum.to_ascii_lowercase(),
+                    actual,
+                });
+            }
+            fs::copy(&file, tarball).map_err(|e| format!("cannot copy {}: {e}", file.display()))?;
+            return Ok(());
         }
         if self.options.offline {
             return Err(Error::Offline(format!("the crate file of {name}")));

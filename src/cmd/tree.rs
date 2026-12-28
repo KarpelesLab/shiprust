@@ -564,6 +564,8 @@ struct Printer<'g, 'a> {
     max_depth: usize,
     members_only: bool,
     prune: Vec<usize>,
+    /// The registries the configuration names.
+    registries: &'g crate::registry::Options,
     out: String,
 }
 
@@ -576,7 +578,11 @@ enum Prefix {
 
 /// Where a package comes from, as cargo shows it after the version;
 /// nothing for crates.io.
-fn source_shown(resolved: &Resolve, id: &PackageId) -> Option<String> {
+fn source_shown(
+    resolved: &Resolve,
+    id: &PackageId,
+    registries: &crate::registry::Options,
+) -> Option<String> {
     let package = resolved.get(id)?;
     match &package.summary.location {
         Location::Path(dir) => Some(dir.display().to_string()),
@@ -586,7 +592,11 @@ fn source_shown(resolved: &Resolve, id: &PackageId) -> Option<String> {
             Some(shown[start + 1..shown.len() - 1].to_string())
         }
         Location::Remote(source) if source.url == crate::lock::SourceId::CRATES_IO => None,
-        Location::Remote(source) => Some(format!("registry `{}`", source.url)),
+        // By the name the configuration gives it, when it has one.
+        Location::Remote(source) => Some(format!(
+            "registry `{}`",
+            registries.registry_name(&source.url).unwrap_or(&source.url)
+        )),
     }
 }
 
@@ -618,7 +628,8 @@ impl Printer<'_, '_> {
                             if graph.packages.is_proc_macro(id) {
                                 out.push_str(" (proc-macro)");
                             }
-                            if let Some(source) = source_shown(graph.resolved, id) {
+                            if let Some(source) = source_shown(graph.resolved, id, self.registries)
+                            {
                                 out.push_str(&format!(" ({source})"));
                             }
                         }
@@ -1016,6 +1027,7 @@ pub fn tree(session: &mut Session, args: &TreeArgs) -> Outcome {
     }
     let mut printer = Printer {
         graph: &tree,
+        registries: graph.registry.options(),
         format,
         symbols,
         prefix,

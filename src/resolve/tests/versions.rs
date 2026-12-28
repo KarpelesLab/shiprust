@@ -686,7 +686,7 @@ fn says_what_is_not_supported() {
     );
     let error = world.err();
     assert!(
-        error.contains("registries other than crates.io are not supported yet"),
+        error.contains("registry index was not found in any configuration: `mine`"),
         "{error}"
     );
 
@@ -734,9 +734,7 @@ fn says_what_is_not_supported() {
     world.lock = None;
     let error = world.err();
     assert!(
-        error.contains(
-            "`dependencies.c.registry`: registries other than crates.io are not supported yet"
-        ),
+        error.contains("registry index was not found in any configuration: `mine`"),
         "{error}"
     );
 }

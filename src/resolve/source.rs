@@ -5,7 +5,15 @@
 //! exist ([`Source::query`], in batches), what a version already chosen
 //! looks like without asking anyone ([`Source::cached`]), and where its
 //! code is ([`Source::download`]). [`RegistrySource`] does this for
-//! crates.io, and `git_source` for git repositories.
+//! crates.io and for the other sparse registries, `dir_source` for a
+//! directory that replaces crates.io, and `git_source` for git
+//! repositories.
+//!
+//! A dependency names another registry by the name the configuration
+//! gives it (`registry = "<name>"`): [`Sources::settle`] turns the name
+//! into the source, `sparse+<index url>` as cargo writes it in lock files.
+//! The provider of such a source is made the first time it is asked for,
+//! with a cache directory of its own.
 //!
 //! [`Sources`] holds the providers of one resolution, keyed by their
 //! `SourceId` (those of git repositories are made as dependencies name
@@ -15,9 +23,11 @@
 //! package.
 
 use super::ResolveError;
+use super::dir_source::DirectorySource;
 use super::git_source::{GitSources, same_source};
-use super::summary::{Location, Summary};
+use super::summary::{DEP_ERROR, Location, NAMED_REGISTRY, Summary};
 use crate::git;
+use crate::lock::SourceKind;
 use crate::lock::{PackageId, SourceId};
 use crate::manifest;
 use crate::registry::{self, CrateRef, Lookup, Progress, Registry};
@@ -59,7 +69,23 @@ pub trait Source {
     ) -> Vec<Result<PathBuf, ResolveError>>;
 }
 
-/// crates.io, through the [`Registry`] client.
+/// The [`Registry`] a [`RegistrySource`] asks: the caller's, or its own.
+enum Client<'a> {
+    Shared(&'a Registry),
+    Own(Box<Registry>),
+}
+
+impl Client<'_> {
+    fn get(&self) -> &Registry {
+        match self {
+            Client::Shared(registry) => registry,
+            Client::Own(registry) => registry,
+        }
+    }
+}
+
+/// A registry with a sparse index (crates.io for one), through the
+/// [`Registry`] client.
 ///
 /// The summaries of the versions a resolution selects are kept under
 /// `summaries/` in the registry's cache directory, one small file per
@@ -67,7 +93,7 @@ pub trait Source {
 /// with the same lock file reads those instead of whole index files, and
 /// asks the registry nothing.
 pub struct RegistrySource<'a> {
-    registry: &'a Registry,
+    registry: Client<'a>,
     id: SourceId,
     /// Where selected summaries are kept; `None` keeps none.
     cache: Option<PathBuf>,
@@ -77,9 +103,18 @@ impl<'a> RegistrySource<'a> {
     /// crates.io as `registry` reaches it.
     pub fn new(registry: &'a Registry) -> RegistrySource<'a> {
         RegistrySource {
-            registry,
+            registry: Client::Shared(registry),
             id: SourceId::crates_io(),
             cache: Some(registry.options().root.join("summaries")),
+        }
+    }
+
+    /// The registry `id`, which `registry` reaches.
+    fn other(registry: Registry, id: SourceId) -> RegistrySource<'a> {
+        RegistrySource {
+            cache: Some(registry.options().root.join("summaries")),
+            registry: Client::Own(Box::new(registry)),
+            id,
         }
     }
 
@@ -105,7 +140,13 @@ impl Source for RegistrySource<'_> {
         names: &[&str],
         progress: &mut dyn FnMut(Progress<'_>),
     ) -> Vec<Result<Vec<Summary>, ResolveError>> {
-        let lookups = self.registry.query_many(names, progress);
+        // A directory is read, not updated: nothing to tell about.
+        let mut silent = |_: Progress<'_>| {};
+        let progress: &mut dyn FnMut(Progress<'_>) = match self.registry.get().options().local {
+            Some(_) => &mut silent,
+            None => progress,
+        };
+        let lookups = self.registry.get().query_many(names, progress);
         lookups
             .into_iter()
             .zip(names)
@@ -168,12 +209,12 @@ impl Source for RegistrySource<'_> {
         // registry's configuration.
         let mut dirs: Vec<Option<Result<PathBuf, ResolveError>>> = crates
             .iter()
-            .map(|krate| self.registry.source_dir(krate).map(Ok))
+            .map(|krate| self.registry.get().source_dir(krate).map(Ok))
             .collect();
         let missing: Vec<usize> = (0..crates.len()).filter(|&i| dirs[i].is_none()).collect();
         if !missing.is_empty() {
             let wanted: Vec<CrateRef> = missing.iter().map(|&i| crates[i].clone()).collect();
-            let results = self.registry.download_many(&wanted, progress);
+            let results = self.registry.get().download_many(&wanted, progress);
             for (i, result) in missing.into_iter().zip(results) {
                 dirs[i] = Some(result.map_err(ResolveError::from));
             }
@@ -199,6 +240,9 @@ pub struct Sources<'a> {
     git: Option<GitSources<'a>>,
     /// The `[patch]` tables of the cargo configuration.
     config_patches: Vec<manifest::PatchTable>,
+    /// How registries are reached, and the ones the configuration names:
+    /// what the providers of other registries are made from.
+    registries: Option<registry::Options>,
 }
 
 impl<'a> Sources<'a> {
@@ -209,6 +253,7 @@ impl<'a> Sources<'a> {
             locals: HashMap::new(),
             git: None,
             config_patches: Vec::new(),
+            registries: None,
         }
     }
 
@@ -217,8 +262,16 @@ impl<'a> Sources<'a> {
     /// registry is.
     pub fn with_registry(registry: &'a Registry) -> Sources<'a> {
         let mut sources = Sources::new();
-        sources.add(Box::new(RegistrySource::new(registry)));
+        match &registry.options().replacement {
+            // crates.io is a directory of unpacked packages.
+            Some(dir) => sources.add(Box::new(DirectorySource::new(
+                dir.clone(),
+                SourceId::crates_io(),
+            ))),
+            None => sources.add(Box::new(RegistrySource::new(registry))),
+        }
         sources.config_patches = registry.options().patches.clone();
+        sources.registries = Some(registry.options().clone());
         let options = git::Options {
             offline: registry.options().offline,
             quiet: false,
@@ -251,14 +304,56 @@ impl<'a> Sources<'a> {
     }
 
     /// The URL of the source a `[patch.<key>]` table names: `crates-io`,
-    /// or a URL (of a registry index or a git repository), written as
-    /// dependencies on it have it.
+    /// the name of a registry of the configuration, or a URL (of a
+    /// registry index or a git repository), written as dependencies on it
+    /// have it.
     pub(super) fn source_url(&self, key: &str) -> Option<String> {
         if key == "crates-io" {
             return Some(SourceId::CRATES_IO.to_string());
         }
-        key.contains("://")
-            .then(|| super::git_source::lock_url(key))
+        if let Some(url) = key.strip_prefix("sparse+") {
+            return Some(url.to_string());
+        }
+        if key.contains("://") {
+            return Some(super::git_source::lock_url(key));
+        }
+        self.registry_id(key).ok().map(|id| id.url)
+    }
+
+    /// The source of the registry the configuration calls `name`.
+    fn registry_id(&self, name: &str) -> Result<SourceId, ResolveError> {
+        let index = self
+            .registries
+            .as_ref()
+            .and_then(|options| options.registry_index(name))
+            .ok_or_else(|| {
+                ResolveError::Graph(format!(
+                    "registry index was not found in any configuration: `{name}`"
+                ))
+            })?;
+        match super::summary::index_location(&index) {
+            (Location::Remote(id), None) => Ok(id),
+            (_, what) => Err(ResolveError::Unsupported(format!(
+                "registry `{name}`: {} are not supported yet",
+                what.unwrap_or_default()
+            ))),
+        }
+    }
+
+    /// Where a dependency really is: `location` itself, or the registry
+    /// of the configuration it names.
+    pub(super) fn settle(
+        &self,
+        location: Location,
+        unsupported: Option<String>,
+    ) -> Result<(Location, Option<String>), ResolveError> {
+        match &location {
+            Location::Remote(id) if id.url.starts_with(NAMED_REGISTRY) => {
+                let name = &id.url[NAMED_REGISTRY.len()..];
+                Ok((Location::Remote(self.registry_id(name)?), None))
+            }
+            _ => Ok((location, unsupported)),
+        }
     }
 
     /// Tells the git source `id` names to use the commit `id` is locked
@@ -283,6 +378,15 @@ impl<'a> Sources<'a> {
         if let Some(index) = self.remotes.iter().position(|s| same_source(s.id(), id)) {
             return Some(&mut *self.remotes[index]);
         }
+        if id.kind == SourceKind::SparseRegistry
+            && let Some(options) = &self.registries
+        {
+            // Another registry: its client is made when it is first met.
+            let registry = Registry::with_options(options.for_index(&id.url));
+            self.remotes
+                .push(Box::new(RegistrySource::other(registry, id.clone())));
+            return self.remotes.last_mut().map(|source| &mut **source);
+        }
         match &mut self.git {
             Some(git) if id.is_git() => Some(git.source(id)),
             _ => None,
@@ -295,7 +399,7 @@ impl<'a> Sources<'a> {
         &mut self,
         package: &manifest::Package,
     ) -> Result<Arc<Summary>, ResolveError> {
-        let local = make_local(package.clone())?;
+        let local = self.make_local(package.clone())?;
         let summary = local.summary.clone();
         self.locals.insert(package.dir.clone(), Ok(local));
         Ok(summary)
@@ -317,7 +421,7 @@ impl<'a> Sources<'a> {
                     .find(|u| !u.key.contains("dev-dependencies"))
                 {
                     Some(unsupported) => Err(ResolveError::Unsupported(unsupported.to_string())),
-                    None => make_local(package),
+                    None => self.make_local(package),
                 }
             });
         self.locals.insert(dir.to_path_buf(), loaded.clone());
@@ -436,18 +540,31 @@ impl<'a> Sources<'a> {
     }
 }
 
+impl Sources<'_> {
+    fn make_local(&self, package: manifest::Package) -> Result<Local, ResolveError> {
+        let mut summary = Summary::from_manifest(&package).map_err(ResolveError::Graph)?;
+        for dep in &mut summary.deps {
+            // A registry nothing knows only matters if the dependency is
+            // used.
+            match self.settle(dep.location.clone(), dep.unsupported.take()) {
+                Ok((location, unsupported)) => {
+                    dep.location = location;
+                    dep.unsupported = unsupported;
+                }
+                Err(error) => dep.unsupported = Some(format!("{DEP_ERROR}{error}")),
+            }
+        }
+        Ok(Local {
+            manifest: Arc::new(package),
+            summary: Arc::new(summary),
+        })
+    }
+}
+
 impl Default for Sources<'_> {
     fn default() -> Self {
         Sources::new()
     }
-}
-
-fn make_local(package: manifest::Package) -> Result<Local, ResolveError> {
-    let summary = Summary::from_manifest(&package).map_err(ResolveError::Graph)?;
-    Ok(Local {
-        manifest: Arc::new(package),
-        summary: Arc::new(summary),
-    })
 }
 
 /// The error for a package of a source nothing provides.
@@ -461,7 +578,8 @@ fn no_provider(id: &SourceId, name: &str) -> ResolveError {
         ));
     }
     ResolveError::Unsupported(format!(
-        "package `{name}` comes from {}: registries other than crates.io are not supported yet",
+        "package `{name}` comes from {}: this resolution was not given that registry, and \
+         registries with a git index are not supported yet",
         id.url
     ))
 }

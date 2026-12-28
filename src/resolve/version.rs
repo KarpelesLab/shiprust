@@ -964,6 +964,13 @@ impl<'p, 's, 'a> Search<'p, 's, 'a> {
                 continue;
             }
             if let Some(what) = &dep.unsupported {
+                if let Some(error) = what.strip_prefix(super::summary::DEP_ERROR) {
+                    return Err(BuildError::Fatal(ResolveError::Graph(format!(
+                        "dependency `{}` of package `{}`: {error}",
+                        dep.name,
+                        summary.describe()
+                    ))));
+                }
                 return Err(BuildError::Fatal(ResolveError::Unsupported(format!(
                     "dependency `{}` of package `{}`: {what} are not supported yet",
                     dep.name,

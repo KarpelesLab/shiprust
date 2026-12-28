@@ -80,6 +80,7 @@
 //! Registries other than crates.io and `[replace]`: each is a
 //! [`ResolveError::Unsupported`] naming the dependency or the manifest key.
 
+mod dir_source;
 mod error;
 mod features;
 mod git_source;
@@ -154,11 +155,22 @@ impl RustVersionPolicy {
 }
 
 /// The source a dependency declared with `source` is looked for in, as
-/// lock files name it; none for a path.
-pub fn dependency_source(source: &manifest::DepSource) -> Option<lock::SourceId> {
-    match summary::dep_location(source).0 {
-        Location::Remote(id) => Some(id),
-        Location::Path(_) => None,
+/// lock files name it; none for a path, or for a registry `registries`
+/// (the configuration) does not know.
+pub fn dependency_source(
+    source: &manifest::DepSource,
+    registries: &crate::registry::Options,
+) -> Option<lock::SourceId> {
+    let id = match summary::dep_location(source).0 {
+        Location::Remote(id) => id,
+        Location::Path(_) => return None,
+    };
+    match id.url.strip_prefix(summary::NAMED_REGISTRY) {
+        Some(name) => match summary::index_location(&registries.registry_index(name)?).0 {
+            Location::Remote(id) => Some(id),
+            Location::Path(_) => None,
+        },
+        None => Some(id),
     }
 }
 
