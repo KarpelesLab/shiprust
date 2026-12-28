@@ -327,15 +327,26 @@ impl Resolve {
                     .collect();
                 format!("{plain} ({place}#{commit})")
             }
-            Some(source) if source.url != lock::SourceId::CRATES_IO => {
-                let label = match self.registry_labels.get(source) {
-                    Some(label) => label.clone(),
-                    None => source::registry_label(None, source),
-                };
-                format!("{plain} (registry `{label}`)")
-            }
-            _ => plain,
+            Some(_) => match self.registry_name(id) {
+                Some(label) => format!("{plain} (registry `{label}`)"),
+                None => plain,
+            },
+            None => plain,
         }
+    }
+
+    /// The registry of the package `id` as cargo's status lines name it
+    /// (the name the configuration gives it, else its index), when it is
+    /// from a registry other than crates.io.
+    pub fn registry_name(&self, id: &PackageId) -> Option<String> {
+        let source = id.source.as_ref()?;
+        if source.is_git() || source.url == lock::SourceId::CRATES_IO {
+            return None;
+        }
+        Some(match self.registry_labels.get(source) {
+            Some(label) => label.clone(),
+            None => source::registry_label(None, source),
+        })
     }
 
     /// Every package, sorted by name, version and source.

@@ -834,6 +834,7 @@ pub fn build_captured(
                     id,
                     manifest,
                     kind,
+                    registry: resolved.registry_name(&active.id),
                     target: None,
                     host: None,
                 });

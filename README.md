@@ -224,8 +224,6 @@ Besides what the top of this page lists, in small things:
 - A git repository that cannot be fetched is reported in cargo's words, but
   the last line, the cause, is `ship`'s own. `net.git-fetch-with-cli` is
   not used.
-- `Compiling` lines do not name the registry of a package that is not from
-  crates.io. The `Updating`, `Downloaded` and `Locking` lines do.
 - The caches are `ship`'s own (see [Caches](#caches)).
 
 ## Configuration

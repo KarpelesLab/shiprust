@@ -1259,7 +1259,8 @@ impl Plan {
 /// A package as status lines show it: with its directory when it is
 /// local, and with its repository and the start of its commit
 /// (`foo v1.0.0 (https://host/repo?tag=v1#01234567)`) when it comes from
-/// git, as cargo has them.
+/// git, with the name of its registry (``foo v1.0.0 (registry `alt`)``)
+/// when that is not crates.io, as cargo has them.
 pub(super) fn package_label(package: &PackageInput) -> String {
     if package.kind.is_local() {
         return format!("{} ({})", package.id, package.manifest.dir.display());
@@ -1270,6 +1271,9 @@ pub(super) fn package_label(package: &PackageInput) -> String {
             let short: String = commit.chars().take(8).collect();
             format!("{} ({place}#{short})", package.id)
         }
-        None => package.id.to_string(),
+        None => match &package.registry {
+            Some(registry) => format!("{} (registry `{registry}`)", package.id),
+            None => package.id.to_string(),
+        },
     }
 }

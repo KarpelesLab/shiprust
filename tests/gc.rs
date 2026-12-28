@@ -316,12 +316,15 @@ fn cache_gc_then_offline_builds() {
         cmd
     };
     let said = common::ok(&mut ship(&["build"], false));
-    assert!(
-        said.stderr
-            .contains("Downloaded dep v0.1.0 (registry `loop`)"),
-        "{}",
-        said.stderr
-    );
+    // Cargo's lines for a registry that is not crates.io, the one of the
+    // compiler included.
+    for line in [
+        "    Updating `loop` index\n",
+        "  Downloaded dep v0.1.0 (registry `loop`)\n",
+        "   Compiling dep v0.1.0 (registry `loop`)\n",
+    ] {
+        assert!(said.stderr.contains(line), "{line:?}\n{}", said.stderr);
+    }
 
     let cache = sandbox.path("cargo-home/ship");
     let named = |name: &str| -> Vec<PathBuf> {

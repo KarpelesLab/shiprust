@@ -66,6 +66,7 @@ impl Scratch {
         PackageInput {
             id: self.id(dir),
             kind: PackageKind::Member,
+            registry: None,
             target: Some(Activation {
                 features: features.iter().map(|f| f.to_string()).collect(),
                 deps: deps

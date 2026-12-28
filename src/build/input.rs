@@ -116,6 +116,9 @@ pub struct PackageInput {
     pub manifest: Package,
     /// Where it comes from.
     pub kind: PackageKind,
+    /// The registry it is from as status lines name it (``Compiling foo
+    /// v1.0.0 (registry `name`)``), when that is not crates.io.
+    pub registry: Option<String>,
     /// The package as built for the target platform (the one of `--target`,
     /// or the host without it). `None` when it is only ever needed on the
     /// host.
