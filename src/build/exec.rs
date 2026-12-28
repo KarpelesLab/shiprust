@@ -1,0 +1,924 @@
+//! Running a plan: which units are up to date, building the others
+//! through the scheduler, and putting the results where they are expected.
+
+use super::fingerprint::{self, Dirty, Record, SystemProbe};
+use super::input::{PackageId, Request, Verbosity};
+use super::invoke::{Invocation, Invoker};
+use super::report::{Event, Reporter};
+use super::script::BuildOutput;
+use super::unit::{Compiler, DepRole, Plan, UnitMode, package_label};
+use super::{Error, Result};
+use crate::manifest::{DebugInfo, ProfileQuery, TargetKind};
+use crate::rustc::cache::Cache;
+use crate::rustc::depinfo::DepInfo;
+use crate::rustc::diag::{self, Dedupe, LineSplitter, UnitOutput, unit_name};
+use crate::rustc::target::{FileKind, TargetInfo};
+use crate::rustc::version::Version;
+use crate::sched::{self, Graph, JobCtx, JobId, JobResult, Jobserver, Scheduler, Weight};
+use std::collections::HashSet;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// The file in the target directory that one build at a time holds.
+const LOCK_FILE: &str = ".ship-build-lock";
+/// Where the compiler's answers about itself are kept between builds.
+const RUSTC_INFO_FILE: &str = ".ship-rustc-info.json";
+/// What marks a directory as a cache for backup tools, as cargo writes it.
+const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by ship.\n\
+# For information about cache directory tags see https://bford.info/cachedir/\n";
+
+/// How a build ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Everything asked for is built.
+    Success,
+    /// At least one unit failed.
+    Failed,
+    /// The build was interrupted.
+    Interrupted,
+}
+
+/// What a requested target came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    /// The package.
+    pub package: PackageId,
+    /// The target's name.
+    pub target: String,
+    /// The target's kind.
+    pub kind: TargetKind,
+    /// Whether it was built as a test: [`Artifact::executable`] is then
+    /// the test executable to run, in the package's directory.
+    pub test: bool,
+    /// Its files: the libraries or the executable, where a user finds them
+    /// (the profile directory for what is copied there, the unit's own
+    /// directory for tests); the metadata file for a check.
+    pub files: Vec<PathBuf>,
+    /// The executable, for a binary, an example or a test.
+    pub executable: Option<PathBuf>,
+    /// The package's directory, which is where its tests are run from.
+    pub package_dir: PathBuf,
+    /// Whether the unit was up to date.
+    pub fresh: bool,
+}
+
+/// The result of a build.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    /// How it ended.
+    pub status: Status,
+    /// The status for the process to exit with: 0, 101 for a failure as
+    /// cargo has it, 128 plus the signal's number when interrupted.
+    pub exit_code: i32,
+    /// One entry per requested target that was not skipped, in the order
+    /// of the plan. Only meaningful after a success.
+    pub artifacts: Vec<Artifact>,
+    /// The units that were built, as `<package> <unit>`: `app lib`,
+    /// `app bin "app"`, `app build script`, `app build script run`.
+    pub rebuilt: Vec<String>,
+    /// The number of units of the build.
+    pub units: usize,
+    /// How many of them were up to date.
+    pub fresh: usize,
+    /// The warnings of the compiler, shown or replayed.
+    pub warnings: usize,
+    /// How long it took.
+    pub elapsed: Duration,
+}
+
+/// Asks the compiler who it is and what the platforms of `req` look like,
+/// through the cache kept in the target directory.
+pub fn query_compiler(req: &Request) -> Result<Compiler> {
+    fs::create_dir_all(&req.target_dir).map_err(|e| {
+        Error::new(format!(
+            "cannot create the target directory `{}`: {e}",
+            req.target_dir.display()
+        ))
+    })?;
+    let rustc = &req.toolchain.rustc;
+    let mut cache = Cache::load(&req.target_dir.join(RUSTC_INFO_FILE), rustc, &[]);
+    let version = Version::query(rustc, &mut cache).map_err(Error::new)?;
+    let host_flags: &[String] = if req.target.is_some() {
+        &[]
+    } else {
+        &req.rustflags
+    };
+    let host = TargetInfo::query(rustc, &version.host, None, host_flags, &mut cache)
+        .map_err(Error::new)?;
+    let target = match &req.target {
+        Some(triple) => TargetInfo::query(
+            rustc,
+            &version.host,
+            Some(triple),
+            &req.rustflags,
+            &mut cache,
+        )
+        .map_err(Error::new)?,
+        None => host.clone(),
+    };
+    let _ = cache.save();
+    Ok(Compiler {
+        version,
+        host,
+        target,
+    })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What the jobs of a build share.
+struct State<'a> {
+    req: &'a Request,
+    plan: &'a Plan,
+    compiler: &'a Compiler,
+    invoker: Invoker<'a>,
+    /// What each build script run said, once it is known.
+    outputs: Mutex<Vec<Option<Arc<BuildOutput>>>>,
+    /// The stamp of each unit, once it is fresh or built.
+    stamps: Mutex<Vec<Option<String>>>,
+    dedupe: Mutex<Dedupe>,
+    warnings: AtomicUsize,
+    events: Sender<Event>,
+}
+
+impl State<'_> {
+    fn script_output(&self, unit: usize) -> Option<Arc<BuildOutput>> {
+        lock(&self.outputs)[unit].clone()
+    }
+
+    fn invocation(&self, unit: usize) -> Result<Invocation> {
+        let outputs = |run: usize| self.script_output(run);
+        if self.plan.units[unit].mode == UnitMode::RunBuildScript {
+            self.invoker.run_script(unit, &outputs)
+        } else {
+            self.invoker.compile(unit, &outputs)
+        }
+    }
+
+    /// `<package> <unit>`, as [`Outcome::rebuilt`] has it.
+    fn label(&self, unit: usize) -> String {
+        let of = &self.plan.units[unit];
+        let run = if of.mode == UnitMode::RunBuildScript {
+            " run"
+        } else {
+            ""
+        };
+        format!(
+            "{} {}{run}",
+            self.req.packages[of.pkg].id.name,
+            self.plan.describe(self.req, unit)
+        )
+    }
+
+    /// The unit as the compiler's summaries name it: `` `foo` (lib) ``.
+    fn summary_name(&self, unit: usize) -> String {
+        let of = &self.plan.units[unit];
+        unit_name(
+            &self.req.packages[of.pkg].id.name,
+            &self.plan.describe(self.req, unit),
+        )
+    }
+
+    fn fingerprint_dir(&self, unit: usize) -> PathBuf {
+        self.plan.units[unit].dir.join("fingerprint")
+    }
+
+    fn record_file(&self, unit: usize) -> PathBuf {
+        self.fingerprint_dir(unit).join("record.json")
+    }
+
+    fn run_dir(&self, unit: usize) -> PathBuf {
+        self.plan.units[unit].dir.join("run")
+    }
+
+    /// The stamps of the units `unit` depends on, with a name for each.
+    fn dep_stamps(&self, unit: usize) -> Vec<(String, String)> {
+        let of = &self.plan.units[unit];
+        let stamps = lock(&self.stamps);
+        of.deps
+            .iter()
+            .map(|dep| {
+                let dep_unit = &self.plan.units[dep.unit];
+                let name = if dep_unit.pkg == of.pkg {
+                    self.plan.describe(self.req, dep.unit)
+                } else {
+                    self.req.packages[dep_unit.pkg].id.name.clone()
+                };
+                (name, stamps[dep.unit].clone().unwrap_or_default())
+            })
+            .collect()
+    }
+
+    fn is_local(&self, unit: usize) -> bool {
+        self.req.packages[self.plan.units[unit].pkg].kind.is_local()
+    }
+
+    fn send(&self, ctx: Option<&JobCtx<'_>>, event: Event) {
+        let _ = self.events.send(event);
+        // Wakes the thread that reports.
+        if let Some(ctx) = ctx {
+            ctx.message(String::new());
+        }
+    }
+
+    /// Whether a unit is up to date, all of its dependencies being so;
+    /// when it is, takes note of its stamp and of what its build script
+    /// said.
+    fn check_fresh(&self, unit: usize) -> std::result::Result<(), Dirty> {
+        let of = &self.plan.units[unit];
+        let record = Record::load(&self.record_file(unit))?;
+        let invocation = self.invocation(unit).map_err(|_| Dirty::Invocation)?;
+        let hash = fingerprint::invocation_hash(&invocation, &self.compiler.version.verbose);
+        let package = &self.req.packages[of.pkg];
+        let probe = SystemProbe {
+            package_dir: &package.manifest.dir,
+        };
+        let deps = self.dep_stamps(unit);
+        if let Some(dirty) = record.check(&hash, &deps, package.kind.is_local(), &probe) {
+            return Err(dirty);
+        }
+        if of.mode == UnitMode::RunBuildScript {
+            let out_dir = self.invoker.out_dir(unit);
+            if fingerprint::listing_hash(&out_dir) != record.out_dir {
+                return Err(Dirty::MissingOutput(out_dir));
+            }
+            let stdout = self.run_dir(unit).join("stdout");
+            let text =
+                fs::read_to_string(&stdout).map_err(|_| Dirty::MissingOutput(stdout.clone()))?;
+            let output =
+                BuildOutput::parse(&text, &package.id.to_string()).map_err(Dirty::BadOutput)?;
+            lock(&self.outputs)[unit] = Some(Arc::new(output));
+        } else {
+            let outputs = self.invoker.outputs(unit).map_err(|_| Dirty::Invocation)?;
+            let mut files: Vec<PathBuf> = outputs
+                .into_iter()
+                .filter(|f| f.required)
+                .map(|f| f.path)
+                .collect();
+            files.push(self.invoker.dep_info(unit));
+            if let Some(missing) = files.into_iter().find(|file| !file.exists()) {
+                return Err(Dirty::MissingOutput(missing));
+            }
+        }
+        lock(&self.stamps)[unit] = Some(record.stamp);
+        Ok(())
+    }
+
+    /// Shows again what a fresh unit said when it was built.
+    fn replay(&self, unit: usize) {
+        if !self.is_local(unit) {
+            return;
+        }
+        let of = &self.plan.units[unit];
+        if of.mode == UnitMode::RunBuildScript {
+            if let Some(output) = self.script_output(unit) {
+                self.script_warnings(unit, &output, None);
+            }
+            return;
+        }
+        let Ok(recorded) = fs::read_to_string(self.fingerprint_dir(unit).join("output")) else {
+            return;
+        };
+        let output = UnitOutput::replay(
+            &recorded,
+            &mut lock(&self.dedupe),
+            self.req.color,
+            |event| {
+                if let diag::Event::Print(text) = event {
+                    self.send(None, Event::Diagnostic { text });
+                }
+            },
+        );
+        self.unit_warnings(unit, &output, None);
+    }
+
+    fn unit_warnings(&self, unit: usize, output: &UnitOutput, ctx: Option<&JobCtx<'_>>) {
+        self.warnings.fetch_add(output.warnings, Ordering::Relaxed);
+        if let Some(text) = output.warning_summary(&self.summary_name(unit)) {
+            self.send(ctx, Event::Warning { text });
+        }
+    }
+
+    fn script_warnings(&self, unit: usize, output: &BuildOutput, ctx: Option<&JobCtx<'_>>) {
+        let id = &self.req.packages[self.plan.units[unit].pkg].id;
+        for warning in &output.warnings {
+            let text = format!("{}@{}: {warning}", id.name, id.version);
+            self.send(ctx, Event::Warning { text });
+        }
+    }
+
+    /// Makes the unit's directories, forgets its last build and writes the
+    /// stamp file that dates this one. Returns the stamp's time.
+    fn prepare(&self, unit: usize) -> std::result::Result<u128, String> {
+        let fingerprint = self.fingerprint_dir(unit);
+        let _ = fs::remove_file(self.record_file(unit));
+        let make = |dir: &Path| {
+            fs::create_dir_all(dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))
+        };
+        make(&self.invoker.out_dir(unit))?;
+        make(&fingerprint)?;
+        let stamp = fingerprint.join("invoked.timestamp");
+        fs::write(&stamp, "This file has an mtime of when this was started.")
+            .map_err(|e| format!("cannot write `{}`: {e}", stamp.display()))?;
+        Ok(fingerprint::mtime_of(&stamp))
+    }
+
+    fn announce(&self, ctx: &JobCtx<'_>, invocation: &Invocation) {
+        if self.req.verbosity >= Verbosity::Verbose {
+            let command = invocation.display(self.req.verbosity >= Verbosity::VeryVerbose);
+            self.send(Some(ctx), Event::Running { command });
+        }
+    }
+
+    fn finish(&self, unit: usize, mut record: Record) -> JobResult {
+        record.stamp = fingerprint::new_stamp(&self.plan.units[unit].hash);
+        record.deps = self.dep_stamps(unit);
+        let file = self.record_file(unit);
+        record
+            .store(&file)
+            .map_err(|e| format!("cannot write `{}`: {e}", file.display()))?;
+        lock(&self.stamps)[unit] = Some(record.stamp);
+        Ok(())
+    }
+
+    fn compile(&self, unit: usize, ctx: &JobCtx<'_>) -> JobResult {
+        let invocation = self.invocation(unit).map_err(|e| e.to_string())?;
+        let built_at = self.prepare(unit)?;
+        self.announce(ctx, &invocation);
+
+        let mut cmd = invocation.command();
+        cmd.stdin(Stdio::null()).stderr(Stdio::piped());
+        if let Some(jobserver) = ctx.jobserver() {
+            jobserver.configure(&mut cmd);
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "could not execute process `{}` (never executed)\n\nCaused by:\n  {e}",
+                invocation.display(false)
+            )
+        })?;
+        let watch = ctx.watch(&child);
+        let mut output = UnitOutput::new();
+        let mut lines = LineSplitter::new();
+        let mut on_line = |line: &str| {
+            let event = output.line(line, &mut lock(&self.dedupe), self.req.color);
+            // `diag::Event::Artifact` is where pipelining would start the
+            // dependents of a library whose metadata is written: see the
+            // module documentation.
+            if let diag::Event::Print(text) = event {
+                self.send(Some(ctx), Event::Diagnostic { text });
+            }
+        };
+        if let Some(mut stderr) = child.stderr.take() {
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => lines.push(&buf[..n], &mut on_line),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            lines.finish(&mut on_line);
+        }
+        let status = child.wait();
+        drop(watch);
+        let status = status.map_err(|e| format!("cannot wait for the compiler: {e}"))?;
+        let _ = fs::write(self.fingerprint_dir(unit).join("output"), output.recorded());
+        if self.is_local(unit) || !status.success() {
+            self.unit_warnings(unit, &output, Some(ctx));
+        }
+        if !status.success() {
+            if ctx.is_cancelled() {
+                return Err(String::new());
+            }
+            let mut message = output.error_summary(&self.summary_name(unit));
+            if output.errors == 0 {
+                // Not a compile error: say how the compiler ended.
+                message.push_str(&format!(
+                    "\n\nCaused by:\n  process didn't exit successfully: `{}` ({status})",
+                    invocation.display(false)
+                ));
+            }
+            return Err(message);
+        }
+
+        for file in self.invoker.outputs(unit).map_err(|e| e.to_string())? {
+            if file.required && !file.path.exists() {
+                return Err(format!(
+                    "the compiler did not write `{}` for {}",
+                    file.path.display(),
+                    self.summary_name(unit)
+                ));
+            }
+        }
+        let mut record = Record {
+            invocation: fingerprint::invocation_hash(&invocation, &self.compiler.version.verbose),
+            ..Record::default()
+        };
+        let dep_info = self.invoker.dep_info(unit);
+        let info = DepInfo::read(&dep_info)
+            .map_err(|e| format!("cannot read `{}`: {e}", dep_info.display()))?;
+        for (name, value) in info.env {
+            // What the build sets is part of the invocation already.
+            if invocation.env_value(&name).is_none() {
+                record.env.push((name, value));
+            }
+        }
+        if self.is_local(unit) {
+            for file in info.files {
+                let path = invocation.cwd.join(file);
+                let state = fingerprint::path_state(&path, Some(built_at));
+                record.files.push((path, state));
+            }
+        }
+        self.finish(unit, record)
+    }
+
+    fn run_script(&self, unit: usize, ctx: &JobCtx<'_>) -> JobResult {
+        let of = &self.plan.units[unit];
+        let package = &self.req.packages[of.pkg];
+        let invocation = self.invocation(unit).map_err(|e| e.to_string())?;
+        let built_at = self.prepare(unit)?;
+        let run_dir = self.run_dir(unit);
+        fs::create_dir_all(&run_dir)
+            .map_err(|e| format!("cannot create `{}`: {e}", run_dir.display()))?;
+        self.announce(ctx, &invocation);
+
+        let mut cmd = invocation.command();
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(jobserver) = ctx.jobserver() {
+            jobserver.configure(&mut cmd);
+        }
+        let label = package_label(package);
+        let failed = |why: String| format!("failed to run custom build command for `{label}`\n\nCaused by:\n  {why}");
+        let mut child = cmd.spawn().map_err(|e| {
+            failed(format!(
+                "could not execute process `{}` (never executed)\n  {e}",
+                invocation.program.display()
+            ))
+        })?;
+        let watch = ctx.watch(&child);
+        let forward = self.req.verbosity >= Verbosity::VeryVerbose;
+        let tag = format!("{} {}", package.id.name, package.id.version);
+        // Both pipes are read at once: a script that fills one while the
+        // other is waited on would never end.
+        let collect = |mut pipe: Box<dyn Read + Send>| -> String {
+            let mut text = String::new();
+            let mut lines = LineSplitter::new();
+            let mut on_line = |line: &str| {
+                text.push_str(line);
+                text.push('\n');
+                if forward {
+                    self.send(
+                        Some(ctx),
+                        Event::ScriptOutput {
+                            package: tag.clone(),
+                            line: line.to_string(),
+                        },
+                    );
+                }
+            };
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => lines.push(&buf[..n], &mut on_line),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            lines.finish(&mut on_line);
+            text
+        };
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let (stdout, stderr) = std::thread::scope(|scope| {
+            let errors = scope.spawn(|| match stderr_pipe {
+                Some(pipe) => collect(Box::new(pipe)),
+                None => String::new(),
+            });
+            let out = match stdout_pipe {
+                Some(pipe) => collect(Box::new(pipe)),
+                None => String::new(),
+            };
+            (out, errors.join().unwrap_or_default())
+        });
+        let status = child.wait();
+        drop(watch);
+        let status = status.map_err(|e| failed(format!("cannot wait for the script: {e}")))?;
+        let _ = fs::write(run_dir.join("stdout"), &stdout);
+        let _ = fs::write(run_dir.join("stderr"), &stderr);
+        let indent = |text: &str| -> String {
+            text.lines().map(|line| format!("  {line}\n")).collect()
+        };
+        let streams = format!(
+            "  --- stdout\n{}\n  --- stderr\n{}",
+            indent(&stdout),
+            indent(&stderr)
+        );
+        if !status.success() {
+            if ctx.is_cancelled() {
+                return Err(String::new());
+            }
+            return Err(failed(format!(
+                "process didn't exit successfully: `{}` ({status})\n{}",
+                invocation.program.display(),
+                streams.trim_end()
+            )));
+        }
+        let output = BuildOutput::parse(&stdout, &package.id.to_string())?;
+        if package.kind.is_local() {
+            self.script_warnings(unit, &output, Some(ctx));
+        }
+        if !output.errors.is_empty() {
+            let errors: Vec<String> = output
+                .errors
+                .iter()
+                .map(|e| format!("{}@{}: {e}", package.id.name, package.id.version))
+                .collect();
+            return Err(failed(format!(
+                "the build script reported errors:\n  {}\n{}",
+                errors.join("\n  "),
+                streams.trim_end()
+            )));
+        }
+
+        let mut record = Record {
+            invocation: fingerprint::invocation_hash(&invocation, &self.compiler.version.verbose),
+            out_dir: fingerprint::listing_hash(&self.invoker.out_dir(unit)),
+            ..Record::default()
+        };
+        for path in &output.rerun_if_changed {
+            let path = package.manifest.dir.join(path);
+            let state = fingerprint::path_state(&path, Some(built_at));
+            record.files.push((path, state));
+        }
+        for name in &output.rerun_if_env_changed {
+            let value = std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+            record.env.push((name.clone(), value));
+        }
+        if !output.declares_rerun() && package.kind.is_local() {
+            record.package = Some(fingerprint::package_state(
+                &package.manifest.dir,
+                Some(built_at),
+            ));
+        }
+        lock(&self.outputs)[unit] = Some(Arc::new(output));
+        self.finish(unit, record)
+    }
+
+    /// Puts the files of a unit in the profile directory under their plain
+    /// names.
+    fn uplift(&self, unit: usize) -> JobResult {
+        let dir = self.invoker.uplift_dir(unit);
+        fs::create_dir_all(&dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+        for file in self.invoker.outputs(unit).map_err(|e| e.to_string())? {
+            let Some(name) = &file.uplift else {
+                continue;
+            };
+            match fs::metadata(&file.path) {
+                // Debug information on Apple platforms is a directory: it
+                // stays with the unit.
+                Ok(meta) if meta.is_dir() => continue,
+                Ok(_) => {}
+                Err(_) if !file.required => continue,
+                Err(e) => return Err(format!("cannot find `{}`: {e}", file.path.display())),
+            }
+            link_or_copy(&file.path, &dir.join(name))?;
+        }
+        Ok(())
+    }
+
+    /// The files of a requested unit, where a user finds them.
+    fn artifact(&self, unit: usize, fresh: bool) -> Result<Artifact> {
+        let of = &self.plan.units[unit];
+        let package = &self.req.packages[of.pkg];
+        let target = &package.manifest.targets[of.target];
+        let dir = self.invoker.uplift_dir(unit);
+        let place = |path: PathBuf, uplift: Option<String>| match uplift {
+            Some(name) if of.uplift => dir.join(name),
+            _ => path,
+        };
+        let outputs = self.invoker.outputs(unit)?;
+        let executable = self.invoker.executable(unit)?.and_then(|exe| {
+            let file = outputs.iter().find(|f| f.path == exe)?;
+            Some(place(file.path.clone(), file.uplift.clone()))
+        });
+        let files = outputs
+            .into_iter()
+            .filter(|f| f.kind == FileKind::Primary || of.mode.is_check())
+            .map(|f| place(f.path, f.uplift))
+            .collect();
+        Ok(Artifact {
+            package: package.id.clone(),
+            target: target.name.clone(),
+            kind: target.kind,
+            test: of.mode.is_test(),
+            files,
+            executable,
+            package_dir: package.manifest.dir.clone(),
+            fresh,
+        })
+    }
+}
+
+/// Makes `to` the same file as `from`: a hard link where the file system
+/// allows, a copy otherwise. Nothing is done when `to` already is.
+fn link_or_copy(from: &Path, to: &Path) -> JobResult {
+    let describe = |what: &str, e: std::io::Error| {
+        format!(
+            "cannot {what} `{}` to `{}`: {e}",
+            from.display(),
+            to.display()
+        )
+    };
+    let source = fs::metadata(from).map_err(|e| describe("read", e))?;
+    if let Ok(existing) = fs::symlink_metadata(to) {
+        let same = existing.is_file()
+            && existing.len() == source.len()
+            && existing.modified().ok() == source.modified().ok();
+        if same {
+            return Ok(());
+        }
+        if existing.is_dir() {
+            fs::remove_dir_all(to).map_err(|e| describe("replace", e))?;
+        } else {
+            fs::remove_file(to).map_err(|e| describe("replace", e))?;
+        }
+    }
+    if fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    fs::copy(from, to).map_err(|e| describe("copy", e))?;
+    // The same time as the source says "already copied" next time.
+    if let Ok(modified) = source.modified()
+        && let Ok(file) = fs::File::options().write(true).open(to)
+    {
+        let _ = file.set_modified(modified);
+    }
+    Ok(())
+}
+
+/// Takes the lock of the target directory, telling `reporter` when it has
+/// to wait for another build.
+fn lock_target_dir(dir: &Path, reporter: &mut dyn Reporter) -> Result<fs::File> {
+    let path = dir.join(LOCK_FILE);
+    let file = fs::File::create(&path)
+        .map_err(|e| Error::new(format!("cannot create `{}`: {e}", path.display())))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            reporter.report(Event::Blocking);
+            file.lock()
+                .map_err(|e| Error::new(format!("cannot lock `{}`: {e}", path.display())))?;
+        }
+        // A file system without locks: build unlocked, as cargo does.
+        Err(fs::TryLockError::Error(_)) => {}
+    }
+    Ok(file)
+}
+
+fn drain(events: &Receiver<Event>, reporter: &mut dyn Reporter) {
+    while let Ok(event) = events.try_recv() {
+        reporter.report(event);
+    }
+}
+
+enum Job {
+    Unit(usize),
+    Uplift,
+}
+
+/// Builds what `req` asks for and reports to `reporter`.
+///
+/// `Err` is for what keeps the build from starting or from being
+/// understood: a request that does not hold together, a compiler that
+/// cannot be run, a target directory that cannot be written. A unit that
+/// fails to compile is not an `Err`: it is reported, and
+/// [`Outcome::status`] says so.
+pub fn build(req: &Request, reporter: &mut dyn Reporter) -> Result<Outcome> {
+    let start = Instant::now();
+    let compiler = query_compiler(req)?;
+    let plan = Plan::new(req, &compiler)?;
+    let tag = req.target_dir.join("CACHEDIR.TAG");
+    if !tag.exists() {
+        let _ = fs::write(&tag, CACHEDIR_TAG);
+    }
+    let _lock = lock_target_dir(&req.target_dir, reporter)?;
+    run(req, &plan, &compiler, reporter, start)
+}
+
+/// Runs a plan made for `req` and `compiler`. The target directory must be
+/// held by the caller.
+pub fn run(
+    req: &Request,
+    plan: &Plan,
+    compiler: &Compiler,
+    reporter: &mut dyn Reporter,
+    start: Instant,
+) -> Result<Outcome> {
+    let (events, received) = mpsc::channel();
+    let count = plan.units.len();
+    let state = State {
+        req,
+        plan,
+        compiler,
+        invoker: Invoker::new(req, plan, compiler),
+        outputs: Mutex::new(vec![None; count]),
+        stamps: Mutex::new(vec![None; count]),
+        dedupe: Mutex::new(Dedupe::new()),
+        warnings: AtomicUsize::new(0),
+        events,
+    };
+    let verbose = req.verbosity >= Verbosity::Verbose;
+
+    // What is up to date. A unit is only looked at when everything it
+    // depends on is fresh: its command line may depend on what a build
+    // script says, and it is built again anyway otherwise.
+    let mut dirty: Vec<Option<Dirty>> = Vec::with_capacity(count);
+    for unit in 0..count {
+        let of = &plan.units[unit];
+        let stale_dep = of.deps.iter().find(|dep| dirty[dep.unit].is_some());
+        let verdict = match stale_dep {
+            Some(dep) => {
+                let dep_unit = &plan.units[dep.unit];
+                let name = if dep_unit.pkg == of.pkg {
+                    plan.describe(req, dep.unit)
+                } else {
+                    req.packages[dep_unit.pkg].id.name.clone()
+                };
+                Some(Dirty::Dependency(name))
+            }
+            None => state.check_fresh(unit).err(),
+        };
+        if verdict.is_none() {
+            state.replay(unit);
+        }
+        dirty.push(verdict);
+    }
+    if verbose {
+        let mut seen = HashSet::new();
+        for unit in 0..count {
+            let pkg = plan.units[unit].pkg;
+            let package = plan.package_label(req, unit);
+            let all_fresh = (0..count)
+                .filter(|&other| plan.units[other].pkg == pkg)
+                .all(|other| dirty[other].is_none());
+            if all_fresh {
+                if seen.insert(pkg) {
+                    reporter.report(Event::Fresh { package });
+                }
+            } else if let Some(why) = &dirty[unit] {
+                reporter.report(Event::Dirty {
+                    package,
+                    unit: plan.describe(req, unit),
+                    reason: why.to_string(),
+                });
+            }
+        }
+    }
+    drain(&received, reporter);
+
+    // The jobs: one per unit to build, one per unit to copy into place.
+    let mut graph = Graph::new();
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut unit_job: Vec<Option<JobId>> = vec![None; count];
+    let mut uplift_job: Vec<Option<JobId>> = vec![None; count];
+    for unit in 0..count {
+        let of = &plan.units[unit];
+        if dirty[unit].is_some() {
+            let mut deps = Vec::new();
+            for dep in &of.deps {
+                deps.extend(unit_job[dep.unit]);
+                if dep.role == DepRole::Bin {
+                    deps.extend(uplift_job[dep.unit]);
+                }
+            }
+            let state = &state;
+            let job = graph.add(state.label(unit), Weight::Heavy, &deps, move |ctx| {
+                if state.plan.units[unit].mode == UnitMode::RunBuildScript {
+                    state.run_script(unit, ctx)
+                } else {
+                    state.compile(unit, ctx)
+                }
+            });
+            unit_job[unit] = Some(job);
+            jobs.push(Job::Unit(unit));
+        }
+        if of.uplift {
+            let deps: Vec<JobId> = unit_job[unit].into_iter().collect();
+            let state = &state;
+            let name = format!("{} (copy)", state.label(unit));
+            let job = graph.add(name, Weight::Light, &deps, move |_| state.uplift(unit));
+            uplift_job[unit] = Some(job);
+            jobs.push(Job::Uplift);
+        }
+    }
+
+    let mut announced: HashSet<usize> = HashSet::new();
+    let mut on_event = |event: sched::Event<'_>, progress: &sched::Progress| {
+        drain(&received, reporter);
+        match event {
+            sched::Event::Started { job, .. } => {
+                if let Job::Unit(unit) = jobs[job.index()] {
+                    let of = &plan.units[unit];
+                    if announced.insert(of.pkg) {
+                        reporter.report(Event::Compiling {
+                            package: plan.package_label(req, unit),
+                            check: of.mode.is_check(),
+                        });
+                    }
+                }
+            }
+            sched::Event::Message { .. } => {}
+            sched::Event::Finished { error, .. } => {
+                if let Some(text) = error.filter(|text| !text.is_empty()) {
+                    reporter.report(Event::Error {
+                        text: text.to_string(),
+                    });
+                }
+                reporter.report(Event::Progress {
+                    done: progress.done(),
+                    total: progress.total,
+                });
+            }
+            sched::Event::Waiting { held, hold } => {
+                let why = match hold {
+                    sched::Hold::Memory { .. } => "not enough memory",
+                    sched::Hold::Jobserver => "no job token",
+                };
+                reporter.report(Event::Waiting {
+                    held,
+                    why: why.to_string(),
+                });
+            }
+            sched::Event::Resumed => reporter.report(Event::Resumed),
+            sched::Event::Interrupted(_) => reporter.report(Event::Interrupted),
+        }
+    };
+    let jobserver = Jobserver::for_build(req.sched.jobs.max(1));
+    let report = Scheduler::new(req.sched.clone())
+        .jobserver(jobserver)
+        .run(graph, &mut on_event)
+        .map_err(|e| Error::new(e.to_string()))?;
+    drain(&received, reporter);
+
+    let status = match report.outcome {
+        sched::Outcome::Success => Status::Success,
+        sched::Outcome::Failed => Status::Failed,
+        sched::Outcome::Interrupted(_) => Status::Interrupted,
+    };
+    let mut rebuilt = Vec::new();
+    for unit in 0..count {
+        if let Some(job) = unit_job[unit]
+            && report.status[job.index()] == sched::Status::Ok
+        {
+            rebuilt.push(state.label(unit));
+        }
+    }
+    let mut artifacts = Vec::new();
+    if status == Status::Success {
+        for &root in &plan.roots {
+            artifacts.push(state.artifact(root, dirty[root].is_none())?);
+        }
+        let query = ProfileQuery {
+            package_name: "",
+            package_version: "0.0.0",
+            is_member: true,
+            for_host: false,
+            is_local: true,
+        };
+        let profile = req
+            .profiles
+            .resolve(&req.profile, &query)
+            .map_err(Error::new)?;
+        reporter.report(Event::Finished {
+            profile: req.profile.clone(),
+            optimized: profile.opt_level != "0",
+            debuginfo: profile.debug != DebugInfo::None,
+            elapsed: start.elapsed(),
+        });
+    }
+    Ok(Outcome {
+        status,
+        exit_code: report.exit_code(),
+        artifacts,
+        rebuilt,
+        units: count,
+        fresh: dirty.iter().filter(|verdict| verdict.is_none()).count(),
+        warnings: state.warnings.load(Ordering::Relaxed),
+        elapsed: start.elapsed(),
+    })
+}
