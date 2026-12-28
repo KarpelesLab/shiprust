@@ -46,6 +46,7 @@ impl Sandbox {
             .env_remove("CARGO_BUILD_TARGET_DIR")
             .env_remove("SHIP_TARGET_DIR")
             .env("CARGO_HOME", self.0.join("cargo-home"))
+            .env("SHIP_GC", "false")
             .env("SHIP_TARGET_ROOT", self.root());
         cmd
     }

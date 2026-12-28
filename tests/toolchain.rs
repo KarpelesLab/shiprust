@@ -53,6 +53,8 @@ impl Scratch {
             .env("RUSTUP_HOME", self.0.join("rustup"))
             .env("CARGO_HOME", self.0.join("cargo"))
             .env_remove("RUSTUP_TOOLCHAIN")
+            .env("SHIP_GC", "false")
+            .env("SHIP_TARGET_DIR", "false")
             .env_remove("SHIP_CARGO")
             .output()
             .unwrap();
@@ -148,6 +150,8 @@ fn ship_named_cargo_does_not_run_itself() {
         .env("RUSTUP_HOME", s.0.join("rustup"))
         .env("CARGO_HOME", s.0.join("cargo"))
         .env_remove("RUSTUP_TOOLCHAIN")
+        .env("SHIP_GC", "false")
+        .env("SHIP_TARGET_DIR", "false")
         .env_remove("SHIP_CARGO")
         .output()
         .unwrap();
