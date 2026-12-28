@@ -159,10 +159,9 @@ pub fn format_event(event: &Event) -> Option<String> {
                 ),
             )
         }
-        Event::Progress { .. }
-        | Event::Waiting { .. }
-        | Event::Resumed
-        | Event::Interrupted => return None,
+        Event::Progress { .. } | Event::Waiting { .. } | Event::Resumed | Event::Interrupted => {
+            return None;
+        }
     })
 }
 

@@ -155,7 +155,10 @@ fn workspace(tag: &str) -> Scratch {
             "[dependencies]\ndeep = { path = \"../deep\" }\n",
         ),
     );
-    s.write("util/src/lib.rs", "pub fn answer() -> u32 { deep::d() + 2 }\n");
+    s.write(
+        "util/src/lib.rs",
+        "pub fn answer() -> u32 { deep::d() + 2 }\n",
+    );
     s.write(
         "mac/Cargo.toml",
         &manifest(
@@ -173,7 +176,11 @@ fn workspace(tag: &str) -> Scratch {
     );
     s.write(
         "sys/Cargo.toml",
-        &manifest("sys", "0.4.0", "links = \"sysnative\"\nbuild = \"build.rs\"\n"),
+        &manifest(
+            "sys",
+            "0.4.0",
+            "links = \"sysnative\"\nbuild = \"build.rs\"\n",
+        ),
     );
     s.write(
         "sys/build.rs",
@@ -330,12 +337,18 @@ fn builds_runs_and_rebuilds_only_what_changed() {
     assert_eq!((outcome.units, outcome.fresh), (10, 0));
     let text = events.text();
     assert!(text.contains("   Compiling app v0.1.0 ("), "{text}");
-    assert!(text.contains("warning: sys@0.4.0: a warning from sys"), "{text}");
+    assert!(
+        text.contains("warning: sys@0.4.0: a warning from sys"),
+        "{text}"
+    );
     assert!(
         text.contains("    Finished `dev` profile [unoptimized] target(s) in "),
         "{text}"
     );
-    assert!(text.contains("     Running `rustc --crate-name app "), "{text}");
+    assert!(
+        text.contains("     Running `rustc --crate-name app "),
+        "{text}"
+    );
     let [artifact] = &outcome.artifacts[..] else {
         panic!("{:?}", outcome.artifacts);
     };
@@ -358,7 +371,10 @@ fn builds_runs_and_rebuilds_only_what_changed() {
     assert!(outcome.artifacts[0].fresh);
     let text = events.text();
     assert!(text.contains("       Fresh util v0.2.0 ("), "{text}");
-    assert!(text.contains("warning: sys@0.4.0: a warning from sys"), "{text}");
+    assert!(
+        text.contains("warning: sys@0.4.0: a warning from sys"),
+        "{text}"
+    );
     assert!(!text.contains("Compiling"), "{text}");
 
     // A source file of `util` changed: `util` and everything that links
@@ -487,7 +503,10 @@ fn tests_examples_and_bin_exe() {
             .find(|a| a.target == name && a.test == test)
             .unwrap()
     };
-    for (name, expect) in [("app", "test tests::gen ... ok"), ("it", "test runs ... ok")] {
+    for (name, expect) in [
+        ("app", "test tests::gen ... ok"),
+        ("it", "test runs ... ok"),
+    ] {
         let artifact = by_name(name, true);
         let exe = artifact.executable.as_ref().unwrap();
         // Tests stay in their unit's directory.
@@ -592,9 +611,18 @@ fn explicit_target_keeps_host_and_target_apart() {
     // `util` twice: for the build script and for the binary.
     assert_eq!(outcome.units, 5, "{}", events.text());
     let exe = outcome.artifacts[0].executable.clone().unwrap();
-    assert_eq!(exe.parent().unwrap(), s.target_dir.join(&host).join("debug"));
+    assert_eq!(
+        exe.parent().unwrap(),
+        s.target_dir.join(&host).join("debug")
+    );
     assert_eq!(output_of(&exe), "42 42 true");
-    assert!(s.target_dir.join("debug").join("build").join("util").is_dir());
+    assert!(
+        s.target_dir
+            .join("debug")
+            .join("build")
+            .join("util")
+            .is_dir()
+    );
     assert!(
         s.target_dir
             .join(&host)
@@ -612,13 +640,14 @@ fn errors_warnings_and_keep_going() {
     let s = Scratch::new("build-errors");
     s.write("Cargo.toml", WORKSPACE_TOML);
     s.write("bad/Cargo.toml", &manifest("bad", "1.0.0", ""));
-    s.write(
-        "bad/src/lib.rs",
-        "pub fn f() -> u32 {\n    \"x\"\n}\n",
-    );
+    s.write("bad/src/lib.rs", "pub fn f() -> u32 {\n    \"x\"\n}\n");
     s.write(
         "user/Cargo.toml",
-        &manifest("user", "1.0.0", "[dependencies]\nbad = { path = \"../bad\" }\n"),
+        &manifest(
+            "user",
+            "1.0.0",
+            "[dependencies]\nbad = { path = \"../bad\" }\n",
+        ),
     );
     s.write("user/src/lib.rs", "pub fn g() -> u32 { bad::f() }\n");
     s.write("good/Cargo.toml", &manifest("good", "1.0.0", ""));
@@ -645,7 +674,10 @@ fn errors_warnings_and_keep_going() {
         text.contains("error: could not compile `bad` (lib) due to 1 previous error\n"),
         "{text}"
     );
-    assert!(text.contains("warning: unused variable: `unused`"), "{text}");
+    assert!(
+        text.contains("warning: unused variable: `unused`"),
+        "{text}"
+    );
     assert!(
         text.contains("warning: `good` (lib) generated 1 warning"),
         "{text}"
@@ -667,7 +699,10 @@ fn errors_warnings_and_keep_going() {
     assert_eq!(outcome.rebuilt, Vec::<String>::new());
     assert_eq!(outcome.warnings, 1);
     let text = events.text();
-    assert!(text.contains("warning: unused variable: `unused`"), "{text}");
+    assert!(
+        text.contains("warning: unused variable: `unused`"),
+        "{text}"
+    );
     assert!(
         text.contains("warning: `good` (lib) generated 1 warning"),
         "{text}"
@@ -694,7 +729,10 @@ fn build_script_failures_and_whole_package_watch() {
          println!(\"cargo::rustc-env=DATA={}\", data.trim());\n}\n",
     );
     s.write("maker/data.txt", "one\n");
-    s.write("maker/src/main.rs", "fn main() {\n    println!(\"{}\", env!(\"DATA\"));\n}\n");
+    s.write(
+        "maker/src/main.rs",
+        "fn main() {\n    println!(\"{}\", env!(\"DATA\"));\n}\n",
+    );
     let packages = vec![s.member("maker", &[], &[])];
     let req = s.request(
         packages,
@@ -729,7 +767,11 @@ fn build_script_failures_and_whole_package_watch() {
     s.write("maker/data.txt", "error\n");
     let (outcome, events) = run_build(&req);
     assert_eq!(outcome.status, Status::Failed);
-    assert!(events.text().contains("maker@1.0.0: no good"), "{}", events.text());
+    assert!(
+        events.text().contains("maker@1.0.0: no good"),
+        "{}",
+        events.text()
+    );
 
     s.write("maker/data.txt", "three\n");
     let (outcome, _) = ok_build(&req);
@@ -838,7 +880,8 @@ fn normalize(s: &Scratch, plan: &Plan, text: &str) -> String {
     text
 }
 
-const COMMON: &str = "--error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat";
+const COMMON: &str =
+    "--error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat";
 const CHECK_CFG: &str = "--check-cfg cfg(docsrs,test) --check-cfg cfg(feature, values())";
 const APP_CFG: &str = "--cfg feature=\"default\" --cfg feature=\"fast\" \
 --check-cfg cfg(docsrs,test) --check-cfg cfg(feature, values(\"default\", \"fast\"))";
@@ -959,7 +1002,11 @@ fn command_lines_match_cargo() {
     );
     assert_eq!(lib.env_value("APP_ENV").unwrap(), "hello");
     assert_eq!(
-        normalize(&s, &plan, &lib.env_value("OUT_DIR").unwrap().to_string_lossy()),
+        normalize(
+            &s,
+            &plan,
+            &lib.env_value("OUT_DIR").unwrap().to_string_lossy()
+        ),
         "$T/debug/build/app/$H/out"
     );
     let (bin_tail, bin) = tail("bin \"app\"");
@@ -969,7 +1016,10 @@ fn command_lines_match_cargo() {
     );
 
     // The environment of the compiler.
-    let env = |name: &str| bin.env_value(name).map(|v| v.to_string_lossy().into_owned());
+    let env = |name: &str| {
+        bin.env_value(name)
+            .map(|v| v.to_string_lossy().into_owned())
+    };
     assert_eq!(env("CARGO").unwrap(), "/opt/ship/bin/ship");
     assert_eq!(env("CARGO_PKG_NAME").unwrap(), "app");
     assert_eq!(env("CARGO_PKG_VERSION").unwrap(), "0.1.0");
@@ -1000,7 +1050,10 @@ fn command_lines_match_cargo() {
 
     // The environment of a build script.
     let run = invoker.run_script(app_run, &said).unwrap();
-    let env = |name: &str| run.env_value(name).map(|v| v.to_string_lossy().into_owned());
+    let env = |name: &str| {
+        run.env_value(name)
+            .map(|v| v.to_string_lossy().into_owned())
+    };
     assert_eq!(run.cwd, s.root.join("app"));
     assert!(run.args.is_empty());
     assert_eq!(
@@ -1144,7 +1197,10 @@ fn test_units_and_modes() {
     };
     assert_eq!(exe("test \"it\""), "$T/debug/build/app/$H/out/it-$H");
     assert_eq!(exe("bin \"app\""), "$T/debug/build/app/$H/out/app");
-    assert_eq!(exe("build script"), "$T/debug/build/app/$H/out/build_script_build");
+    assert_eq!(
+        exe("build script"),
+        "$T/debug/build/app/$H/out/build_script_build"
+    );
 }
 
 /// A workspace for the settings that only show on the command line: a
@@ -1203,14 +1259,23 @@ fn profiles_lto_and_crate_types() {
     let compiler = linux();
     let plan = Plan::new(&req, &compiler).unwrap();
     // The binary whose features are off is left out, silently.
-    let pkg = req.packages.iter().position(|p| p.id.name == "e-pkg").unwrap();
+    let pkg = req
+        .packages
+        .iter()
+        .position(|p| p.id.name == "e-pkg")
+        .unwrap();
     assert_eq!(plan.skipped, [(pkg, "extra".to_string())]);
 
-    const E_CFG: &str =
-        "--check-cfg cfg(docsrs,test) --check-cfg cfg(feature, values(\"extra\"))";
+    const E_CFG: &str = "--check-cfg cfg(docsrs,test) --check-cfg cfg(feature, values(\"extra\"))";
     // The script: no optimization, and what follows from that.
     assert_eq!(
-        args(&s, &req, &plan, &compiler, one(&plan, &req, "e-pkg", "build script")),
+        args(
+            &s,
+            &req,
+            &plan,
+            &compiler,
+            one(&plan, &req, "e-pkg", "build script")
+        ),
         format!(
             "--crate-name build_script_build --edition=2024 e-pkg/build.rs {COMMON} \
              --crate-type bin --emit=dep-info,link -C embed-bitcode=no --allow=unused_variables \
@@ -1250,7 +1315,13 @@ fn profiles_lto_and_crate_types() {
         assert_eq!(plan.units[plain].lto, LtoMode::ObjectAndBitcode);
     }
     assert_eq!(
-        args(&s, &req, &plan, &compiler, one(&plan, &req, "e-pkg", "bin \"e-pkg\"")),
+        args(
+            &s,
+            &req,
+            &plan,
+            &compiler,
+            one(&plan, &req, "e-pkg", "bin \"e-pkg\"")
+        ),
         format!(
             "--crate-name e_pkg --edition=2024 e-pkg/src/main.rs {COMMON} --crate-type bin \
              --emit=dep-info,link -C opt-level=3 -C panic=abort -C lto=thin -C codegen-units=4 \
@@ -1265,7 +1336,13 @@ fn profiles_lto_and_crate_types() {
     // The binary it may run brings the aborting library and what that
     // was compiled against onto the search path.
     assert_eq!(
-        args(&s, &req, &plan, &compiler, one(&plan, &req, "e-pkg", "bench \"bb\"")),
+        args(
+            &s,
+            &req,
+            &plan,
+            &compiler,
+            one(&plan, &req, "e-pkg", "bench \"bb\"")
+        ),
         format!(
             "--crate-name bb --edition=2024 e-pkg/benches/bb.rs {COMMON} --emit=dep-info,link \
              -C opt-level=3 -C lto=thin -C codegen-units=4 --allow=unused_variables \
@@ -1287,10 +1364,14 @@ fn profiles_lto_and_crate_types() {
             .outputs(unit)
             .unwrap()
             .into_iter()
+            .filter(|f| f.kind == crate::rustc::target::FileKind::Primary)
             .filter_map(|f| f.uplift)
             .collect()
     };
-    assert_eq!(uplifted(one(&plan, &req, "e-pkg", "bin \"e-pkg\"")), ["e-pkg"]);
+    assert_eq!(
+        uplifted(one(&plan, &req, "e-pkg", "bin \"e-pkg\"")),
+        ["e-pkg"]
+    );
     assert_eq!(
         uplifted(libs[0]),
         ["libe_pkg.so", "libe_pkg.rlib", "libe_pkg.a"]
@@ -1392,9 +1473,8 @@ fn host_and_target_units() {
         .partition(|&unit| plan.units[unit].side == Side::Target);
     let target_line = args(&s, &req, &plan, &cross, target[0]);
     assert!(
-        target_line.contains(
-            "-C debuginfo=2 -C split-debuginfo=unpacked --check-cfg cfg(docsrs,test)"
-        ),
+        target_line
+            .contains("-C debuginfo=2 -C split-debuginfo=unpacked --check-cfg cfg(docsrs,test)"),
         "{target_line}"
     );
     assert!(
@@ -1404,7 +1484,10 @@ fn host_and_target_units() {
         ),
         "{target_line}"
     );
-    assert!(target_line.ends_with(".rmeta --cfg flagged"), "{target_line}");
+    assert!(
+        target_line.ends_with(".rmeta --cfg flagged"),
+        "{target_line}"
+    );
     let host_line = args(&s, &req, &plan, &cross, host[0]);
     assert!(host_line.contains("--out-dir $T/debug/build/util/$H/out -C incremental="));
     assert!(!host_line.contains("--target") && !host_line.contains("flagged"));
@@ -1430,13 +1513,20 @@ fn host_and_target_units() {
             .starts_with("$T/debug/build/app/$H/out/")
     );
     assert!(
-        normalize(&s, &plan, &run.env_value("OUT_DIR").unwrap().to_string_lossy())
-            .starts_with("$T/aarch64-apple-darwin/debug/build/app/$H/out")
+        normalize(
+            &s,
+            &plan,
+            &run.env_value("OUT_DIR").unwrap().to_string_lossy()
+        )
+        .starts_with("$T/aarch64-apple-darwin/debug/build/app/$H/out")
     );
     let sys_script = invoker
         .run_script(one(&plan, &req, "sys", "build script run"), &none)
         .unwrap();
-    assert_eq!(sys_script.env_value("TARGET").unwrap(), "aarch64-apple-darwin");
+    assert_eq!(
+        sys_script.env_value("TARGET").unwrap(),
+        "aarch64-apple-darwin"
+    );
 
     // Different features on the two sides are different units even
     // without `--target`.
@@ -1493,9 +1583,11 @@ fn unit_hashes_change_when_they_should() {
     assert_eq!(hashes(&base, &compiler), first);
     let distinct: BTreeSet<&String> = first.iter().map(|unit| &unit.1).collect();
     assert_eq!(distinct.len(), first.len());
-    assert!(first.iter().all(|unit| {
-        unit.1.len() == 16 && unit.1.bytes().all(|b| b.is_ascii_hexdigit())
-    }));
+    assert!(
+        first
+            .iter()
+            .all(|unit| { unit.1.len() == 16 && unit.1.bytes().all(|b| b.is_ascii_hexdigit()) })
+    );
 
     // What does not change what is built does not change the hashes.
     let mut same = base.clone();
@@ -1584,9 +1676,15 @@ fn registry_packages_and_wrappers() {
         line.starts_with("rustc --crate-name deep --edition=2021 $WS/deep/src/lib.rs "),
         "{line}"
     );
-    assert!(line.ends_with("-C strip=debuginfo --cap-lints allow"), "{line}");
+    assert!(
+        line.ends_with("-C strip=debuginfo --cap-lints allow"),
+        "{line}"
+    );
     assert!(!line.contains("incremental"), "{line}");
-    assert_eq!(plan.package_label(&req, one(&plan, &req, "deep", "lib")), "deep v0.5.0");
+    assert_eq!(
+        plan.package_label(&req, one(&plan, &req, "deep", "lib")),
+        "deep v0.5.0"
+    );
 
     let util = invoker
         .compile(one(&plan, &req, "util", "lib"), &none)
@@ -1605,8 +1703,14 @@ fn registry_packages_and_wrappers() {
         run.env_value("RUSTC_WORKSPACE_WRAPPER").unwrap(),
         "clippy-driver"
     );
-    assert!(util.display(false).contains(" --check-cfg 'cfg(docsrs,test)' "));
-    assert!(util.display(true).starts_with("CARGO_PKG_NAME=util ") || util.display(true).contains(" CARGO_PKG_NAME=util "));
+    assert!(
+        util.display(false)
+            .contains(" --check-cfg 'cfg(docsrs,test)' ")
+    );
+    assert!(
+        util.display(true).starts_with("CARGO_PKG_NAME=util ")
+            || util.display(true).contains(" CARGO_PKG_NAME=util ")
+    );
 
     // The fingerprint does not see how diagnostics are shown.
     let mut short = req.clone();
@@ -1620,4 +1724,116 @@ fn registry_packages_and_wrappers() {
         fingerprint::invocation_hash(&short_util, "v"),
         fingerprint::invocation_hash(&util, "v")
     );
+}
+
+#[test]
+fn default_selection() {
+    let s = workspace("plan-defaults");
+    s.write(
+        "app/Cargo.toml",
+        &manifest(
+            "app",
+            "0.1.0",
+            "[lib]\ntest = false\n[[example]]\nname = \"ex\"\n[[example]]\nname = \"tested\"\n\
+             path = \"examples/ex.rs\"\ntest = true\n[[bench]]\nname = \"b\"\npath = \"src/main.rs\"\n",
+        ),
+    );
+    let package = s.package("app");
+    let names = |intent| -> Vec<String> {
+        Selected::defaults(&package, intent)
+            .into_iter()
+            .map(|sel| {
+                assert!(!sel.explicit);
+                format!("{:?} {} {:?}", sel.kind, sel.name, sel.mode)
+            })
+            .collect()
+    };
+    assert_eq!(names(Intent::Build), ["Lib app Build", "Bin app Build"]);
+    assert_eq!(names(Intent::Check), ["Lib app Check", "Bin app Check"]);
+    assert_eq!(
+        names(Intent::Test),
+        [
+            "Bin app Test",
+            "Example ex Build",
+            "Example tested Test",
+            "Test it Test",
+        ]
+    );
+    assert_eq!(
+        names(Intent::Bench),
+        ["Lib app Test", "Bin app Test", "Bench b Test"]
+    );
+}
+
+/// Not a test: prints what would be run for the workspace `ORACLE_WS`
+/// (laid out as `workspace` above), to compare by hand with
+/// `cargo build -v`. `ORACLE_MODE` is `build`, `test`, `release` or
+/// `release-target`.
+#[test]
+#[ignore = "a tool for comparing with cargo by hand"]
+fn oracle_dump() {
+    let Some(root) = std::env::var_os("ORACLE_WS") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let s = Scratch {
+        _tmp: TempDir::new("oracle"),
+        target_dir: root.parent().unwrap().join("ship-target"),
+        root,
+    };
+    let packages = workspace_packages(&s, &["default", "fast"]);
+    let mode = std::env::var("ORACLE_MODE").unwrap_or_default();
+    let intent = if mode == "test" {
+        Intent::Test
+    } else {
+        Intent::Build
+    };
+    let roots = packages
+        .iter()
+        .map(|package| Root {
+            package: package.id.clone(),
+            targets: Selected::defaults(&package.manifest, intent),
+        })
+        .collect();
+    let mut req = s.request(packages, roots);
+    req.incremental = None;
+    if mode == "test" {
+        req.profile = "test".to_string();
+    }
+    let compiler = query_compiler(&req).unwrap();
+    if mode == "release" {
+        req.profile = "release".to_string();
+    }
+    if mode == "release-target" {
+        req.profile = "release".to_string();
+        req.target = Some(compiler.version.host.clone());
+        req.rustflags = vec!["--cfg".to_string(), "foo".to_string()];
+    }
+    let compiler = query_compiler(&req).unwrap();
+    let plan = Plan::new(&req, &compiler).unwrap();
+    let invoker = Invoker::new(&req, &plan, &compiler);
+    let said = |run: usize| {
+        let name = &req.packages[plan.units[run].pkg].id.name;
+        let text = if name == "app" {
+            "cargo::rustc-cfg=has_gen\ncargo::rustc-check-cfg=cfg(has_gen)\n\
+             cargo::rustc-env=APP_ENV=hello\n"
+        } else {
+            "cargo::metadata=include=/some/include\ncargo:root=/legacy/root\n"
+        };
+        Some(Arc::new(BuildOutput::parse(text, "x").unwrap()))
+    };
+    for unit in 0..plan.units.len() {
+        let invocation = if plan.units[unit].mode == UnitMode::RunBuildScript {
+            invoker.run_script(unit, &said).unwrap()
+        } else {
+            invoker.compile(unit, &said).unwrap()
+        };
+        println!("CWD {}", invocation.cwd.display());
+        println!("RUN {}", invocation.display(false));
+        let mut env = invocation.env.clone();
+        env.sort();
+        for (name, value) in env {
+            println!("ENV {name}={}", value.to_string_lossy());
+        }
+    }
 }

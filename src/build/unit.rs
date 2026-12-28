@@ -509,7 +509,10 @@ impl<'a> Builder<'a> {
             } else {
                 key.side
             };
-            let host_profile = key.host_profile || proc_macro || is_script;
+            // What a procedural macro links runs in the compiler, like the
+            // macro: built for the host with the host's settings, also
+            // when the macro itself was asked for and has the profile's.
+            let host_profile = key.host_profile || proc_macro || is_script || target.proc_macro;
             let mode = match key.mode {
                 UnitMode::Check { .. } if !proc_macro => UnitMode::Check { test: false },
                 _ => UnitMode::Build,
@@ -534,7 +537,11 @@ impl<'a> Builder<'a> {
 
         // The package's own library, for everything else in it.
         if target.kind != TargetKind::Lib
-            && let Some(lib) = package.manifest.targets.iter().position(Target::is_linkable)
+            && let Some(lib) = package
+                .manifest
+                .targets
+                .iter()
+                .position(Target::is_linkable)
         {
             let mode = if key.mode.is_check() {
                 UnitMode::Check { test: false }
@@ -660,11 +667,6 @@ impl<'a> Builder<'a> {
 impl Plan {
     /// Plans the build `req` asks for, for the compiler `compiler`.
     pub fn new(req: &Request, compiler: &Compiler) -> Result<Plan> {
-        for package in &req.packages {
-            if let Some(unsupported) = package.manifest.unsupported.first() {
-                return Err(Error::new(unsupported.to_string()));
-            }
-        }
         let mut by_id = HashMap::new();
         for (index, package) in req.packages.iter().enumerate() {
             if by_id.insert(&package.id, index).is_some() {
@@ -700,6 +702,13 @@ impl Plan {
             }
         }
         let mut raw = builder.raw;
+        // What the manifest reader could not honour must not be built as
+        // if it were not there.
+        for unit in &raw {
+            if let Some(unsupported) = req.packages[unit.key.pkg].manifest.unsupported.first() {
+                return Err(Error::new(unsupported));
+            }
+        }
 
         // A host unit's debug information, when no profile said: cargo
         // keeps it if that makes the unit the same as one built for the

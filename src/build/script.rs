@@ -121,9 +121,8 @@ impl BuildOutput {
             let text = value.to_string();
             match key {
                 "rustc-flags" => {
-                    let (paths, links) = parse_rustc_flags(value).map_err(|problem| {
-                        format!("{}\n{problem} in `rustc-flags`.", whence())
-                    })?;
+                    let (paths, links) = parse_rustc_flags(value)
+                        .map_err(|problem| format!("{}\n{problem} in `rustc-flags`.", whence()))?;
                     out.library_paths.extend(paths);
                     out.library_links.extend(links);
                 }
@@ -182,7 +181,9 @@ fn parse_rustc_flags(value: &str) -> Result<(Vec<String>, Vec<String>), String> 
         } else if let Some(rest) = word.strip_prefix("-L") {
             ('L', rest)
         } else {
-            return Err(format!("Only `-l` and `-L` flags are allowed, found `{word}`"));
+            return Err(format!(
+                "Only `-l` and `-L` flags are allowed, found `{word}`"
+            ));
         };
         let value = if rest.is_empty() {
             words

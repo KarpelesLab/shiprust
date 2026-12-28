@@ -195,12 +195,9 @@ impl<'a> Invoker<'a> {
     /// the directory already tells the builds apart.
     fn extra_filename(&self, unit: &Unit) -> String {
         let plain = unit.mode == UnitMode::Build
-            && crate_types(self.target(unit)).iter().any(|ty| {
-                !matches!(
-                    ty,
-                    CrateType::Lib | CrateType::Rlib | CrateType::ProcMacro
-                )
-            });
+            && crate_types(self.target(unit))
+                .iter()
+                .any(|ty| !matches!(ty, CrateType::Lib | CrateType::Rlib | CrateType::ProcMacro));
         if plain {
             String::new()
         } else {
@@ -601,6 +598,14 @@ impl<'a> Invoker<'a> {
         }
         let mut dirs: Vec<PathBuf> = of.dep_dirs.iter().map(|&dep| self.out_dir(dep)).collect();
         dirs.sort();
+        if self.req.target.is_some()
+            && of.side == Side::Target
+            && let Ok(inside) = of.dir.strip_prefix(&self.plan.layout.target)
+        {
+            // As cargo does: the place the unit would have on the host
+            // side, which nothing fills.
+            dirs.push(self.plan.layout.host.join(inside).join("out"));
+        }
         for dir in dirs {
             args.push("-L".into());
             let mut value = OsString::from("dependency=");
@@ -651,17 +656,19 @@ impl<'a> Invoker<'a> {
         if target.proc_macro {
             args.extend(["--extern".into(), "proc_macro".into()]);
         }
-        if test
-            && target.kind == TargetKind::Lib
-            && self.compiler.version.at_least(1, 101, 0)
-        {
+        if test && target.kind == TargetKind::Lib && self.compiler.version.at_least(1, 101, 0) {
             // What a library exports is not dead code in its own tests.
             args.push("-Adead_code_pub_in_binary".into());
         }
         if !package.kind.is_local() {
             args.extend(["--cap-lints".into(), "allow".into()]);
         }
-        args.extend(self.plan.rustflags(self.req, unit).iter().map(OsString::from));
+        args.extend(
+            self.plan
+                .rustflags(self.req, unit)
+                .iter()
+                .map(OsString::from),
+        );
 
         // What the build scripts said.
         let own_script = of
@@ -728,7 +735,11 @@ impl<'a> Invoker<'a> {
                 self.plan.layout.tmp().into(),
             ));
         }
-        plugin_dirs.push(self.compiler.host.sysroot_dylib_dir(&self.compiler.version.host));
+        plugin_dirs.push(
+            self.compiler
+                .host
+                .sysroot_dylib_dir(&self.compiler.version.host),
+        );
         env.push((
             dylib_path_var(&self.compiler.version.host).to_string(),
             self.dylib_path(plugin_dirs),
@@ -843,7 +854,10 @@ impl<'a> Invoker<'a> {
         }
         cfgs.insert("feature", of.features.iter().map(String::as_str).collect());
         for (name, values) in cfgs {
-            set(&format!("CARGO_CFG_{}", envify(name)), values.join(",").into());
+            set(
+                &format!("CARGO_CFG_{}", envify(name)),
+                values.join(",").into(),
+            );
         }
         for dep in &of.deps {
             if dep.role != DepRole::LinkedScript {

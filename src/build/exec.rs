@@ -132,7 +132,9 @@ pub fn query_compiler(req: &Request) -> Result<Compiler> {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What the jobs of a build share.
@@ -462,7 +464,9 @@ impl State<'_> {
             jobserver.configure(&mut cmd);
         }
         let label = package_label(package);
-        let failed = |why: String| format!("failed to run custom build command for `{label}`\n\nCaused by:\n  {why}");
+        let failed = |why: String| {
+            format!("failed to run custom build command for `{label}`\n\nCaused by:\n  {why}")
+        };
         let mut child = cmd.spawn().map_err(|e| {
             failed(format!(
                 "could not execute process `{}` (never executed)\n  {e}",
@@ -520,9 +524,8 @@ impl State<'_> {
         let status = status.map_err(|e| failed(format!("cannot wait for the script: {e}")))?;
         let _ = fs::write(run_dir.join("stdout"), &stdout);
         let _ = fs::write(run_dir.join("stderr"), &stderr);
-        let indent = |text: &str| -> String {
-            text.lines().map(|line| format!("  {line}\n")).collect()
-        };
+        let indent =
+            |text: &str| -> String { text.lines().map(|line| format!("  {line}\n")).collect() };
         let streams = format!(
             "  --- stdout\n{}\n  --- stderr\n{}",
             indent(&stdout),

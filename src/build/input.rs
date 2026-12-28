@@ -166,6 +166,53 @@ impl Selected {
             explicit: false,
         }
     }
+
+    /// The targets of `package` a command builds when none is named, as
+    /// cargo chooses them:
+    ///
+    /// - build and check: the library and the binaries;
+    /// - test: every target with `test = true` as a test (by default the
+    ///   library, the binaries and the integration tests), and the
+    ///   examples that are not tested are built, to see that they still
+    ///   compile. The binaries an integration test runs come with it;
+    /// - bench: every target with `bench = true` as a test (by default the
+    ///   library, the binaries and the benchmarks).
+    ///
+    /// `required-features` are not looked at here: the plan leaves out the
+    /// targets selected by default whose features are off.
+    pub fn defaults(package: &Package, intent: Intent) -> Vec<Selected> {
+        let mut selected = Vec::new();
+        for target in &package.targets {
+            let lib_or_bin = matches!(target.kind, TargetKind::Lib | TargetKind::Bin);
+            let mode = match (intent, target.kind) {
+                (_, TargetKind::CustomBuild) => None,
+                (Intent::Build, _) => lib_or_bin.then_some(Mode::Build),
+                (Intent::Check, _) => lib_or_bin.then_some(Mode::Check),
+                (Intent::Test, _) if target.test => Some(Mode::Test),
+                (Intent::Test, TargetKind::Example) => Some(Mode::Build),
+                (Intent::Test, _) => None,
+                (Intent::Bench, _) => target.bench.then_some(Mode::Test),
+            };
+            if let Some(mode) = mode {
+                selected.push(Selected::new(target.kind, target.name.clone(), mode));
+            }
+        }
+        selected
+    }
+}
+
+/// What a command is for, when it names no target: see
+/// [`Selected::defaults`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    /// `ship build`.
+    Build,
+    /// `ship check`.
+    Check,
+    /// `ship test`.
+    Test,
+    /// `ship bench`.
+    Bench,
 }
 
 /// The targets of one package to build.

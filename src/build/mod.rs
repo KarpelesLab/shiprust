@@ -140,8 +140,8 @@ mod tests;
 pub use exec::{Artifact, Outcome, Status, build, query_compiler};
 #[allow(unused_imports)]
 pub use input::{
-    Activation, Dep, DepKind, Mode, PackageId, PackageInput, PackageKind, Request, Root, Selected,
-    Toolchain, Verbosity,
+    Activation, Dep, DepKind, Intent, Mode, PackageId, PackageInput, PackageKind, Request, Root,
+    Selected, Toolchain, Verbosity,
 };
 #[allow(unused_imports)]
 pub use invoke::{Invocation, Invoker};
