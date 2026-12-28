@@ -476,6 +476,11 @@ pub fn prepare(
     )
     .map_err(Failure::new)?;
     drop(sources);
+    // What the resolution warns about (unused `[patch]` entries) comes
+    // before the lock is reported, as in cargo.
+    for warning in resolved.warnings() {
+        shell.warning(warning);
+    }
     report_lock(shell, &resolved);
     resolved.write_lock().map_err(|e| {
         Failure::new(format!(
@@ -729,7 +734,7 @@ pub fn build(
         let built = build_id(resolved, id);
         if !inputs.iter().any(|input| input.id == built) {
             return Err(Failure::new(format!(
-                "package `{}` is not used by the workspace with these features on this                  platform: building it alone is not supported yet",
+                "package `{}` is not used by the workspace with these features on this platform: building it alone is not supported yet",
                 id.name
             )));
         }
