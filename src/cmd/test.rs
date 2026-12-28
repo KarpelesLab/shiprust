@@ -72,9 +72,7 @@ pub fn bench(session: &mut Session, args: &TestArgs) -> Outcome {
 fn run(session: &mut Session, args: &TestArgs, intent: Intent) -> Outcome {
     let bench = intent == Intent::Bench;
     let prepared = compile::prepare(session, &args.build, intent)?;
-    if !args.no_run {
-        prepared.no_runner(&session.ctx.cfg)?;
-    }
+    let runner = compile::runner(&session.ctx.cfg, &prepared)?;
     let roots = select::targets(&prepared.packages, &args.build.targets, intent)?;
     let outcome = compile::build(session, &prepared, &args.build, roots, Lower::Everything)?;
     if outcome.status != build::Status::Success {
@@ -127,15 +125,30 @@ fn run(session: &mut Session, args: &TestArgs, intent: Intent) -> Outcome {
             shell.status("Executable", what);
             continue;
         }
+        // Through the runner the configuration names for the platform,
+        // as cargo: `runner [args] executable [test args]`.
+        let (program, mut all_args) = match &runner {
+            Some((program, first)) => {
+                let mut all: Vec<OsString> = first.iter().map(OsString::from).collect();
+                all.push(executable.clone().into());
+                (program.clone(), all)
+            }
+            None => (executable.clone(), Vec::new()),
+        };
+        all_args.extend(test_args.iter().cloned());
         if verbose {
-            shell.running(shown.as_os_str(), &test_args);
+            let first = match &runner {
+                Some(_) => program.as_os_str(),
+                None => shown.as_os_str(),
+            };
+            shell.running(first, &all_args);
         } else {
             shell.status("Running", what);
         }
         shell.finish_progress();
 
-        let mut cmd = std::process::Command::new(executable);
-        cmd.args(&test_args).current_dir(&artifact.package_dir);
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&all_args).current_dir(&artifact.package_dir);
         for (name, value) in &artifact.env {
             cmd.env(name, value);
         }
@@ -143,7 +156,7 @@ fn run(session: &mut Session, args: &TestArgs, intent: Intent) -> Outcome {
         let status = cmd.status().map_err(|e| {
             Failure::new(format!(
                 "could not execute process `{}` (never executed)\n\nCaused by:\n  {e}",
-                executable.display()
+                program.display()
             ))
         })?;
         if status.success() {

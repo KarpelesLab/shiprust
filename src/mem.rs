@@ -69,19 +69,6 @@ pub fn mem_per_job(cfg: &Config) -> Option<u64> {
     })
 }
 
-/// Does nothing, and is only kept for the callers it has.
-///
-/// It used to raise the `oom_score_adj` of `ship` itself, which everything
-/// `ship` starts inherited: the program of `ship run` and the tests of
-/// `ship test` as well, for good. The value is now given to the processes
-/// of the build alone, as each is started: see [`OomScore`], which
-/// [`crate::prio::Priority::from_config`] reads and
-/// [`crate::prio::Priority::build_child`] applies. A caller that builds
-/// through [`crate::build`] has nothing to do.
-pub fn raise_oom_score_adj(cfg: &Config) {
-    let _ = cfg;
-}
-
 /// The Linux `oom_score_adj` to give the processes a build starts: what
 /// `[ship] oom-score-adj` asks for. Nothing on other systems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -597,8 +584,6 @@ HugePages_Total:       0
             assert_eq!(child(OomScore { adj: Some(higher) }), i64::from(higher));
             assert_eq!(child(OomScore { adj: Some(1000) }), 1000);
         }
-        // What the driver still calls changes nothing here.
-        raise_oom_score_adj(&Config::from_toml("[ship]\noom-score-adj = 1000\n").unwrap());
         assert_eq!(own(), before);
         assert_eq!(child(OomScore::default()), before);
     }

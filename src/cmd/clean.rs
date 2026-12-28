@@ -46,9 +46,7 @@ use crate::ui::Verbosity;
 use std::path::Path;
 use std::process::ExitCode;
 
-/// The file one build at a time holds in a target directory
-/// (`crate::build` makes it).
-const LOCK_FILE: &str = ".ship-build-lock";
+use crate::build::LOCK_FILE;
 
 /// What follows the stem in the name of a file a build copies to the
 /// profile directory.

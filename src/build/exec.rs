@@ -27,8 +27,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-/// The file in the target directory that one build at a time holds.
-const LOCK_FILE: &str = ".ship-build-lock";
+/// The name of the file in the target directory that one build at a time
+/// holds: whatever removes or rewrites what a build made takes it first.
+pub const LOCK_FILE: &str = ".ship-build-lock";
 /// Where the compiler's answers about itself are kept between builds.
 const RUSTC_INFO_FILE: &str = ".ship-rustc-info.json";
 /// What marks a directory as a cache for backup tools, as cargo writes it.

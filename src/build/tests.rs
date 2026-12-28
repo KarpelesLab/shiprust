@@ -2031,6 +2031,14 @@ fn registry_packages_and_wrappers() {
         plan.package_label(&req, one(&plan, &req, "deep", "lib")),
         "deep v0.5.0"
     );
+    // From git: the repository and the start of the commit.
+    let mut git = req.packages.clone();
+    let deep = git.iter_mut().find(|p| p.id.name == "deep").unwrap();
+    deep.id.source = "git+https://host/repo?tag=v1#0123456789abcdef".to_string();
+    assert_eq!(
+        super::unit::package_label(deep),
+        "deep v0.5.0 (https://host/repo?tag=v1#01234567)"
+    );
 
     let util = invoker
         .compile(one(&plan, &req, "util", "lib"), &none)

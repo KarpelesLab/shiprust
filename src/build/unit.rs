@@ -1132,11 +1132,20 @@ impl Plan {
     }
 }
 
-/// A package as status lines show it.
+/// A package as status lines show it: with its directory when it is
+/// local, and with its repository and the start of its commit
+/// (`foo v1.0.0 (https://host/repo?tag=v1#01234567)`) when it comes from
+/// git, as cargo has them.
 pub(super) fn package_label(package: &PackageInput) -> String {
     if package.kind.is_local() {
-        format!("{} ({})", package.id, package.manifest.dir.display())
-    } else {
-        package.id.to_string()
+        return format!("{} ({})", package.id, package.manifest.dir.display());
+    }
+    match package.id.source.strip_prefix("git+") {
+        Some(git) => {
+            let (place, commit) = git.split_once('#').unwrap_or((git, ""));
+            let short: String = commit.chars().take(8).collect();
+            format!("{} ({place}#{short})", package.id)
+        }
+        None => package.id.to_string(),
     }
 }

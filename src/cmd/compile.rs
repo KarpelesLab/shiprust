@@ -51,7 +51,7 @@ use crate::resolve::{
 };
 use crate::rustc::flags::{self, Tool};
 use crate::ui::{self, Verbosity};
-use crate::{gc, mem, sched, target, toolchain};
+use crate::{gc, sched, target, toolchain};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -145,19 +145,43 @@ impl Prepared {
     }
 
     /// Refuses to run what was built when the configuration names a
-    /// `runner` for its platform (`target.<triple>.runner`, as for an
-    /// emulator): running the program directly instead would not be what
-    /// was asked.
+    /// `runner` for its platform. `ship test` and `ship bench` use
+    /// [`runner`] instead; this stays for `ship run` until it does too.
+    #[allow(dead_code)]
     pub fn no_runner(&self, cfg: &Config) -> Result<(), Failure> {
-        let cfgs = cfg_set(&self.compiler.target)?;
         let triple = self.compiler.target.triple.as_str();
-        match target_setting(cfg, triple, Some(&cfgs), "runner") {
+        match runner(cfg, self)? {
             Some(_) => Err(Failure::new(format!(
                 "a `runner` is configured for `{triple}` (`target.{triple}.runner` or a \
                  `target.'cfg(..)'.runner`): runners are not supported yet"
             ))),
             None => Ok(()),
         }
+    }
+}
+
+/// The program that runs what `prepared` builds for its target platform,
+/// with the arguments that come before the executable: cargo's
+/// `target.<triple>.runner` (`CARGO_TARGET_<TRIPLE>_RUNNER`), then the
+/// first `target.'cfg(..)'.runner` that holds for the platform. `None`
+/// when there is none, and the executable is run as it is.
+///
+/// The value is a list of strings or one string split at spaces. The
+/// program is taken as written (cargo resolves a relative path against the
+/// directory of the configuration file that names it).
+pub(crate) fn runner(
+    cfg: &Config,
+    prepared: &Prepared,
+) -> Result<Option<(PathBuf, Vec<String>)>, Failure> {
+    let cfgs = cfg_set(&prepared.compiler.target)?;
+    let triple = prepared.compiler.target.triple.as_str();
+    let Some(value) = target_setting(cfg, triple, Some(&cfgs), "runner") else {
+        return Ok(None);
+    };
+    let mut words = arg_list(&value).into_iter();
+    match words.next() {
+        Some(program) => Ok(Some((PathBuf::from(program), words.collect()))),
+        None => Ok(None),
     }
 }
 
@@ -730,10 +754,7 @@ pub fn build(
     };
 
     // The build is about to start compilers: clean up behind older ones.
-    // (The call after it does nothing anymore: the build's processes get
-    // their memory score as they are started.)
     gc::auto(&session.ctx);
-    mem::raise_oom_score_adj(cfg);
     let mut reporter = ShellReporter::new(shell);
     let result = match lower {
         Lower::Everything => {
