@@ -1,3 +1,766 @@
 //! The crates.io registry: the sparse index and crate downloads.
 //!
-//! Not implemented yet.
+//! A [`Registry`] answers the two questions a build has for crates.io:
+//!
+//! - which versions of a crate exist, and what each depends on
+//!   ([`Registry::query`], [`Registry::query_many`]): the resolver's
+//!   question, answered from the sparse index at <https://index.crates.io/>;
+//! - where the source of a version is ([`Registry::download`],
+//!   [`Registry::download_many`]): the `.crate` file is downloaded, checked
+//!   against its SHA-256 and unpacked; the answer is the unpacked directory.
+//!
+//! The second does not need the first: a [`CrateRef`] is a name, a version
+//! and a checksum, which is what a lock file records. A build with a lock
+//! file whose crates are all unpacked makes no request at all
+//! ([`Registry::source_dir`] does not even take a lock); one that misses
+//! some crates asks for the registry's `config.json` and for those crates.
+//!
+//! # The cache
+//!
+//! Everything is kept under `$CARGO_HOME/ship/registry/crates.io/`. cargo's
+//! own `registry` directory is never read or written.
+//!
+//! ```text
+//! index/config.json            the registry's configuration
+//! index/se/rd/serde            index files, at their path in the index
+//! index/3/s/syn
+//! crates/serde-1.0.0.crate     downloaded crate files, checksum verified
+//! src/serde-1.0.0/             unpacked sources; usable once they hold .ship-ok
+//! locks/serde-1.0.0.lock       held while a crate is downloaded and unpacked
+//! ```
+//!
+//! Index files are kept with the `ETag` and `Last-Modified` the server sent
+//! (see [`cache`]). Like cargo, `ship` asks the server about every index
+//! file it consults, once per [`Registry`]: with a cached copy the request
+//! is conditional (`If-None-Match`, or `If-Modified-Since`) and the usual
+//! answer is an empty `304 Not Modified`. Nothing is taken as fresh by age.
+//!
+//! [`Options::offline`] answers from the cache alone; what is not there is
+//! an [`Error::Offline`] that names it.
+//!
+//! # Downloads
+//!
+//! A crate file is downloaded under a temporary name and gets its final
+//! name only once its SHA-256 is the one asked for; a file already in the
+//! cache is hashed again before it is used. It is unpacked into a temporary
+//! directory ([`source`]) which is renamed to `src/<name>-<version>` in one
+//! step, with a `.ship-ok` file inside; a directory without that file is not
+//! used, and is replaced. All of this happens with an exclusive lock on the
+//! crate's lock file, so that threads and other `ship` processes asking for
+//! the same crate wait for the first and use its result. Different crates
+//! do not wait for each other.
+//!
+//! # Concurrency
+//!
+//! [`Registry::query_many`] and [`Registry::download_many`] run on up to
+//! [`Options::connections`] threads and report progress to a callback, on
+//! the calling thread. Connections are [`rsurl`]'s pooled ones: over HTTPS
+//! all the threads share one HTTP/2 connection per host; over HTTP/1.1 each
+//! thread keeps its connection alive between requests. Failed requests are
+//! tried three times.
+//!
+//! # Not supported yet
+//!
+//! Only crates.io, over the sparse protocol, without credentials. Each of
+//! these is an [`Error::Unsupported`]: source replacement
+//! (`[source.crates-io] replace-with`), the git index
+//! (`registries.crates-io.protocol = "git"`), a registry that requires
+//! authentication (`auth-required` in its `config.json`). A dependency on
+//! another registry shows as [`Dep::registry`]; it is for the resolver to
+//! refuse.
+//!
+//! # Configuration
+//!
+//! - `net.offline` (cargo's key, or `CARGO_NET_OFFLINE`): do not use the
+//!   network.
+//! - `[ship] registry-connections` (16): how many requests run at once.
+//! - The proxy environment variables (`https_proxy`, `no_proxy`, ...) are
+//!   honoured.
+
+pub mod cache;
+pub mod http;
+pub mod index;
+pub mod source;
+
+#[cfg(test)]
+mod tests;
+
+// Not all used until the resolver is joined.
+#[allow(unused_imports)]
+pub use index::{CrateRef, Dep, DepKind, IndexEntry, IndexFile, RegistryConfig};
+
+use crate::config::Config;
+use crate::install::{download, unpack};
+use http::Reply;
+use std::collections::HashMap;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::SystemTime;
+
+/// The sparse index of crates.io.
+pub const CRATES_IO_INDEX: &str = "https://index.crates.io";
+
+/// The most an index file may weigh (the largest are a few MiB).
+const MAX_INDEX_FILE: u64 = 256 << 20;
+/// The most `config.json` may weigh.
+const MAX_CONFIG: u64 = 1 << 20;
+/// The most a crate file may weigh (crates.io accepts 10 MiB by default,
+/// more for some crates).
+const MAX_CRATE_FILE: u64 = 2 << 30;
+/// How many requests run at once by default.
+const DEFAULT_CONNECTIONS: usize = 16;
+
+/// Why the registry could not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// Something `ship` does not do yet (another registry, source
+    /// replacement, ...). The message says what.
+    Unsupported(String),
+    /// Offline, and this is not in the cache: what is missing.
+    Offline(String),
+    /// A crate file is not the one the index (or the lock file) describes.
+    /// Nothing was kept or unpacked.
+    Checksum {
+        /// `<name>-<version>`.
+        krate: String,
+        expected: String,
+        actual: String,
+    },
+    /// Anything else: the network, the server, the file system.
+    Other(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Unsupported(what) => write!(f, "{what} is not supported yet"),
+            Error::Offline(what) => write!(
+                f,
+                "{what} is not in ship's cache, and ship is offline; run again with network access"
+            ),
+            Error::Checksum {
+                krate,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "the crate file of {krate} does not match its checksum (expected {expected}, got {actual}); it was not used"
+            ),
+            Error::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<String> for Error {
+    fn from(msg: String) -> Error {
+        Error::Other(msg)
+    }
+}
+
+/// Where the registry is and how to talk to it.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The cache directory (`$CARGO_HOME/ship/registry/crates.io`).
+    pub root: PathBuf,
+    /// The URL of the sparse index, without a trailing `/`.
+    pub index_url: String,
+    /// Answer from the cache only.
+    pub offline: bool,
+    /// How many requests the batch calls run at once.
+    pub connections: usize,
+}
+
+impl Options {
+    /// The options for crates.io with its cache at `root`.
+    pub fn new(root: PathBuf) -> Options {
+        Options {
+            root,
+            index_url: CRATES_IO_INDEX.to_string(),
+            offline: false,
+            connections: DEFAULT_CONNECTIONS,
+        }
+    }
+
+    /// The options the cargo configuration and the environment ask for.
+    /// Configurations `ship` cannot honour yet are an
+    /// [`Error::Unsupported`].
+    pub fn from_config(cfg: &Config) -> Result<Options, Error> {
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let setting = |key: &str, var: &str| {
+            env(var).or_else(|| match cfg.get(key)? {
+                toml::Value::String(s) => Some(s.clone()),
+                other => Some(other.to_string()),
+            })
+        };
+        if let Some(source) = setting(
+            "source.crates-io.replace-with",
+            "CARGO_SOURCE_CRATES_IO_REPLACE_WITH",
+        ) {
+            return Err(Error::Unsupported(format!(
+                "replacing crates.io with another source ([source.crates-io] replace-with = \"{source}\")"
+            )));
+        }
+        if let Some(protocol) = setting(
+            "registries.crates-io.protocol",
+            "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
+        ) && protocol != "sparse"
+        {
+            return Err(Error::Unsupported(format!(
+                "the {protocol} index protocol (registries.crates-io.protocol)"
+            )));
+        }
+        let home = crate::config::cargo_home()
+            .ok_or_else(|| Error::Other("cannot find the cargo home directory".into()))?;
+        let mut options = Options::new(home.join("ship").join("registry").join("crates.io"));
+        options.offline = setting("net.offline", "CARGO_NET_OFFLINE")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1"));
+        if cfg.ship("registry-connections").is_some() {
+            options.connections = cfg
+                .ship_int("registry-connections")
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (1..=256).contains(n))
+                .ok_or_else(|| {
+                    Error::Other(
+                        "[ship] registry-connections must be a number from 1 to 256".into(),
+                    )
+                })?;
+        }
+        Ok(options)
+    }
+}
+
+/// What the index says about a crate name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// The crate's index file.
+    Found(Arc<IndexFile>),
+    /// The registry has no crate of that name (HTTP 404, 410 or 451).
+    NotFound,
+}
+
+impl Lookup {
+    /// The published versions; none for a crate that does not exist.
+    pub fn entries(&self) -> &[IndexEntry] {
+        match self {
+            Lookup::Found(file) => &file.entries,
+            Lookup::NotFound => &[],
+        }
+    }
+}
+
+/// How far a batch call is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress<'a> {
+    /// How many items are finished (successfully or not).
+    pub done: usize,
+    /// How many items the call was given.
+    pub total: usize,
+    /// The bytes received so far: index files as stored, crate files as
+    /// downloaded. Nothing is counted for what the cache answered.
+    pub bytes: u64,
+    /// The item that just finished (a crate name, or `<name>-<version>`);
+    /// `None` when only `bytes` moved.
+    pub finished: Option<&'a str>,
+}
+
+/// What a [`Registry`] did so far.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Requests for index files (and `config.json`) that were answered.
+    pub index_requests: u64,
+    /// Those answered `304 Not Modified`.
+    pub index_not_modified: u64,
+    /// The bytes of the index files received.
+    pub index_bytes: u64,
+    /// Crate files downloaded.
+    pub crate_downloads: u64,
+    /// Their bytes.
+    pub crate_bytes: u64,
+}
+
+#[derive(Default)]
+struct Counters {
+    index_requests: AtomicU64,
+    index_not_modified: AtomicU64,
+    index_bytes: AtomicU64,
+    crate_downloads: AtomicU64,
+    crate_bytes: AtomicU64,
+}
+
+/// The crates.io registry and `ship`'s cache of it. See the
+/// [module documentation](self).
+///
+/// A `Registry` is meant to live for one command: it remembers the index
+/// files it consulted and does not ask the server about them twice. It can
+/// be shared between threads.
+pub struct Registry {
+    options: Options,
+    /// The answers given so far, by lowercased crate name.
+    seen: Mutex<HashMap<String, Lookup>>,
+    config: Mutex<Option<Arc<RegistryConfig>>>,
+    counters: Counters,
+}
+
+impl Registry {
+    /// The registry the configuration describes: crates.io, cached under
+    /// `$CARGO_HOME/ship/registry/crates.io`.
+    pub fn new(cfg: &Config) -> Result<Registry, Error> {
+        Ok(Registry::with_options(Options::from_config(cfg)?))
+    }
+
+    /// A registry with explicit options.
+    pub fn with_options(mut options: Options) -> Registry {
+        options.index_url = options.index_url.trim_end_matches('/').to_string();
+        options.connections = options.connections.clamp(1, 256);
+        // Keep one idle connection per thread, should HTTP/1.1 be spoken.
+        rsurl::pool::configure(
+            options.connections.max(4),
+            (options.connections * 2).max(32),
+        );
+        Registry {
+            options,
+            seen: Mutex::default(),
+            config: Mutex::default(),
+            counters: Counters::default(),
+        }
+    }
+
+    /// The options in use.
+    pub fn options(&self) -> &Options {
+        &self.options
+    }
+
+    /// What was requested and downloaded so far.
+    pub fn stats(&self) -> Stats {
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        Stats {
+            index_requests: get(&self.counters.index_requests),
+            index_not_modified: get(&self.counters.index_not_modified),
+            index_bytes: get(&self.counters.index_bytes),
+            crate_downloads: get(&self.counters.crate_downloads),
+            crate_bytes: get(&self.counters.crate_bytes),
+        }
+    }
+
+    // ─── The index ──────────────────────────────────────────────────────
+
+    /// The registry's `config.json`: revalidated once, then remembered.
+    pub fn config(&self) -> Result<Arc<RegistryConfig>, Error> {
+        let mut slot = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(config) = &*slot {
+            return Ok(config.clone());
+        }
+        let (body, _) = self
+            .index_file("config.json", "the registry's config.json")?
+            .ok_or_else(|| {
+                Error::Other(format!(
+                    "{} is not a sparse registry index: it has no config.json",
+                    self.options.index_url
+                ))
+            })?;
+        let text = String::from_utf8(body)
+            .map_err(|_| Error::Other("config.json is not valid UTF-8".into()))?;
+        let config = RegistryConfig::parse(&text)?;
+        if config.auth_required {
+            return Err(Error::Unsupported(format!(
+                "a registry that requires authentication ({})",
+                self.options.index_url
+            )));
+        }
+        let config = Arc::new(config);
+        *slot = Some(config.clone());
+        Ok(config)
+    }
+
+    /// The versions of the crate `name`, from its index file.
+    ///
+    /// The server is asked once per `Registry` (a conditional request when
+    /// the file is cached); offline, the cached file is the answer. A crate
+    /// that does not exist is [`Lookup::NotFound`], not an error. The name
+    /// is looked up as given, in any case: `-` and `_` are different names
+    /// in the index.
+    pub fn query(&self, name: &str) -> Result<Lookup, Error> {
+        self.query_counted(name).map(|(lookup, _)| lookup)
+    }
+
+    /// [`Registry::query`], and the bytes received for it.
+    fn query_counted(&self, name: &str) -> Result<(Lookup, u64), Error> {
+        index::check_name(name)?;
+        let key = name.to_ascii_lowercase();
+        if let Some(lookup) = self.seen().get(&key) {
+            return Ok((lookup.clone(), 0));
+        }
+        let what = format!("the index entry of crate `{name}`");
+        let (lookup, received) = match self.index_file(&index::index_path(name), &what)? {
+            None => (Lookup::NotFound, 0),
+            Some((body, received)) => {
+                let text = String::from_utf8(body).map_err(|_| {
+                    Error::Other(format!("the index entry of crate `{name}` is not UTF-8"))
+                })?;
+                (Lookup::Found(Arc::new(index::parse_file(&text))), received)
+            }
+        };
+        self.seen().insert(key, lookup.clone());
+        Ok((lookup, received))
+    }
+
+    /// The versions of many crates, asked for [`Options::connections`] at a
+    /// time. The results are in the order of `names`; `progress` is called
+    /// on this thread as answers arrive.
+    pub fn query_many(
+        &self,
+        names: &[&str],
+        progress: &mut dyn FnMut(Progress<'_>),
+    ) -> Vec<Result<Lookup, Error>> {
+        self.batch(
+            names,
+            |name| name.to_string(),
+            |name, received| {
+                let (lookup, bytes) = self.query_counted(name)?;
+                received(bytes);
+                Ok(lookup)
+            },
+            progress,
+        )
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, HashMap<String, Lookup>> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The current content of the index file at `path` (relative to the
+    /// index URL), through the cache, and how many bytes were received for
+    /// it. `None` when the index has no such file. `what` names the file in
+    /// an [`Error::Offline`].
+    fn index_file(&self, path: &str, what: &str) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        let file = self.options.root.join("index").join(path);
+        let cached = cache::read(&file);
+        if self.options.offline {
+            return match cached {
+                Some((_, body)) => Ok(Some((body, 0))),
+                None => Err(Error::Offline(what.to_string())),
+            };
+        }
+        let url = format!("{}/{path}", self.options.index_url);
+        let reply = http::get(&url, cached.as_ref().map(|(v, _)| v), MAX_INDEX_FILE)?;
+        self.counters.index_requests.fetch_add(1, Ordering::Relaxed);
+        match reply {
+            Reply::Body { data, validators } => {
+                let received = data.len() as u64;
+                self.counters
+                    .index_bytes
+                    .fetch_add(received, Ordering::Relaxed);
+                cache::write(&file, &validators, &data)?;
+                Ok(Some((data, received)))
+            }
+            Reply::NotModified => {
+                self.counters
+                    .index_not_modified
+                    .fetch_add(1, Ordering::Relaxed);
+                // `http::get` only reports this for a conditional request.
+                let (_, body) = cached.ok_or_else(|| {
+                    Error::Other(format!("{url}: not modified, but nothing is cached"))
+                })?;
+                Ok(Some((body, 0)))
+            }
+            Reply::Missing => {
+                // The crate was removed from the registry: forget it.
+                let _ = fs::remove_file(&file);
+                Ok(None)
+            }
+        }
+    }
+
+    // ─── Crates ─────────────────────────────────────────────────────────
+
+    /// The unpacked source of `krate`, if it is in the cache. No request,
+    /// no lock.
+    pub fn source_dir(&self, krate: &CrateRef) -> Option<PathBuf> {
+        check_crate(krate).ok()?;
+        let dir = self.options.root.join("src").join(krate.dir_name());
+        dir.join(source::MARKER).is_file().then_some(dir)
+    }
+
+    /// The directory holding the source of `krate`
+    /// (`.../src/<name>-<version>`), downloading and unpacking it if it is
+    /// not there yet.
+    ///
+    /// The crate file must have the SHA-256 `krate.checksum`, or nothing is
+    /// kept and the result is an [`Error::Checksum`]. Offline, a crate that
+    /// was never downloaded is an [`Error::Offline`].
+    pub fn download(&self, krate: &CrateRef) -> Result<PathBuf, Error> {
+        self.download_counted(krate, &mut |_| {})
+    }
+
+    /// The sources of many crates, downloaded [`Options::connections`] at a
+    /// time. The results are in the order of `crates`; `progress` is called
+    /// on this thread as bytes arrive and as crates are ready.
+    pub fn download_many(
+        &self,
+        crates: &[CrateRef],
+        progress: &mut dyn FnMut(Progress<'_>),
+    ) -> Vec<Result<PathBuf, Error>> {
+        self.batch(
+            crates,
+            CrateRef::dir_name,
+            |krate, received| self.download_counted(krate, received),
+            progress,
+        )
+    }
+
+    /// [`Registry::download`]; `received` is told how many bytes of the
+    /// crate file arrived so far.
+    fn download_counted(
+        &self,
+        krate: &CrateRef,
+        received: &mut dyn FnMut(u64),
+    ) -> Result<PathBuf, Error> {
+        check_crate(krate)?;
+        if let Some(dir) = self.source_dir(krate) {
+            return Ok(dir);
+        }
+        let name = krate.dir_name();
+        let root = &self.options.root;
+        let dirs = [root.join("crates"), root.join("src"), root.join("locks")];
+        for dir in &dirs {
+            fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        }
+        let [crates_path, src_path, locks_path] = dirs;
+
+        // One thread of one ship works on this crate at a time; the others
+        // wait and find it done. The lock file stays: it cannot be removed
+        // without a race between two waiting processes.
+        let lock_path = locks_path.join(format!("{name}.lock"));
+        let lock = File::create(&lock_path)
+            .map_err(|e| format!("cannot create {}: {e}", lock_path.display()))?;
+        lock.lock()
+            .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
+        if let Some(dir) = self.source_dir(krate) {
+            return Ok(dir);
+        }
+
+        let tarball = crates_path.join(format!("{name}.crate"));
+        self.fetch_crate(krate, &tarball, received)?;
+
+        // What an interrupted unpacking left: with the lock held, nobody is
+        // using it.
+        let final_path = src_path.join(&name);
+        // `@` is in no crate name or version: the stem matches this crate only.
+        let stem = format!(".tmp-{name}@");
+        if let Ok(entries) = fs::read_dir(&src_path) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&stem) {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        if fs::symlink_metadata(&final_path).is_ok() {
+            remove_all(&final_path)?;
+        }
+
+        // Unpack next to the final place (same file system), then rename.
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let work = Scratch(src_path.join(format!("{stem}{}-{unique:09}", std::process::id())));
+        fs::create_dir(&work.0).map_err(|e| format!("cannot create {}: {e}", work.0.display()))?;
+        let work_dir = unpack::open_dir(&work.0)?;
+        if let Err(e) = source::unpack_crate(&tarball, &name, &work_dir) {
+            // The file had the right checksum, so downloading it again
+            // would not help; keep it out of the way of the next attempt
+            // all the same.
+            let _ = fs::remove_file(&tarball);
+            return Err(Error::Other(format!("cannot unpack {name}: {e}")));
+        }
+        let src_dir = unpack::open_dir(&src_path)?;
+        work_dir
+            .rename(name.as_str(), &src_dir, name.as_str())
+            .map_err(|e| format!("cannot move {name} to {}: {e}", final_path.display()))?;
+        drop(lock);
+        Ok(final_path)
+    }
+
+    /// Makes sure the verified crate file of `krate` is at `tarball`.
+    fn fetch_crate(
+        &self,
+        krate: &CrateRef,
+        tarball: &Path,
+        received: &mut dyn FnMut(u64),
+    ) -> Result<(), Error> {
+        let name = krate.dir_name();
+        // A file in the cache was verified when it was downloaded; it is
+        // verified again, should the disk or somebody have changed it.
+        if let Ok(actual) = source::hash_file(tarball) {
+            if actual.eq_ignore_ascii_case(&krate.checksum) {
+                return Ok(());
+            }
+            fs::remove_file(tarball)
+                .map_err(|e| format!("cannot remove {}: {e}", tarball.display()))?;
+        }
+        if self.options.offline {
+            return Err(Error::Offline(format!("the crate file of {name}")));
+        }
+        let config = self.config()?;
+        let url = config.download_url(krate);
+        // An index fetched over HTTPS must not send us to plain HTTP.
+        if !(url.starts_with("https://")
+            || (url.starts_with("http://") && self.options.index_url.starts_with("http://")))
+        {
+            return Err(Error::Other(format!(
+                "refusing to download {url}: not an https URL"
+            )));
+        }
+
+        let part = tarball.with_file_name(cache::temp_name(tarball));
+        let part = Scratch(part);
+        let mut file = File::create(&part.0)
+            .map_err(|e| format!("cannot create {}: {e}", part.0.display()))?;
+        let actual = download::fetch(
+            &url,
+            &mut file,
+            MAX_CRATE_FILE,
+            &mut |file| {
+                file.set_len(0)?;
+                file.rewind()
+            },
+            &mut |so_far, _| received(so_far),
+        )
+        .map_err(|e| match e {
+            download::Error::NotFound => {
+                Error::Other(format!("{name} is not on the registry ({url}: not found)"))
+            }
+            other => Error::Other(other.message(&url)),
+        })?;
+        if !actual.eq_ignore_ascii_case(&krate.checksum) {
+            return Err(Error::Checksum {
+                krate: name,
+                expected: krate.checksum.to_ascii_lowercase(),
+                actual,
+            });
+        }
+        let size = file
+            .flush()
+            .and_then(|()| file.metadata())
+            .map_err(|e| format!("cannot write {}: {e}", part.0.display()))?
+            .len();
+        drop(file);
+        fs::rename(&part.0, tarball)
+            .map_err(|e| format!("cannot write {}: {e}", tarball.display()))?;
+        self.counters
+            .crate_downloads
+            .fetch_add(1, Ordering::Relaxed);
+        self.counters.crate_bytes.fetch_add(size, Ordering::Relaxed);
+        Ok(())
+    }
+
+    // ─── Batches ────────────────────────────────────────────────────────
+
+    /// Runs `job` on every item, on up to [`Options::connections`] threads.
+    /// A job reports the bytes it received so far through its second
+    /// argument. `progress` is called on the calling thread.
+    fn batch<I: Sync, T: Send>(
+        &self,
+        items: &[I],
+        label: impl Fn(&I) -> String,
+        job: impl Fn(&I, &mut dyn FnMut(u64)) -> Result<T, Error> + Sync,
+        progress: &mut dyn FnMut(Progress<'_>),
+    ) -> Vec<Result<T, Error>> {
+        enum Event<T> {
+            Bytes(usize, u64),
+            Done(usize, Result<T, Error>),
+        }
+        let total = items.len();
+        let mut results: Vec<Option<Result<T, Error>>> = (0..total).map(|_| None).collect();
+        let workers = self.options.connections.min(total);
+        let next = AtomicUsize::new(0);
+        let (sender, receiver) = mpsc::channel::<Event<T>>();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let sender = sender.clone();
+                let (next, job) = (&next, &job);
+                scope.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        let result = job(item, &mut |bytes| {
+                            let _ = sender.send(Event::Bytes(i, bytes));
+                        });
+                        let _ = sender.send(Event::Done(i, result));
+                    }
+                });
+            }
+            drop(sender);
+
+            // Bytes per item, so that a download tried again is not
+            // counted twice.
+            let mut bytes = vec![0u64; total];
+            let mut sum = 0u64;
+            let mut done = 0;
+            for event in receiver {
+                match event {
+                    Event::Bytes(i, so_far) => {
+                        sum = sum - bytes[i] + so_far;
+                        bytes[i] = so_far;
+                        progress(Progress {
+                            done,
+                            total,
+                            bytes: sum,
+                            finished: None,
+                        });
+                    }
+                    Event::Done(i, result) => {
+                        done += 1;
+                        results[i] = Some(result);
+                        progress(Progress {
+                            done,
+                            total,
+                            bytes: sum,
+                            finished: Some(&label(&items[i])),
+                        });
+                    }
+                }
+            }
+        });
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(Error::Other("the request was not run".into()))))
+            .collect()
+    }
+}
+
+/// Checks that the parts of `krate` can be used in URLs and file names.
+fn check_crate(krate: &CrateRef) -> Result<(), Error> {
+    index::check_name(&krate.name)?;
+    index::check_version(&krate.version)?;
+    index::check_checksum(&krate.checksum)?;
+    Ok(())
+}
+
+/// Removes a directory tree, or whatever else has that name.
+fn remove_all(path: &Path) -> Result<(), Error> {
+    let result = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(_) => return Ok(()),
+    };
+    result.map_err(|e| Error::Other(format!("cannot remove {}: {e}", path.display())))
+}
+
+/// A file or directory removed when dropped.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.0).is_ok_and(|m| m.is_dir()) {
+            let _ = fs::remove_dir_all(&self.0);
+        } else {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
