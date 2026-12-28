@@ -16,7 +16,10 @@ name = "ship"
 path = "src/main.rs"
 
 [dependencies]
+compcol = { version = "0.8.3", default-features = false, features = ["std", "xz", "gzip"] }
 oscall = "0.1.13"
+purecrypto = { version = "0.10.9", default-features = false, features = ["hash"] }
+rsurl = { version = "0.1.24", default-features = false, features = ["purecrypto-tls"] }
 toctou = "0.1.0"
 toml = "1.2.3"
 

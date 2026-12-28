@@ -15,6 +15,7 @@
 
 mod config;
 mod gc;
+mod install;
 mod mem;
 mod prio;
 mod target;
