@@ -40,16 +40,20 @@ itself.
 
 ## What works
 
-- `ship build`, `ship check`, `ship run`, `ship test`, with cargo's output
-  and exit statuses.
-- Package selection: `-p` (workspace members, with `*` and `?`),
-  `--workspace`, `--exclude`, default members, `--manifest-path`.
+- `ship build`, `ship check`, `ship run`, `ship test`, `ship bench`,
+  `ship clippy`, `ship fmt`, `ship clean`, `ship update`, with cargo's
+  output and exit statuses.
+- Package selection: `-p`, `--workspace`, `--exclude`, default members,
+  `--manifest-path`. `-p` takes cargo's package ID specs (`name`,
+  `name@1.2`, a URL) and may name a dependency; `*` and `?` match workspace
+  members.
 - Target selection: `--lib`, `--bin`, `--bins`, `--example`, `--examples`,
   `--test`, `--tests`, `--bench`, `--benches`, `--all-targets`, and
   `required-features`.
 - Features: `-F`/`--features`, `--all-features`, `--no-default-features`.
-- Profiles: `--release`, `--profile`, and the `[profile]` tables of the
-  manifest.
+- Profiles: `--release`, `--profile`, the `[profile]` tables of the
+  manifest, those of `.cargo/config.toml` and `--config`, and the
+  `CARGO_PROFILE_<NAME>_<KEY>` variables, layered as cargo layers them.
 - `--target <triple>` and `build.target` (one target per build).
 - `-j`, `--keep-going`, `--locked`, `--offline`, `--frozen`, `--target-dir`,
   `-v`, `-q`, `--color`, `--message-format short`, `-C`, `--config`.
@@ -64,17 +68,34 @@ itself.
   `default-run`), arguments after `--`.
 - `ship test`: unit and integration tests, a test name filter, arguments
   after `--`, `--no-run`, `--no-fail-fast`.
+- `ship bench`: the `bench` profile, `--bench` passed to the benchmarks, a
+  name filter, arguments after `--`, `--no-run`, `--no-fail-fast`.
+- `ship clippy`: `ship check` through the toolchain's `clippy-driver`, lint
+  arguments after `--`, `--no-deps`. Its results are kept in a `clippy`
+  directory of the target directory, apart from those of `ship check`.
+- `ship fmt`: the toolchain's `rustfmt` on the targets of the workspace
+  members, `--check`, `--all`, `-p`, arguments after `--`. Nothing is
+  compiled.
+- `ship clean`: `-p`, `--release`, `--profile`, `--target`, `--doc`,
+  `-n`/`--dry-run`. A directory that does not look like a target directory
+  is not touched.
+- `ship update`: everything, or the packages named; `--recursive`,
+  `--precise`, `--workspace`, `--dry-run`. The `Cargo.lock` written is the
+  one cargo writes.
 - `ship --version`, `ship --list`, `ship help`, `ship --explain`, `ship gc`.
 
 `ship` builds and tests itself this way.
 
 ## Not supported yet
 
-- Every other cargo command (`doc`, `bench`, `clean`, `clippy`, `fmt`,
-  `install`, `publish`, `add`, `update`, `tree`, `metadata`, ...):
-  ``ship: `doc` is not supported yet``.
+- Every other cargo command (`doc`, `install`, `publish`, `add`, `tree`,
+  `metadata`, `fix`, ...): ``ship: `doc` is not supported yet``.
 - Documentation tests. `ship test` says so and runs the other tests.
-- `-p` naming a dependency instead of a workspace member.
+- `-p` naming a dependency that the selected workspace members do not
+  build (an optional one that is off, one for another platform).
+- `ship clippy --fix`, `ship fmt --message-format`, `ship update
+  --breaking`, and `ship update --precise` with a short commit id for a git
+  dependency (the full id works).
 - Registries other than crates.io, the git index protocol, source
   replacement (so `cargo vendor` directories too), registries that need
   authentication.
@@ -82,8 +103,8 @@ itself.
 - `[patch]` and `[replace]`.
 - `--message-format json`, `--timings`, `--unit-graph`, `--artifact-dir`,
   `--future-incompat-report`, `-Z` flags and `cargo-features`.
-- `[profile]` tables in `.cargo/config.toml` (a warning is printed; the ones
-  in `Cargo.toml` are used), profile `rustflags` and `trim-paths`.
+- Profile `rustflags` and `trim-paths`, and package overrides given in the
+  environment (`CARGO_PROFILE_<NAME>_PACKAGE_...`).
 - Artifact dependencies, several build scripts in one package, per-package
   targets, `metabuild`, path bases.
 - `target.<triple>.runner` (`ship run` and `ship test` refuse to run), the
@@ -118,8 +139,9 @@ gc-max-size = "200G"
 | `nice` | `10` | CPU niceness (0 to 19); `false` leaves it alone. |
 | `ionice` | `"idle"` | I/O priority: `"idle"`, `"best-effort"` or `"best-effort:N"` (0 to 7); `false` leaves it alone. |
 | `nice-run` | `false` | Whether the program `ship run` starts is lowered too. |
+| `pipelining` | `true` | Start the crates that depend on a library as soon as its metadata is written, before its code is generated. |
 | `mem-per-job` | `"1.5G"` | Memory to count for each parallel job; `false` or `0` turns the memory gate off. |
-| `oom-score-adj` | `500` | Make the build the first to go if memory runs out (0 to 1000); `false` leaves it alone. |
+| `oom-score-adj` | `500` | Make the compilers and build scripts the first to go if memory runs out (0 to 1000); `false` leaves it alone. |
 
 Durations take `s`, `m`, `h`, `d` or `w` (a bare number is days); sizes take
 `K`, `M`, `G` or `T`.
@@ -173,6 +195,9 @@ ship gc [--all] [--max-age <duration>] [--max-size <size>]
 Without `--all`, `ship gc` cleans the current project's target directory,
 wherever it is.
 
+`ship clean` is cargo's: it removes the target directory of the current
+project, or with `-p` what was built of the packages named.
+
 "Last used" relies on file access times. On a filesystem mounted `noatime`
 artifacts look unused from the moment they were built, which costs extra
 rebuilds but breaks nothing.
@@ -205,6 +230,10 @@ A toolchain that is not installed is downloaded from
 the SHA-256 published in the channel manifest, and installed. An installed
 `stable`, `beta` or `nightly` is used as it is: `ship` does not update it.
 
+`ship clippy` and `ship fmt` use the `clippy-driver` and the `rustfmt` of
+the selected toolchain. A toolchain installed with `toolchain-profile =
+"minimal"` has neither; `ship` then says which component is missing.
+
 `ship -vV` shows the compiler that was selected and why.
 
 ## Priority and memory
@@ -221,6 +250,10 @@ first, `ship` reads the available memory. If it does not hold one
 seconds, the job is not started: `ship` waits for a running job to finish or
 for a quarter of a second, and looks again. One job always runs, so a build
 makes progress however short of memory the machine is.
+
+`oom-score-adj` is set on the compilers and the build scripts only. `ship`
+itself and the programs `ship run`, `ship test` and `ship bench` start keep
+their score.
 
 Among the jobs that are ready, the one started first is the one with the
 longest chain of jobs depending on it.
