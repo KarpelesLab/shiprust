@@ -54,12 +54,18 @@
 //! What is held back, and why, is reported ([`Event::Waiting`]) for the
 //! caller's status line.
 //!
-//! The setting, in the `[ship]` table of a cargo `config.toml` (or as the
-//! environment variable in parentheses), is the one of [`crate::mem`]:
+//! The settings, in the `[ship]` table of a cargo `config.toml` (or as the
+//! environment variable in parentheses), which [`Options::from_config`]
+//! reads:
 //!
-//! - `mem-per-job` (`SHIP_MEM_PER_JOB`): the memory to count for a job.
-//!   Default `"1.5G"`; `false` or `0` turns the gate off.
-//!   [`Options::from_config`] reads it.
+//! - `mem-per-job` (`SHIP_MEM_PER_JOB`), the one of [`crate::mem`]: the
+//!   memory to count for a job. Default `"1.5G"`; `false` or `0` turns the
+//!   gate off.
+//! - `pipelining` (`SHIP_PIPELINING`): whether jobs that wait for a
+//!   milestone of a job start when it is reached (see
+//!   [Milestones](self#milestones)), which for a build is whether the
+//!   dependents of a library start when its metadata is written. Default
+//!   `true`; `false` makes them wait for the job to end.
 //!
 //! # Order
 //!
@@ -78,12 +84,54 @@
 //! graph alone: two builds of the same graph start their jobs in the same
 //! order, as far as the time each job takes allows.
 //!
+//! # Milestones
+//!
+//! A job usually has something to give before it is over: a compiler has
+//! written the metadata of a library long before it has generated its
+//! code, and that is all the compilers of most dependents read. A
+//! [`Milestone`] is a name for such a point. A dependency can be declared
+//! on a milestone of a job rather than on its end ([`Graph::depend_at`]),
+//! and the work of the job says when it has reached it
+//! ([`JobCtx::reached`]): the jobs that waited for nothing else become
+//! ready at once, while the job goes on running. Nothing else changes for
+//! the job: it keeps its slot and its jobserver token, it counts for the
+//! memory gate and in [`Progress::running`] until it returns, and the jobs
+//! that depend on it plainly ([`Graph::add`], [`Graph::depend`]) wait for
+//! it to succeed. What the milestones mean is the caller's business: the
+//! scheduler only compares them.
+//!
+//! - A job that succeeds has reached all of its milestones, signalled or
+//!   not: a dependency on a milestone is never harder to satisfy than a
+//!   plain one.
+//! - A milestone reached stays reached, whatever becomes of the job: what
+//!   it stood for was there when it was signalled. See below for a job
+//!   that fails afterwards.
+//! - With [`Options::pipelining`] off, a dependency on a milestone is a
+//!   plain dependency: the same graph runs in the stricter order, which is
+//!   the switch to tell whether an oddity comes from the overlap.
+//!
+//! [`Event::Reached`] tells the caller.
+//!
 //! # Failure
 //!
 //! When a job fails, no further job is started and the ones running are
 //! left to finish, as cargo does; with [`Options::keep_going`], everything
 //! that does not depend on a failed job still runs. A job that panics has
 //! failed. The [`Report`] says what became of each job.
+//!
+//! A job that fails after it signalled a milestone is a failed job like
+//! any other: the jobs that waited for its end are not run. The jobs that
+//! only waited for the milestone are another matter, for what they needed
+//! was there and is not taken back. Those already running are left to
+//! finish, and may well succeed (cargo does the same with the dependents
+//! of a library whose code generation fails after its metadata was
+//! written: stopping them would save little and lose their diagnostics);
+//! the build has failed all the same. Those not yet started are not
+//! started, as nothing is after a failure; with
+//! [`Options::keep_going`] they run, being jobs that do not depend on
+//! anything that failed: every dependency they declared was satisfied. A
+//! caller for whom the end of the job matters to some dependent must say
+//! so with a plain dependency.
 //!
 //! # Interruption
 //!
@@ -162,12 +210,30 @@ pub enum Weight {
 /// What a job returns: `Err` with the message to show when it failed.
 pub type JobResult = Result<(), String>;
 
+/// A point in the work of a job that other jobs may wait for instead of
+/// its end, by the name the caller gives it (`Milestone("metadata")`): see
+/// the [module documentation](self#milestones). Two milestones are the
+/// same when their names are; the milestones of different jobs have
+/// nothing to do with one another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Milestone(pub &'static str);
+
+impl fmt::Display for Milestone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 type Work<'a> = Box<dyn FnOnce(&JobCtx<'_>) -> JobResult + Send + 'a>;
+
+/// What a job waits for: a job, and the milestone of it that is enough;
+/// `None` for its end.
+type Edge = (usize, Option<Milestone>);
 
 struct Node<'a> {
     name: String,
     weight: Weight,
-    deps: Vec<usize>,
+    deps: Vec<Edge>,
     work: Work<'a>,
 }
 
@@ -203,7 +269,7 @@ impl<'a> Graph<'a> {
         self.nodes.push(Node {
             name: name.into(),
             weight,
-            deps: deps.iter().map(|dep| dep.0).collect(),
+            deps: deps.iter().map(|dep| (dep.0, None)).collect(),
             work: Box::new(work),
         });
         JobId(self.nodes.len() - 1)
@@ -218,7 +284,24 @@ impl<'a> Graph<'a> {
     /// If `job` is not a job of this graph.
     #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub fn depend(&mut self, job: JobId, on: JobId) {
-        self.nodes[job.0].deps.push(on.0);
+        self.nodes[job.0].deps.push((on.0, None));
+    }
+
+    /// Makes `job` depend on `on` having reached `milestone`: `job` may
+    /// start as soon as the work of `on` has said so
+    /// ([`JobCtx::reached`]), while `on` is still running, or when `on`
+    /// has succeeded without saying so. See the
+    /// [module documentation](self#milestones).
+    ///
+    /// A job that depends on another both plainly and on a milestone waits
+    /// for its end; one that depends on several milestones of a job waits
+    /// for all of them.
+    ///
+    /// # Panics
+    ///
+    /// If `job` is not a job of this graph.
+    pub fn depend_at(&mut self, job: JobId, on: JobId, milestone: Milestone) {
+        self.nodes[job.0].deps.push((on.0, Some(milestone)));
     }
 
     /// The number of jobs.
@@ -282,6 +365,11 @@ pub struct Options {
     /// How long after an interruption the processes still running are
     /// killed.
     pub kill_after: Duration,
+    /// Whether a dependency on a [`Milestone`] is satisfied when the
+    /// milestone is reached, which lets a job and the jobs that wait for
+    /// its milestone run at once; `false` makes every such dependency a
+    /// plain one, satisfied when the job has succeeded.
+    pub pipelining: bool,
 }
 
 impl Default for Options {
@@ -295,17 +383,37 @@ impl Default for Options {
             ramp: gate::RAMP,
             poll: gate::POLL,
             kill_after: Duration::from_secs(3),
+            pipelining: true,
         }
     }
 }
 
 impl Options {
-    /// The defaults, with `[ship] mem-per-job` from the configuration.
+    /// The defaults, with `[ship] mem-per-job` and `[ship] pipelining`
+    /// from the configuration.
     pub fn from_config(cfg: &Config) -> Options {
         Options {
             mem_per_job: crate::mem::mem_per_job(cfg),
+            pipelining: pipelining(cfg),
             ..Options::default()
         }
+    }
+}
+
+/// `[ship] pipelining` (`SHIP_PIPELINING`): `true` unless it is set to
+/// `false`. A value that is neither is reported in a warning and taken for
+/// `true`.
+fn pipelining(cfg: &Config) -> bool {
+    match cfg.ship("pipelining") {
+        None => true,
+        Some(value) => cfg.ship_bool("pipelining").unwrap_or_else(|| {
+            let shown = match &value {
+                toml::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            eprintln!("ship: warning: ignoring invalid [ship] pipelining = {shown}");
+            true
+        }),
     }
 }
 
@@ -347,6 +455,18 @@ pub enum Event<'a> {
         /// What it said.
         text: &'a str,
     },
+    /// A job that is still running reached a milestone
+    /// ([`JobCtx::reached`]): the jobs that waited for it may start. Sent
+    /// once per milestone of a job, before its `Finished`, and not for the
+    /// milestones a job never signalled.
+    Reached {
+        /// The job.
+        job: JobId,
+        /// Its name.
+        name: &'a str,
+        /// The milestone.
+        milestone: Milestone,
+    },
     /// A job returned.
     Finished {
         /// The job.
@@ -384,7 +504,8 @@ pub struct Progress {
     pub failed: usize,
     /// Jobs that will not run, because a job they depend on failed.
     pub skipped: usize,
-    /// Jobs running now, heavy and light.
+    /// Jobs running now, heavy and light: started and not returned, those
+    /// that have reached a milestone included.
     pub running: usize,
 }
 
@@ -402,7 +523,7 @@ pub enum Status {
     Ok,
     /// It ran and failed.
     Failed,
-    /// It was not run: a job it depends on failed, or the build stopped
+    /// It was not run: a job it waited for failed, or the build stopped
     /// before its turn (after a failure, or interrupted).
     Skipped,
 }
@@ -469,6 +590,7 @@ impl Report {
 
 enum Msg {
     Done(usize, JobResult),
+    Reached(usize, Milestone),
     Message(usize, String),
     Cancel(Cause),
 }
@@ -548,6 +670,16 @@ impl JobCtx<'_> {
     /// on the thread that called `run`.
     pub fn message(&self, text: impl Into<String>) {
         let _ = self.tx.send(Msg::Message(self.job, text.into()));
+    }
+
+    /// Tells the scheduler that the job has reached `milestone`: the jobs
+    /// that depend on it with [`Graph::depend_at`] and wait for nothing
+    /// else may start now, while this one goes on. To be called when what
+    /// the milestone stands for is there for good, since it is not taken
+    /// back; calling it again, or for a milestone nothing waits for, does
+    /// nothing. See the [module documentation](self#milestones).
+    pub fn reached(&self, milestone: Milestone) {
+        let _ = self.tx.send(Msg::Reached(self.job, milestone));
     }
 
     /// The jobserver of the build, to configure the commands of the job
@@ -702,7 +834,7 @@ impl Scheduler {
         graph: Graph<'_>,
         on_event: &mut dyn FnMut(Event<'_>, &Progress),
     ) -> Result<Report, GraphError> {
-        let plan = Plan::new(&graph)?;
+        let plan = Plan::new(&graph, self.options.pipelining)?;
         let (tx, rx) = mpsc::channel();
         let shared = Shared {
             cancelled: AtomicBool::new(false),
@@ -750,6 +882,7 @@ impl Scheduler {
             rx,
             on_event,
             state: vec![State::Waiting; total],
+            reached: vec![Vec::new(); total],
             ready_heavy: BinaryHeap::new(),
             ready_light: BinaryHeap::new(),
             running_heavy: Vec::new(),
@@ -773,9 +906,10 @@ impl Scheduler {
 
 /// The order of a graph: who waits for whom, and who goes first.
 struct Plan {
-    /// For each job, the jobs that depend on it.
-    dependents: Vec<Vec<usize>>,
-    /// For each job, how many jobs it still waits for.
+    /// For each job, the jobs that depend on it, each with the milestone
+    /// that is enough for it (`None`: the end of the job).
+    dependents: Vec<Vec<Edge>>,
+    /// For each job, how many of its dependencies are not satisfied yet.
     waiting_for: Vec<usize>,
     weight: Vec<Weight>,
     /// For each job, what it is ordered by among the ready jobs: larger
@@ -789,22 +923,35 @@ struct Plan {
 type Priority = (u32, u32, Reverse<usize>);
 
 impl Plan {
-    fn new(graph: &Graph<'_>) -> Result<Plan, GraphError> {
+    /// `pipelining` off makes every dependency a plain one.
+    fn new(graph: &Graph<'_>, pipelining: bool) -> Result<Plan, GraphError> {
         let total = graph.nodes.len();
         let mut dependents = vec![Vec::new(); total];
         let mut waiting_for = vec![0; total];
         for (job, node) in graph.nodes.iter().enumerate() {
             let mut deps = node.deps.clone();
-            // Said twice is said once.
+            if !pipelining {
+                for dep in &mut deps {
+                    dep.1 = None;
+                }
+            }
+            // Said twice is said once. The plain dependency on a job comes
+            // first of those on it, and says more than the others.
             deps.sort_unstable();
             deps.dedup();
-            for dep in deps {
+            let mut plain = None;
+            for (dep, milestone) in deps {
                 if dep >= total {
                     return Err(GraphError::UnknownDependency {
                         job: node.name.clone(),
                     });
                 }
-                dependents[dep].push(job);
+                if milestone.is_none() {
+                    plain = Some(dep);
+                } else if plain == Some(dep) {
+                    continue;
+                }
+                dependents[dep].push((job, milestone));
                 waiting_for[job] += 1;
             }
         }
@@ -814,7 +961,7 @@ impl Plan {
         let mut next = 0;
         while let Some(&job) = order.get(next) {
             next += 1;
-            for &dependent in &dependents[job] {
+            for &(dependent, _) in &dependents[job] {
                 left[dependent] -= 1;
                 if left[dependent] == 0 {
                     order.push(dependent);
@@ -830,11 +977,17 @@ impl Plan {
         let weight: Vec<Weight> = graph.nodes.iter().map(|node| node.weight).collect();
         let mut chain = vec![0u32; total];
         for &job in order.iter().rev() {
-            let after = dependents[job].iter().map(|&d| chain[d]).max().unwrap_or(0);
+            let after = dependents[job]
+                .iter()
+                .map(|&(d, _)| chain[d])
+                .max()
+                .unwrap_or(0);
             chain[job] = after + u32::from(weight[job] == Weight::Heavy);
         }
         let priority = (0..total)
             .map(|job| {
+                // A job that waits for two milestones of this one is one
+                // dependent: close enough for an order.
                 let fanout = u32::try_from(dependents[job].len()).unwrap_or(u32::MAX);
                 (chain[job], fanout, Reverse(job))
             })
@@ -874,6 +1027,8 @@ struct Run<'r, 'a> {
     rx: Receiver<Msg>,
     on_event: &'r mut dyn FnMut(Event<'_>, &Progress),
     state: Vec<State>,
+    /// For each job, the milestones it has signalled.
+    reached: Vec<Vec<Milestone>>,
     ready_heavy: BinaryHeap<Priority>,
     ready_light: BinaryHeap<Priority>,
     /// The heavy jobs running, with the time each was started at.
@@ -953,7 +1108,16 @@ impl<'r, 'a> Run<'r, 'a> {
         (self.on_event)(event, &self.progress);
     }
 
-    /// Queues a job whose dependencies are all done.
+    /// Takes note that a dependency of `dependent` is satisfied, and
+    /// queues it when that was the last.
+    fn satisfy(&mut self, dependent: usize) {
+        self.plan.waiting_for[dependent] -= 1;
+        if self.plan.waiting_for[dependent] == 0 && self.state[dependent] == State::Waiting {
+            self.ready(dependent);
+        }
+    }
+
+    /// Queues a job whose dependencies are all satisfied.
     fn ready(&mut self, job: usize) {
         let priority = self.plan.priority[job];
         match self.plan.weight[job] {
@@ -1049,7 +1213,29 @@ impl<'r, 'a> Run<'r, 'a> {
                 name: &names[job],
                 text: &text,
             }),
+            Msg::Reached(job, milestone) => {
+                // Only a job that is running reaches anything, and only
+                // once.
+                if self.state[job] != State::Running || self.reached[job].contains(&milestone) {
+                    return;
+                }
+                self.reached[job].push(milestone);
+                for at in 0..self.plan.dependents[job].len() {
+                    let (dependent, needs) = self.plan.dependents[job][at];
+                    if needs == Some(milestone) {
+                        self.satisfy(dependent);
+                    }
+                }
+                self.emit(Event::Reached {
+                    job: JobId(job),
+                    name: &names[job],
+                    milestone,
+                });
+            }
             Msg::Done(job, result) => {
+                if self.state[job] != State::Running {
+                    return;
+                }
                 self.progress.running -= 1;
                 match self.plan.weight[job] {
                     Weight::Light => self.running_light -= 1,
@@ -1063,13 +1249,12 @@ impl<'r, 'a> Run<'r, 'a> {
                     Ok(()) => {
                         self.state[job] = State::Ok;
                         self.progress.ok += 1;
+                        // Everything that was not satisfied by a milestone
+                        // already.
                         for at in 0..self.plan.dependents[job].len() {
-                            let dependent = self.plan.dependents[job][at];
-                            self.plan.waiting_for[dependent] -= 1;
-                            if self.plan.waiting_for[dependent] == 0
-                                && self.state[dependent] == State::Waiting
-                            {
-                                self.ready(dependent);
+                            let (dependent, needs) = self.plan.dependents[job][at];
+                            if needs.is_none_or(|m| !self.reached[job].contains(&m)) {
+                                self.satisfy(dependent);
                             }
                         }
                     }
@@ -1110,12 +1295,18 @@ impl<'r, 'a> Run<'r, 'a> {
         }
     }
 
-    /// Marks everything that depends on `failed`, however far, as not to
-    /// be run.
+    /// Marks everything that waits for `failed`, however far, as not to
+    /// be run: the jobs with a dependency that will never be satisfied.
+    /// Those that only waited for a milestone `failed` reached are not
+    /// among them.
     fn skip_dependents(&mut self, failed: usize) {
         let mut stack = vec![failed];
         while let Some(job) = stack.pop() {
-            for &dependent in &self.plan.dependents[job] {
+            for &(dependent, needs) in &self.plan.dependents[job] {
+                // A job that never ran has reached nothing.
+                if needs.is_some_and(|m| self.reached[job].contains(&m)) {
+                    continue;
+                }
                 // A job that waits for a failed job never became ready.
                 if self.state[dependent] == State::Waiting {
                     self.state[dependent] = State::Skipped;

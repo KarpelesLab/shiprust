@@ -14,7 +14,9 @@ use crate::rustc::depinfo::DepInfo;
 use crate::rustc::diag::{self, Dedupe, LineSplitter, UnitOutput, unit_name};
 use crate::rustc::target::{FileKind, TargetInfo};
 use crate::rustc::version::Version;
-use crate::sched::{self, Graph, JobCtx, JobId, JobResult, Jobserver, Scheduler, Weight};
+use crate::sched::{
+    self, Graph, JobCtx, JobId, JobResult, Jobserver, Milestone, Scheduler, Weight,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
@@ -33,6 +35,11 @@ const RUSTC_INFO_FILE: &str = ".ship-rustc-info.json";
 const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 # This file is a cache directory tag created by ship.\n\
 # For information about cache directory tags see https://bford.info/cachedir/\n";
+
+/// What the job of a library reaches when the compiler has written its
+/// metadata: all that the libraries depending on it wait for
+/// ([`Invoker::only_needs_metadata`]).
+const METADATA: Milestone = Milestone("metadata");
 
 /// How a build ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +168,8 @@ struct State<'a> {
     invoker: Invoker<'a>,
     /// What each build script run said, once it is known.
     outputs: Mutex<Vec<Option<Arc<BuildOutput>>>>,
-    /// The stamp of each unit, once it is fresh or built.
+    /// The stamp of each unit, once it is fresh or built, or being built
+    /// with its metadata written.
     stamps: Mutex<Vec<Option<String>>>,
     dedupe: Mutex<Dedupe>,
     warnings: AtomicUsize,
@@ -357,8 +365,10 @@ impl State<'_> {
         }
     }
 
-    fn finish(&self, unit: usize, mut record: Record) -> JobResult {
-        record.stamp = fingerprint::new_stamp(&self.plan.units[unit].hash);
+    /// Writes the record of a unit that is built, which makes it so:
+    /// `stamp` is the one drawn for this build of it.
+    fn finish(&self, unit: usize, mut record: Record, stamp: String) -> JobResult {
+        record.stamp = stamp;
         record.deps = self.dep_stamps(unit);
         let file = self.record_file(unit);
         record
@@ -372,6 +382,10 @@ impl State<'_> {
         let invocation = self.invocation(unit).map_err(|e| e.to_string())?;
         let built_at = self.prepare(unit)?;
         self.announce(ctx, &invocation);
+        // Drawn before the compiler runs: the dependents that start on the
+        // metadata record it while the unit is still being built.
+        let stamp = fingerprint::new_stamp(&self.plan.units[unit].hash);
+        let pipelines = self.invoker.pipelines(unit);
 
         let mut cmd = invocation.command();
         cmd.stdin(Stdio::null()).stderr(Stdio::piped());
@@ -389,12 +403,16 @@ impl State<'_> {
         let mut output = UnitOutput::new();
         let mut lines = LineSplitter::new();
         let mut on_line = |line: &str| {
-            let event = output.line(line, &mut lock(&self.dedupe), self.req.color);
-            // `diag::Event::Artifact` is where pipelining would start the
-            // dependents of a library whose metadata is written: see the
-            // module documentation.
-            if let diag::Event::Print(text) = event {
-                self.send(Some(ctx), Event::Diagnostic { text });
+            match output.line(line, &mut lock(&self.dedupe), self.req.color) {
+                diag::Event::Print(text) => self.send(Some(ctx), Event::Diagnostic { text }),
+                // The metadata of a library is written: the libraries that
+                // depend on it may be compiled from here on, against this
+                // build of it. The stamp is there before they are.
+                diag::Event::Artifact(artifact) if pipelines && artifact.emit == "metadata" => {
+                    lock(&self.stamps)[unit] = Some(stamp.clone());
+                    ctx.reached(METADATA);
+                }
+                _ => {}
             }
         };
         if let Some(mut stderr) = child.stderr.take() {
@@ -460,7 +478,7 @@ impl State<'_> {
                 record.files.push((path, state));
             }
         }
-        self.finish(unit, record)
+        self.finish(unit, record, stamp)
     }
 
     fn run_script(&self, unit: usize, ctx: &JobCtx<'_>) -> JobResult {
@@ -597,7 +615,8 @@ impl State<'_> {
             ));
         }
         lock(&self.outputs)[unit] = Some(Arc::new(output));
-        self.finish(unit, record)
+        let stamp = fingerprint::new_stamp(&of.hash);
+        self.finish(unit, record, stamp)
     }
 
     /// Puts the files of a unit in the profile directory under their plain
@@ -823,10 +842,33 @@ pub fn run(
         let of = &plan.units[unit];
         if dirty[unit].is_some() {
             let mut deps = Vec::new();
+            // The jobs whose metadata is all this one waits for.
+            let mut metadata = Vec::new();
             for dep in &of.deps {
-                deps.extend(unit_job[dep.unit]);
+                let pipelined = matches!(dep.role, DepRole::Extern(_))
+                    && state.invoker.only_needs_metadata(unit, dep.unit);
+                if pipelined {
+                    metadata.extend(unit_job[dep.unit]);
+                } else {
+                    deps.extend(unit_job[dep.unit]);
+                }
                 if dep.role == DepRole::Bin {
                     deps.extend(uplift_job[dep.unit]);
+                }
+            }
+            if state.invoker.links(unit) {
+                // What links needs the code of every library below it, and
+                // a library it names may be done before one further down
+                // is, having only waited for its metadata.
+                let mut seen = HashSet::new();
+                let mut stack: Vec<usize> = vec![unit];
+                while let Some(at) = stack.pop() {
+                    for dep in &plan.units[at].deps {
+                        if matches!(dep.role, DepRole::Extern(_)) && seen.insert(dep.unit) {
+                            deps.extend(unit_job[dep.unit]);
+                            stack.push(dep.unit);
+                        }
+                    }
                 }
             }
             let state = &state;
@@ -837,6 +879,9 @@ pub fn run(
                     state.compile(unit, ctx)
                 }
             });
+            for on in metadata {
+                graph.depend_at(job, on, METADATA);
+            }
             unit_job[unit] = Some(job);
             jobs.push(Job::Unit(unit));
         }
@@ -873,7 +918,9 @@ pub fn run(
                     });
                 }
             }
-            sched::Event::Message { .. } => {}
+            // What a job said, or that the dependents of a library may
+            // start: nothing to show beyond what was drained above.
+            sched::Event::Message { .. } | sched::Event::Reached { .. } => {}
             sched::Event::Finished { job, error, .. } => {
                 if let Some(text) = error.filter(|text| !text.is_empty()) {
                     reporter.report(Event::Error {

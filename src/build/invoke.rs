@@ -318,16 +318,40 @@ impl<'a> Invoker<'a> {
         }
     }
 
+    /// Whether the unit is a library whose metadata is written, and
+    /// announced by the compiler, before its code is generated, and is all
+    /// that some dependents need: an `rlib` built as such. Not a
+    /// procedural macro or a dynamic library, which are loaded or linked
+    /// whole, and not a check, which makes nothing else.
+    pub fn pipelines(&self, unit: usize) -> bool {
+        let of = &self.plan.units[unit];
+        of.mode == UnitMode::Build && !requires_upstream_objects(self.target(of), of.mode)
+    }
+
+    /// Whether the unit `parent` needs nothing of the code of its
+    /// dependency `dep`, only the metadata, and so may be compiled while
+    /// `dep` is: both are libraries that [pipeline](Invoker::pipelines).
+    /// This is cargo's `only_requires_rmeta`. Anything that links (a
+    /// binary, a test, a procedural macro, a build script, a dynamic
+    /// library) needs its dependencies whole.
+    pub fn only_needs_metadata(&self, parent: usize, dep: usize) -> bool {
+        self.pipelines(parent) && self.pipelines(dep)
+    }
+
+    /// Whether the unit links, and so needs the code of every library
+    /// below it, not just of the ones it names.
+    pub fn links(&self, unit: usize) -> bool {
+        let of = &self.plan.units[unit];
+        of.mode != UnitMode::RunBuildScript && requires_upstream_objects(self.target(of), of.mode)
+    }
+
     /// The files given to a dependent as `--extern`: the metadata when that
     /// is all the dependent needs, the libraries otherwise.
-    fn extern_files(&self, parent: &Unit, dep: usize) -> Result<Vec<PathBuf>> {
+    fn extern_files(&self, parent: usize, dep: usize) -> Result<Vec<PathBuf>> {
         let of = &self.plan.units[dep];
         let target = self.target(of);
         let outputs = self.outputs(dep)?;
-        let rmeta_only = of.mode.is_check()
-            || (parent.mode == UnitMode::Build
-                && !requires_upstream_objects(self.target(parent), parent.mode)
-                && !requires_upstream_objects(target, of.mode));
+        let rmeta_only = of.mode.is_check() || self.only_needs_metadata(parent, dep);
         if rmeta_only {
             return Ok(outputs
                 .into_iter()
@@ -646,7 +670,7 @@ impl<'a> Invoker<'a> {
         for dep in &of.deps {
             match &dep.role {
                 DepRole::Extern(name) => {
-                    for file in self.extern_files(of, dep.unit)? {
+                    for file in self.extern_files(unit, dep.unit)? {
                         args.push("--extern".into());
                         let mut value = OsString::from(format!("{name}="));
                         value.push(file);

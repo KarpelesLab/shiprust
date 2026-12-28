@@ -82,6 +82,39 @@
 //! See [`fingerprint`]. `-v` reports why a unit is built again
 //! ([`Event::Dirty`]).
 //!
+//! # Pipelining
+//!
+//! The compiler writes the metadata of a library (`.rmeta`) before it
+//! generates its code, and says so on its standard error (the `artifact`
+//! notification of `--json=artifacts`). The metadata is all the compiler
+//! of another library reads, so, as in cargo, the libraries that depend on
+//! a library are started then, while its code is still being generated:
+//!
+//! - a library built as an `rlib` (`--emit=dep-info,metadata,link`) is
+//!   given to the libraries depending on it as `--extern name=lib.rmeta`,
+//!   and their jobs wait for its metadata only (a
+//!   [milestone](crate::sched#milestones) of its job);
+//! - whatever links gets `--extern name=lib.rlib` and waits for the
+//!   compiler to end: binaries, examples, tests, procedural macros, build
+//!   scripts, dynamic libraries. It also waits for every library further
+//!   down, which the libraries between may not have waited for;
+//! - procedural macros and dynamic libraries are needed whole by everyone,
+//!   and a check makes metadata and nothing else: their dependents wait
+//!   for the compiler to end, as do those of a build script's run.
+//!
+//! The stamp of a build of a library ([`fingerprint`]) is drawn before its
+//! compiler starts and is what the dependents started on its metadata
+//! record. The library's own record is written when its compiler has
+//! succeeded, with that stamp. If it fails after its metadata was written,
+//! the dependents already started are left to finish, as cargo leaves
+//! them, and may be recorded as built; but they are recorded as built
+//! against a stamp that no record carries, so the next build, which builds
+//! the library again under a new stamp, builds them again too.
+//!
+//! `[ship] pipelining = false` (`SHIP_PIPELINING`) makes every dependent
+//! wait for the compiler to end ([`crate::sched::Options::pipelining`]).
+//! The command lines are the same either way, and so is what is built.
+//!
 //! # Where this differs from cargo, on purpose
 //!
 //! - `CARGO` is the path of `ship` itself (or [`Request::cargo_exe`]). A
@@ -105,13 +138,6 @@
 //!
 //! Each of these is absent rather than half there:
 //!
-//! - **Pipelining** (starting the dependents of a library when its
-//!   `.rmeta` is written, before code generation ends). The command lines
-//!   are ready for it: libraries get `--emit=dep-info,metadata,link`,
-//!   their dependents `--extern` the `.rmeta`, and the artifact
-//!   notification arrives in `State::compile` (`exec.rs`). What is missing
-//!   is a way to tell the scheduler that the dependents of a running job
-//!   may start, while the job keeps its slot and its token.
 //! - **Documentation tests and `rustdoc`**: there is no mode for them. A
 //!   later stage needs, per library, the `--extern` and `-L` flags of a
 //!   test of that library, which [`Invoker::compile`] produces.

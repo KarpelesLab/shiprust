@@ -805,6 +805,293 @@ fn request_errors() {
 }
 
 // ---------------------------------------------------------------------------
+// Pipelining
+// ---------------------------------------------------------------------------
+
+/// A chain of libraries, `base` below `mid` below `top`, and the binary
+/// `app` on `top` alone. `base` has enough code for its compiler to be
+/// busy a while after its metadata is written; the others have next to
+/// none, so that they are done long before `base` is.
+fn chain(tag: &str) -> Scratch {
+    let s = Scratch::new(tag);
+    s.write("Cargo.toml", WORKSPACE_TOML);
+    s.write("base/Cargo.toml", &manifest("base", "1.0.0", ""));
+    let mut code = String::new();
+    for i in 0..400 {
+        code.push_str(&format!(
+            "pub fn f{i}(n: u64) -> u64 {{\n    let mut all = Vec::new();\n    \
+             for k in 0..n {{ all.push(format!(\"{{k}}-{i}\")); }}\n    \
+             all.iter().map(|text| text.len() as u64).sum::<u64>() + {i}\n}}\n"
+        ));
+    }
+    code.push_str("pub fn base() -> u64 { f7(3) }\n");
+    s.write("base/src/lib.rs", &code);
+    let on = |dep: &str| format!("[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n");
+    s.write("mid/Cargo.toml", &manifest("mid", "1.0.0", &on("base")));
+    s.write(
+        "mid/src/lib.rs",
+        "pub fn mid() -> u64 { base::base() + 1 }\n",
+    );
+    s.write("top/Cargo.toml", &manifest("top", "1.0.0", &on("mid")));
+    s.write("top/src/lib.rs", "pub fn top() -> u64 { mid::mid() + 1 }\n");
+    s.write("app/Cargo.toml", &manifest("app", "1.0.0", &on("top")));
+    s.write(
+        "app/src/main.rs",
+        "fn main() {\n    println!(\"{}\", top::top());\n}\n",
+    );
+    s
+}
+
+fn chain_request(s: &Scratch) -> Request {
+    use DepKind::Normal;
+    let packages = vec![
+        s.member("base", &[], &[]),
+        s.member("mid", &[], &[("base", Normal)]),
+        s.member("top", &[], &[("mid", Normal)]),
+        s.member("app", &[], &[("top", Normal)]),
+    ];
+    s.request(packages, app_bin(s))
+}
+
+/// The sets of units that were running at once, as the progress reports
+/// have them.
+fn overlaps(events: &Collector) -> Vec<Vec<String>> {
+    events
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Progress { active, .. } => Some(active.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The libraries and metadata files below `dir`, by name.
+fn libraries(dir: &Path, found: &mut Vec<(String, Vec<u8>)>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            libraries(&path, found);
+        } else if name.ends_with(".rlib") || name.ends_with(".rmeta") {
+            found.push((name, fs::read(&path).unwrap()));
+        }
+    }
+    found.sort();
+}
+
+const ALL_OF_CHAIN: [&str; 4] = ["base lib", "mid lib", "top lib", "app bin \"app\""];
+
+#[test]
+fn dependents_start_on_the_metadata() {
+    let s = chain("build-pipelining");
+    let req = chain_request(&s);
+    assert!(req.sched.pipelining);
+
+    let (outcome, events) = ok_build(&req);
+    assert_eq!(rebuilt(&outcome), set(&ALL_OF_CHAIN));
+    let together = overlaps(&events);
+    let libs = ["base", "mid", "top"];
+    let has = |active: &[String], name: &str| active.iter().any(|unit| unit == name);
+    // `mid` was started while the compiler of `base` was still running:
+    // nothing but the metadata of `base` can have let it.
+    assert!(
+        together
+            .iter()
+            .any(|active| has(active, "base") && has(active, "mid")),
+        "{together:?}"
+    );
+    // The binary links: it waited for all three libraries to be done,
+    // `base` included, which it does not name and which outlasts `top`.
+    let alone = |active: &[String]| !libs.iter().any(|lib| has(active, lib));
+    assert!(
+        together
+            .iter()
+            .filter(|active| has(active, "app(bin)"))
+            .all(|active| alone(active)),
+        "{together:?}"
+    );
+    let text = events.text();
+    let rmeta = Running::extern_of(&text, "mid", "base");
+    assert!(rmeta.ends_with(".rmeta"), "{rmeta}");
+    let rlib = Running::extern_of(&text, "app", "top");
+    assert!(rlib.ends_with(".rlib"), "{rlib}");
+    let exe = outcome.artifacts[0].executable.clone().unwrap();
+    let said = output_of(&exe);
+    assert_eq!(said, "18");
+    let mut pipelined = Vec::new();
+    libraries(&s.target_dir, &mut pipelined);
+    assert_eq!(pipelined.len(), 6, "three libraries and their metadata");
+    let commands = |events: &Collector| -> Vec<String> {
+        let mut commands: Vec<String> = events
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Running { command } => Some(command.clone()),
+                _ => None,
+            })
+            .collect();
+        commands.sort();
+        commands
+    };
+    let pipelined_commands = commands(&events);
+
+    // Built again at once: everything is fresh.
+    let (outcome, _) = ok_build(&req);
+    assert_eq!(outcome.rebuilt, Vec::<String>::new());
+    assert_eq!((outcome.units, outcome.fresh), (4, 4));
+
+    // A change at the bottom rebuilds everything above it, one in the
+    // middle only what is above.
+    touch(&s.root.join("base/src/lib.rs"));
+    let (outcome, _) = ok_build(&req);
+    assert_eq!(rebuilt(&outcome), set(&ALL_OF_CHAIN));
+    touch(&s.root.join("top/src/lib.rs"));
+    let (outcome, _) = ok_build(&req);
+    assert_eq!(rebuilt(&outcome), set(&["top lib", "app bin \"app\""]));
+    touch(&s.root.join("mid/src/lib.rs"));
+    let (outcome, _) = ok_build(&req);
+    assert_eq!(
+        rebuilt(&outcome),
+        set(&["mid lib", "top lib", "app bin \"app\""])
+    );
+    let (outcome, _) = ok_build(&req);
+    assert_eq!(outcome.fresh, 4);
+
+    // Switching it off is not a reason to build anything again.
+    let mut strict = req.clone();
+    strict.sched.pipelining = false;
+    let (outcome, _) = ok_build(&strict);
+    assert_eq!(outcome.fresh, 4);
+
+    // From nothing and without pipelining: one library at a time, the
+    // same commands, and the same files to the byte.
+    fs::remove_dir_all(&s.target_dir).unwrap();
+    let (outcome, events) = ok_build(&strict);
+    assert_eq!(rebuilt(&outcome), set(&ALL_OF_CHAIN));
+    for active in overlaps(&events) {
+        let together = libs.iter().filter(|lib| has(&active, lib)).count();
+        assert!(together <= 1, "{active:?}");
+        assert!(!has(&active, "app(bin)") || active.len() == 1, "{active:?}");
+    }
+    assert_eq!(commands(&events), pipelined_commands);
+    let mut one_by_one = Vec::new();
+    libraries(&s.target_dir, &mut one_by_one);
+    assert_eq!(one_by_one.len(), pipelined.len());
+    for ((name, bytes), (other, pipelined)) in one_by_one.iter().zip(&pipelined) {
+        assert_eq!(name, other);
+        assert!(bytes == pipelined, "{name} differs");
+    }
+    assert_eq!(
+        output_of(&outcome.artifacts[0].executable.clone().unwrap()),
+        said
+    );
+}
+
+/// Finds things in the `Running` lines of a build.
+struct Running;
+
+impl Running {
+    /// The file given as `--extern dep=` to the compiler of `krate`.
+    fn extern_of(text: &str, krate: &str, dep: &str) -> String {
+        let line = text
+            .lines()
+            .find(|line| line.contains(&format!("`rustc --crate-name {krate} ")))
+            .unwrap_or_else(|| panic!("no compiler run of {krate} in {text}"));
+        let flag = format!("--extern {dep}=");
+        let at = line.find(&flag).unwrap_or_else(|| panic!("{line}"));
+        let rest = &line[at + flag.len()..];
+        rest.split([' ', '`']).next().unwrap().to_string()
+    }
+}
+
+#[test]
+fn a_library_that_fails_after_its_metadata() {
+    let s = Scratch::new("build-late-failure");
+    s.write("Cargo.toml", WORKSPACE_TOML);
+    s.write("late/Cargo.toml", &manifest("late", "1.0.0", ""));
+    // An error only found when the code is generated, by the assembler:
+    // the metadata is written, and announced, by then. (An error of the
+    // compiler proper comes before the metadata, whatever it is about.)
+    let broken = "core::arch::global_asm!(\"this is not an instruction\");\n\
+         pub fn late() -> u32 {\n    1\n}\n";
+    s.write("late/src/lib.rs", broken);
+    let on = |dep: &str| format!("[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n");
+    s.write("user/Cargo.toml", &manifest("user", "1.0.0", &on("late")));
+    s.write(
+        "user/src/lib.rs",
+        "pub fn user() -> u32 { late::late() + 1 }\n",
+    );
+    s.write("app/Cargo.toml", &manifest("app", "1.0.0", &on("user")));
+    s.write(
+        "app/src/main.rs",
+        "fn main() {\n    println!(\"{}\", user::user());\n}\n",
+    );
+    let packages = vec![
+        s.member("late", &[], &[]),
+        s.member("user", &[], &[("late", DepKind::Normal)]),
+        s.member("app", &[], &[("user", DepKind::Normal)]),
+    ];
+    let mut req = s.request(packages, app_bin(&s));
+    req.sched.keep_going = true;
+
+    // `user` only needs the metadata of `late`, which is good: it is
+    // compiled, and recorded as built. The binary needs the code.
+    let (outcome, events) = run_build(&req);
+    let text = events.text();
+    assert_eq!(outcome.status, Status::Failed, "{text}");
+    assert_eq!(outcome.exit_code, 101);
+    assert!(
+        text.contains("error: could not compile `late` (lib) due to "),
+        "{text}"
+    );
+    assert_eq!(rebuilt(&outcome), set(&["user lib"]), "{text}");
+    assert!(!text.contains("--crate-name app "), "{text}");
+    let records = |package: &str| -> usize {
+        let mut found = 0;
+        let dir = s.target_dir.join("debug").join("build").join(package);
+        for unit in fs::read_dir(dir).unwrap() {
+            let record = unit.unwrap().path().join("fingerprint/record.json");
+            found += usize::from(record.is_file());
+        }
+        found
+    };
+    assert_eq!((records("late"), records("user")), (0, 1));
+
+    // Nothing changed: `late` is tried again, and `user` is not taken for
+    // up to date on the strength of its record, the library it was built
+    // against never having been.
+    let (outcome, events) = run_build(&req);
+    assert_eq!(outcome.status, Status::Failed);
+    assert_eq!((outcome.units, outcome.fresh), (3, 0));
+    assert_eq!(rebuilt(&outcome), set(&["user lib"]));
+    assert!(events.text().contains("Dirty user v1.0.0 ("));
+
+    // The same without `--keep-going`: whether `user` gets to start
+    // before `late` fails is a race, but it never makes a binary.
+    req.sched.keep_going = false;
+    let (outcome, events) = run_build(&req);
+    assert_eq!(outcome.status, Status::Failed);
+    assert!(!events.text().contains("--crate-name app "));
+    assert!(rebuilt(&outcome).is_subset(&set(&["user lib"])));
+
+    // Mended, with the very same interface: `user` is built again
+    // against the library that now exists.
+    s.write("late/src/lib.rs", "pub fn late() -> u32 {\n    1\n}\n");
+    let (outcome, _) = ok_build(&req);
+    assert_eq!(
+        rebuilt(&outcome),
+        set(&["late lib", "user lib", "app bin \"app\""])
+    );
+    assert_eq!(
+        output_of(&outcome.artifacts[0].executable.clone().unwrap()),
+        "2"
+    );
+    let (outcome, _) = ok_build(&req);
+    assert_eq!(outcome.fresh, 3);
+}
+
+// ---------------------------------------------------------------------------
 // Plans for a canned compiler
 // ---------------------------------------------------------------------------
 

@@ -105,6 +105,34 @@ impl Lab {
         }
     }
 
+    /// A job that reaches [`META`] once `NAME@meta` is released, and
+    /// returns `result` once `NAME` is.
+    fn staged(
+        self: &Arc<Lab>,
+        name: &str,
+        result: JobResult,
+    ) -> impl FnOnce(&JobCtx<'_>) -> JobResult + Send + 'static {
+        let (lab, name) = (Arc::clone(self), name.to_string());
+        move |ctx| {
+            lab.enter(&name);
+            let stage = format!("{name}@meta");
+            lab.wait(&format!("the release of {stage}"), |state| {
+                state.open || state.released.contains(&stage)
+            });
+            ctx.reached(META);
+            lab.wait(&format!("the release of {name}"), |state| {
+                state.open || state.released.contains(&name)
+            });
+            lab.leave(&name);
+            result
+        }
+    }
+
+    fn wait_started(&self, name: &str) {
+        let line = format!("start {name}");
+        self.wait(&line, |state| state.trace.contains(&line));
+    }
+
     fn release(&self, name: &str) {
         self.state().released.insert(name.to_string());
         self.changed.notify_all();
@@ -147,6 +175,9 @@ impl Lab {
     }
 }
 
+/// The milestone of the tests.
+const META: Milestone = Milestone("meta");
+
 /// Options for tests: no signals, a poll of a millisecond, 100 bytes per
 /// job.
 fn options(jobs: usize) -> Options {
@@ -158,6 +189,7 @@ fn options(jobs: usize) -> Options {
         ramp: gate::RAMP,
         poll: Duration::from_millis(1),
         kill_after: Duration::from_secs(600),
+        pipelining: true,
     }
 }
 
@@ -205,6 +237,9 @@ fn describe(event: &Event<'_>) -> String {
     match event {
         Event::Started { name, .. } => format!("started {name}"),
         Event::Message { name, text, .. } => format!("message {name}: {text}"),
+        Event::Reached {
+            name, milestone, ..
+        } => format!("reached {name} {milestone}"),
         Event::Finished {
             name, error: None, ..
         } => format!("finished {name}"),
@@ -231,21 +266,26 @@ fn describe(event: &Event<'_>) -> String {
 struct Ran {
     report: Report,
     log: Vec<String>,
+    /// The progress after each event of `log`.
+    steps: Vec<Progress>,
     progress: Progress,
 }
 
 fn run(scheduler: Scheduler, graph: Graph<'_>) -> Ran {
     let mut log = Vec::new();
+    let mut steps = Vec::new();
     let mut progress = Progress::default();
     let report = scheduler
         .run(graph, &mut |event, now| {
             log.push(describe(&event));
+            steps.push(*now);
             progress = *now;
         })
         .unwrap();
     Ran {
         report,
         log,
+        steps,
         progress,
     }
 }
@@ -1185,4 +1225,534 @@ mod unix {
         assert!(complaint.contains("jobserver"), "{complaint}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+// ---------------------------------------------------------------------------
+// Milestones
+// ---------------------------------------------------------------------------
+
+fn position(log: &[String], line: &str) -> usize {
+    log.iter()
+        .position(|l| l == line)
+        .unwrap_or_else(|| panic!("no `{line}` in {log:?}"))
+}
+
+#[test]
+fn dependents_start_at_the_milestone() {
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], lab.staged("a", Ok(())));
+    let b = graph.add("b", Weight::Heavy, &[], lab.blocking("b", Ok(())));
+    graph.depend_at(b, a, META);
+    // Needs `a` whole.
+    graph.add("c", Weight::Heavy, &[a], lab.quick("c", Ok(())));
+    // Light jobs wait for milestones as well.
+    let d = graph.add("d", Weight::Light, &[], lab.quick("d", Ok(())));
+    graph.depend_at(d, a, META);
+    let handle = spawn(scheduler(options(4)), graph);
+    lab.wait_running(1);
+    settle();
+    assert_eq!(lab.started(), ["a"]);
+    lab.release("a@meta");
+    lab.wait_started("b");
+    lab.wait_ended("d");
+    settle();
+    // `a` is still running, and `c` still waits for it.
+    assert_eq!(lab.running(), 2);
+    assert!(!lab.started().contains(&"c".to_string()));
+    lab.release("b");
+    lab.wait_ended("b");
+    settle();
+    assert!(!lab.started().contains(&"c".to_string()));
+    lab.release("a");
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Success);
+    assert_eq!(ran.report.status, [Status::Ok; 4]);
+    let at = |line: &str| position(&ran.log, line);
+    assert_eq!(ran.log[..2], ["started a", "reached a meta"]);
+    assert!(at("started b") < at("finished b"));
+    assert!(at("finished b") < at("finished a"));
+    assert!(at("finished d") < at("finished a"));
+    assert!(at("finished a") < at("started c"));
+    // The job that reached its milestone is still counted as running.
+    let reached = ran.steps[at("reached a meta")];
+    assert_eq!((reached.running, reached.ok, reached.done()), (1, 0, 0));
+    let finished_b = ran.steps[at("finished b")];
+    assert_eq!(
+        finished_b.running,
+        1 + usize::from(at("finished d") > at("finished b"))
+    );
+    assert_eq!(ran.progress.ok, 4);
+    assert_eq!(ran.progress.done(), 4);
+    assert_eq!(ran.progress.running, 0);
+}
+
+#[test]
+fn a_job_past_its_milestone_keeps_its_slot() {
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], lab.staged("a", Ok(())));
+    for name in ["b", "c", "d"] {
+        let job = graph.add(name, Weight::Heavy, &[], lab.blocking(name, Ok(())));
+        graph.depend_at(job, a, META);
+    }
+    let handle = spawn(scheduler(options(2)), graph);
+    lab.wait_running(1);
+    lab.release("a@meta");
+    lab.wait_running(2);
+    settle();
+    // Two slots: `a` has one, the three that wait for it share the other.
+    assert_eq!(lab.running(), 2);
+    assert_eq!(lab.started(), ["a", "b"]);
+    lab.release("b");
+    lab.wait_started("c");
+    settle();
+    assert_eq!(lab.running(), 2);
+    // Once `a` is over its slot is free.
+    lab.release("a");
+    lab.wait_started("d");
+    lab.open();
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Success);
+    assert_eq!(lab.max(), 2);
+    assert_eq!(ran.progress.ok, 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_job_past_its_milestone_holds_its_token() {
+    let jobserver = Jobserver::new(3).unwrap();
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], lab.staged("a", Ok(())));
+    let b = graph.add("b", Weight::Heavy, &[], lab.blocking("b", Ok(())));
+    graph.depend_at(b, a, META);
+    let c = graph.add("c", Weight::Heavy, &[], lab.blocking("c", Ok(())));
+    graph.depend_at(c, a, META);
+    // Slots aplenty: the tokens are what is short.
+    let handle = spawn(
+        scheduler(options(8)).jobserver(Some(jobserver.clone())),
+        graph,
+    );
+    lab.wait_running(1);
+    lab.release("a@meta");
+    lab.wait_running(3);
+    // `a` runs on the token of the process, `b` and `c` hold the two of
+    // the jobserver: none is left while all three run.
+    assert!(jobserver.try_acquire().is_none());
+    lab.release("b");
+    lab.wait_ended("b");
+    let start = Instant::now();
+    let token = loop {
+        if let Some(token) = jobserver.try_acquire() {
+            break token;
+        }
+        assert!(start.elapsed() < PATIENCE, "the token never came back");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(jobserver.try_acquire().is_none());
+    drop(token);
+    lab.open();
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Success);
+}
+
+#[test]
+fn a_job_past_its_milestone_counts_for_the_memory_gate() {
+    let lab = Lab::new();
+    let memory = FakeMemory::new(0);
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], lab.staged("a", Ok(())));
+    let b = graph.add("b", Weight::Heavy, &[], lab.blocking("b", Ok(())));
+    graph.depend_at(b, a, META);
+    let handle = spawn(scheduler(options(4)).memory(memory.source()), graph);
+    lab.wait_running(1);
+    lab.release("a@meta");
+    // `b` is ready, but it is not the first job: `a` is running, and
+    // there is no memory for a second one.
+    let reads = memory.reads();
+    let start = Instant::now();
+    while memory.reads() < reads + 10 {
+        assert!(start.elapsed() < PATIENCE, "the gate is not looked at");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(lab.started(), ["a"]);
+    memory.set(1_000_000);
+    lab.wait_started("b");
+    lab.open();
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Success);
+    let at = |line: &str| position(&ran.log, line);
+    assert!(at("reached a meta") < at("waiting 1 memory"));
+    assert!(at("waiting 1 memory") < at("resumed"));
+    assert!(at("started b") < at("finished a"));
+}
+
+#[test]
+fn a_failure_after_the_milestone() {
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], lab.staged("a", Err("late".into())));
+    let b = graph.add("b", Weight::Heavy, &[], lab.blocking("b", Ok(())));
+    graph.depend_at(b, a, META);
+    // Waits for the end of `a`.
+    let c = graph.add("c", Weight::Heavy, &[a], lab.quick("c", Ok(())));
+    // Waits for the milestone, and for a slot.
+    let d = graph.add("d", Weight::Heavy, &[], lab.quick("d", Ok(())));
+    graph.depend_at(d, a, META);
+    let e = graph.add("e", Weight::Heavy, &[b], lab.quick("e", Ok(())));
+    let handle = spawn(scheduler(options(2)), graph);
+    lab.wait_running(1);
+    lab.release("a@meta");
+    lab.wait_started("b");
+    lab.release("a");
+    lab.wait_ended("a");
+    // `b` is left to finish; nothing else starts, not even `d`, which
+    // waited for nothing but a slot.
+    settle();
+    assert_eq!(lab.running(), 1);
+    assert_eq!(lab.started(), ["a", "b"]);
+    lab.release("b");
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Failed);
+    assert_eq!(
+        ran.report.status,
+        [
+            Status::Failed,
+            Status::Ok,
+            Status::Skipped,
+            Status::Skipped,
+            Status::Skipped
+        ]
+    );
+    assert_eq!(
+        ran.report.jobs(Status::Skipped).collect::<Vec<_>>(),
+        [c, d, e]
+    );
+    assert_eq!(ran.report.failures.len(), 1);
+    assert_eq!(ran.report.failures[0].error, "late");
+    assert_eq!(
+        ran.log,
+        [
+            "started a",
+            "reached a meta",
+            "started b",
+            "failed a: late",
+            "finished b"
+        ]
+    );
+    assert_eq!(
+        ran.progress,
+        Progress {
+            total: 5,
+            ok: 1,
+            failed: 1,
+            skipped: 0,
+            running: 0
+        }
+    );
+}
+
+#[test]
+fn keep_going_after_a_failure_past_the_milestone() {
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], lab.staged("a", Err("late".into())));
+    // Running when `a` fails.
+    let b = graph.add("b", Weight::Heavy, &[], lab.blocking("b", Ok(())));
+    graph.depend_at(b, a, META);
+    // Needs `a` whole, and what needs that.
+    let c = graph.add("c", Weight::Heavy, &[a], lab.quick("c", Ok(())));
+    let e = graph.add("e", Weight::Heavy, &[c], lab.quick("e", Ok(())));
+    // Ready when `a` fails, waiting for a slot.
+    let d = graph.add("d", Weight::Heavy, &[], lab.quick("d", Ok(())));
+    graph.depend_at(d, a, META);
+    // Behind the jobs that only needed the milestone.
+    let f = graph.add("f", Weight::Heavy, &[b], lab.quick("f", Ok(())));
+    let g = graph.add("g", Weight::Heavy, &[], lab.quick("g", Ok(())));
+    graph.depend_at(g, d, META);
+    // Needs the milestone and the end: the end it is.
+    let h = graph.add("h", Weight::Heavy, &[a], lab.quick("h", Ok(())));
+    graph.depend_at(h, a, META);
+    let mut options = options(2);
+    options.keep_going = true;
+    let handle = spawn(scheduler(options), graph);
+    lab.wait_running(1);
+    lab.release("a@meta");
+    lab.wait_started("b");
+    settle();
+    assert_eq!(lab.started(), ["a", "b"]);
+    lab.release("a");
+    // The milestone was reached: what waited for it alone still runs.
+    lab.wait_ended("d");
+    lab.wait_ended("g");
+    lab.release("b");
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Failed);
+    let status = |job: JobId| ran.report.status[job.index()];
+    assert_eq!(status(a), Status::Failed);
+    for job in [b, d, f, g] {
+        assert_eq!(status(job), Status::Ok, "{job:?}");
+    }
+    for job in [c, e, h] {
+        assert_eq!(status(job), Status::Skipped, "{job:?}");
+    }
+    assert!(
+        !lab.started()
+            .iter()
+            .any(|name| ["c", "e", "h"].contains(&name.as_str()))
+    );
+    assert_eq!(
+        ran.progress,
+        Progress {
+            total: 8,
+            ok: 4,
+            failed: 1,
+            skipped: 3,
+            running: 0
+        }
+    );
+    // The counts add up after every event.
+    for (line, step) in ran.log.iter().zip(&ran.steps) {
+        assert!(step.done() + step.running <= step.total, "{line}: {step:?}");
+    }
+    let failed = ran.steps[position(&ran.log, "failed a: late")];
+    assert_eq!((failed.failed, failed.skipped), (1, 3));
+}
+
+#[test]
+fn a_milestone_never_signalled() {
+    // The end of a job is as good as its milestones.
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], lab.quick("a", Ok(())));
+    let b = graph.add("b", Weight::Heavy, &[], lab.quick("b", Ok(())));
+    graph.depend_at(b, a, META);
+    let ran = run(scheduler(options(2)), graph);
+    assert_eq!(ran.report.outcome, Outcome::Success);
+    assert_eq!(
+        ran.log,
+        ["started a", "finished a", "started b", "finished b"]
+    );
+
+    // A failure without the milestone leaves its dependents out.
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], lab.quick("a", Err("no".into())));
+    let b = graph.add("b", Weight::Heavy, &[], lab.quick("b", Ok(())));
+    graph.depend_at(b, a, META);
+    let c = graph.add("c", Weight::Heavy, &[], lab.quick("c", Ok(())));
+    graph.depend_at(c, b, META);
+    let mut keep_going = options(2);
+    keep_going.keep_going = true;
+    let ran = run(scheduler(keep_going), graph);
+    assert_eq!(
+        ran.report.status,
+        [Status::Failed, Status::Skipped, Status::Skipped]
+    );
+    assert_eq!(ran.progress.skipped, 2);
+    assert_eq!(lab.started(), ["a"]);
+}
+
+#[test]
+fn milestones_are_told_apart_and_told_once() {
+    const OTHER: Milestone = Milestone("other");
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = {
+        let lab = Arc::clone(&lab);
+        graph.add("a", Weight::Heavy, &[], move |ctx| {
+            lab.enter("a");
+            ctx.reached(META);
+            ctx.reached(META);
+            lab.wait("the release of a@other", |state| {
+                state.released.contains("a@other")
+            });
+            ctx.reached(OTHER);
+            lab.wait("the release of a", |state| state.released.contains("a"));
+            ctx.reached(META);
+            lab.leave("a");
+            Ok(())
+        })
+    };
+    let meta = graph.add("meta", Weight::Heavy, &[], lab.quick("meta", Ok(())));
+    graph.depend_at(meta, a, META);
+    graph.depend_at(meta, a, META);
+    let other = graph.add("other", Weight::Heavy, &[], lab.quick("other", Ok(())));
+    graph.depend_at(other, a, OTHER);
+    let both = graph.add("both", Weight::Heavy, &[], lab.quick("both", Ok(())));
+    graph.depend_at(both, a, META);
+    graph.depend_at(both, a, OTHER);
+    // The plain dependency wins over the milestone, in either order.
+    let whole = graph.add("whole", Weight::Heavy, &[], lab.quick("whole", Ok(())));
+    graph.depend_at(whole, a, META);
+    graph.depend(whole, a);
+    let handle = spawn(scheduler(options(4)), graph);
+    lab.wait_ended("meta");
+    settle();
+    assert_eq!(lab.started(), ["a", "meta"]);
+    lab.release("a@other");
+    lab.wait_ended("other");
+    lab.wait_ended("both");
+    settle();
+    assert!(!lab.started().contains(&"whole".to_string()));
+    lab.release("a");
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Success);
+    assert_eq!(ran.report.status, [Status::Ok; 5]);
+    let count = |line: &str| ran.log.iter().filter(|l| *l == line).count();
+    assert_eq!(count("reached a meta"), 1);
+    assert_eq!(count("reached a other"), 1);
+    assert!(position(&ran.log, "finished a") < position(&ran.log, "started whole"));
+    assert_eq!(META.to_string(), "meta");
+}
+
+#[test]
+fn without_pipelining_a_milestone_is_the_end() {
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], lab.staged("a", Ok(())));
+    let b = graph.add("b", Weight::Heavy, &[], lab.quick("b", Ok(())));
+    graph.depend_at(b, a, META);
+    let mut options = options(4);
+    options.pipelining = false;
+    let handle = spawn(scheduler(options), graph);
+    lab.wait_running(1);
+    lab.release("a@meta");
+    settle();
+    assert_eq!(lab.started(), ["a"]);
+    lab.release("a");
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Success);
+    assert_eq!(
+        ran.log,
+        [
+            "started a",
+            "reached a meta",
+            "finished a",
+            "started b",
+            "finished b"
+        ]
+    );
+}
+
+#[test]
+fn cancelling_with_jobs_past_their_milestone() {
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    let a = {
+        let lab = Arc::clone(&lab);
+        let wait = until_cancelled(&lab, "a");
+        graph.add("a", Weight::Heavy, &[], move |ctx| {
+            ctx.reached(META);
+            wait(ctx)
+        })
+    };
+    let b = graph.add("b", Weight::Heavy, &[], until_cancelled(&lab, "b"));
+    graph.depend_at(b, a, META);
+    let c = graph.add("c", Weight::Heavy, &[], lab.quick("c", Ok(())));
+    graph.depend_at(c, a, META);
+    graph.add("d", Weight::Heavy, &[a], lab.quick("d", Ok(())));
+    let scheduler = scheduler(options(2));
+    let canceller = scheduler.canceller();
+    let handle = spawn(scheduler, graph);
+    lab.wait_running(2);
+    canceller.cancel();
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Interrupted(Cause::Cancelled));
+    assert_eq!(
+        ran.report.status,
+        [
+            Status::Failed,
+            Status::Failed,
+            Status::Skipped,
+            Status::Skipped
+        ]
+    );
+    assert_eq!(lab.started().len(), 2);
+    assert_eq!(
+        ran.log[..4],
+        [
+            "started a",
+            "reached a meta",
+            "started b",
+            "interrupted Cancelled"
+        ]
+    );
+    assert_eq!(ran.progress.failed, 2);
+    assert_eq!(ran.progress.running, 0);
+}
+
+#[test]
+fn milestones_make_cycles_too() {
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], |_| Ok(()));
+    let b = graph.add("b", Weight::Heavy, &[a], |_| Ok(()));
+    graph.depend_at(a, b, META);
+    assert_eq!(
+        scheduler(options(2))
+            .run(graph, &mut |_, _| {})
+            .unwrap_err(),
+        GraphError::Cycle(vec!["a".into(), "b".into()])
+    );
+    let mut graph = Graph::new();
+    let a = graph.add("a", Weight::Heavy, &[], |_| Ok(()));
+    graph.depend_at(a, JobId(7), META);
+    assert_eq!(
+        scheduler(options(2))
+            .run(graph, &mut |_, _| {})
+            .unwrap_err(),
+        GraphError::UnknownDependency { job: "a".into() }
+    );
+}
+
+#[test]
+fn stress_with_milestones() {
+    // A chain of jobs each waiting for the milestone of the one before,
+    // with a job behind each that waits for its end: everything runs, in
+    // an order that respects both kinds of dependency.
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let mut graph = Graph::new();
+    let mut before: Option<JobId> = None;
+    for index in 0..200 {
+        let log = Arc::clone(&order);
+        let job = graph.add(format!("lib{index}"), Weight::Heavy, &[], move |ctx| {
+            log.lock().unwrap().push(format!("meta {index}"));
+            ctx.reached(META);
+            std::thread::yield_now();
+            log.lock().unwrap().push(format!("end {index}"));
+            Ok(())
+        });
+        if let Some(before) = before {
+            graph.depend_at(job, before, META);
+        }
+        let log = Arc::clone(&order);
+        graph.add(format!("bin{index}"), Weight::Light, &[job], move |_| {
+            log.lock().unwrap().push(format!("bin {index}"));
+            Ok(())
+        });
+        before = Some(job);
+    }
+    let ran = run(scheduler(options(8)), graph);
+    assert_eq!(ran.report.outcome, Outcome::Success);
+    assert_eq!(ran.progress.ok, 400);
+    let order = order.lock().unwrap();
+    let at = |line: String| order.iter().position(|l| *l == line).unwrap();
+    for index in 1..200 {
+        assert!(at(format!("meta {}", index - 1)) < at(format!("meta {index}")));
+        assert!(at(format!("end {index}")) < at(format!("bin {index}")));
+    }
+}
+
+#[test]
+fn pipelining_setting() {
+    if std::env::var_os("SHIP_PIPELINING").is_some() {
+        return;
+    }
+    let options = |text| Options::from_config(&Config::from_toml(text).unwrap());
+    assert!(Options::default().pipelining);
+    assert!(options("").pipelining);
+    assert!(options("[ship]\npipelining = true\n").pipelining);
+    assert!(!options("[ship]\npipelining = false\n").pipelining);
+    assert!(!options("[ship]\npipelining = 'off'\n").pipelining);
 }
