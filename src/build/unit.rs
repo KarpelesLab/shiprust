@@ -232,6 +232,9 @@ impl Layout {
 ///   driver, `RUSTC_WORKSPACE_WRAPPER`): what a wrapper made of a member
 ///   is kept apart from what the compiler made of it, while the
 ///   dependencies, which the wrapper does not touch, are shared;
+/// - the arguments a command adds for the requested units
+///   ([`Request::extra_args`]) or for the packages it names
+///   ([`Request::primary_args`]);
 /// - the extra compiler flags and the linker that apply to it (these two
 ///   are left out of [`Unit::metadata`]).
 ///
@@ -1102,6 +1105,17 @@ impl Plan {
                 && let Some(wrapper) = &req.toolchain.workspace_wrapper
             {
                 h.str("workspace-wrapper").path(wrapper);
+            }
+            if unit.mode != UnitMode::RunBuildScript {
+                if !req.extra_args.is_empty() && self.roots.contains(&at) {
+                    h.str("extra-args");
+                    for arg in &req.extra_args {
+                        h.os(arg);
+                    }
+                }
+                if !req.primary_args.is_empty() && self.primary.contains(&unit.pkg) {
+                    h.str("primary-args").strs(&req.primary_args);
+                }
             }
             let mut meta = h.clone();
             for dep in &unit.deps {

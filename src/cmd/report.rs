@@ -1,23 +1,62 @@
 //! Shows a build: the build's events, on the shell.
 
+use super::compile::Capture;
 use crate::build::{Event, Reporter};
 use crate::ui::Shell;
 
 /// Writes the events of a build as cargo's lines and progress bar.
 pub struct ShellReporter<'a> {
     shell: &'a mut Shell,
+    capture: Option<&'a Capture>,
 }
 
 impl<'a> ShellReporter<'a> {
     /// A reporter on `shell`.
     pub fn new(shell: &'a mut Shell) -> ShellReporter<'a> {
-        ShellReporter { shell }
+        ShellReporter {
+            shell,
+            capture: None,
+        }
+    }
+
+    /// Keeps the JSON messages in `capture` instead of printing them, and
+    /// leaves what the command will say itself unsaid
+    /// ([`Capture`]).
+    pub fn capture(mut self, capture: Option<&'a Capture>) -> ShellReporter<'a> {
+        self.capture = capture;
+        self
     }
 }
 
 impl Reporter for ShellReporter<'_> {
     fn report(&mut self, event: Event) {
         let shell = &mut *self.shell;
+        if let Some(capture) = self.capture {
+            match event {
+                Event::Json { line } => {
+                    capture
+                        .lines
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(line);
+                    return;
+                }
+                Event::Diagnostic { .. }
+                | Event::ScriptOutput { .. }
+                | Event::Warning { .. }
+                | Event::Error { .. } => return,
+                Event::Finished { .. } => {
+                    shell.finish_progress();
+                    return;
+                }
+                Event::Compiling { .. } | Event::Documenting { .. } | Event::Fresh { .. }
+                    if !capture.announce =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+        }
         match event {
             Event::Blocking => shell.status("Blocking", "waiting for file lock on build directory"),
             Event::Fresh { package } => shell.fresh(package),

@@ -91,6 +91,27 @@ pub struct Prepared {
     /// The program to compile the workspace members through, when the
     /// command brings its own (`ship clippy`).
     workspace_wrapper: Option<PathBuf>,
+    /// The arguments for the compiler, or `rustdoc`, of the targets the
+    /// command builds (`ship rustc`, `ship rustdoc`).
+    pub extra_args: Vec<std::ffi::OsString>,
+    /// The arguments for every compiler run of the selected packages
+    /// (`ship fix --edition`).
+    pub primary_args: Vec<String>,
+    /// `ship rustc --crate-type`: the crate types of the one target the
+    /// command builds, in place of the manifest's. Empty leaves them.
+    pub crate_types: Vec<String>,
+}
+
+/// Where the JSON messages of a build go when a command reads them itself
+/// instead of printing them (`ship fix`). Such a build shows no
+/// diagnostic, warning or error, and does not say that it finished: the
+/// command does, once it knows.
+#[derive(Debug, Default)]
+pub struct Capture {
+    /// The messages, one line each, in the order they came.
+    pub lines: std::sync::Mutex<Vec<String>>,
+    /// Whether the build says what it compiles (`Checking foo v0.1.0`).
+    pub announce: bool,
 }
 
 /// Whose priority to lower for a build.
@@ -530,6 +551,9 @@ pub fn prepare(
         doc: build::DocOptions::default(),
         doctest: build::DoctestOptions::default(),
         workspace_wrapper: None,
+        extra_args: Vec::new(),
+        primary_args: Vec::new(),
+        crate_types: Vec::new(),
     })
 }
 
@@ -604,6 +628,44 @@ pub fn build(
     args: &BuildArgs,
     roots: Roots,
     lower: Lower,
+) -> Result<build::Outcome, Failure> {
+    let outcome = build_captured(session, prepared, args, roots, lower, None)?;
+    if args.timings {
+        super::timings::write(session, prepared, &outcome)?;
+    }
+    Ok(outcome)
+}
+
+/// The identifiers of the selected packages as the JSON messages of a
+/// build name them (`package_id`).
+pub fn message_ids(prepared: &Prepared) -> Vec<String> {
+    prepared
+        .packages
+        .members
+        .iter()
+        .map(|member| build::message::package_id(&build_id(&prepared.resolved, &member.id)))
+        .collect()
+}
+
+/// The name of the profile of the build.
+pub fn profile_name(prepared: &Prepared) -> String {
+    prepared.profile.clone()
+}
+
+/// The target directory of the build.
+pub fn target_dir(prepared: &Prepared) -> &Path {
+    &prepared.target_dir
+}
+
+/// [`build`], with the JSON messages of the build kept in `capture` when
+/// there is one, whatever `--message-format` says.
+pub fn build_captured(
+    session: &mut Session,
+    prepared: &Prepared,
+    args: &BuildArgs,
+    roots: Roots,
+    lower: Lower,
+    capture: Option<&Capture>,
 ) -> Result<build::Outcome, Failure> {
     let cfg = &session.ctx.cfg;
     let shell = &mut session.shell;
@@ -715,9 +777,23 @@ pub fn build(
                 } else {
                     build::PackageKind::Registry
                 };
+                let mut manifest = (**manifest).clone();
+                // `ship rustc --crate-type`: the one target built.
+                if !prepared.crate_types.is_empty()
+                    && let Some((_, [only])) = roots
+                        .iter()
+                        .find(|(root, _)| *root == active.id)
+                        .map(|(root, targets)| (root, targets.as_slice()))
+                    && let Some(target) = manifest
+                        .targets
+                        .iter_mut()
+                        .find(|target| target.kind == only.kind && target.name == only.name)
+                {
+                    target.crate_types.clone_from(&prepared.crate_types);
+                }
                 inputs.push(build::PackageInput {
                     id,
-                    manifest: (**manifest).clone(),
+                    manifest,
                     kind,
                     target: None,
                     host: None,
@@ -784,6 +860,7 @@ pub fn build(
             MessageFormat::Short | MessageFormat::Json { short: true, .. }
         ),
         json: match args.message_format {
+            _ if capture.is_some() => Some(build::JsonOptions::default()),
             MessageFormat::Json {
                 render_diagnostics,
                 ansi,
@@ -804,6 +881,8 @@ pub fn build(
             .as_ref()
             .and_then(|_| linker_for(host_triple, &host_cfg)),
         incremental: incremental.as_ref().and_then(flag_value),
+        extra_args: prepared.extra_args.clone(),
+        primary_args: prepared.primary_args.clone(),
         toolchain: build::Toolchain {
             rustc: prepared.toolchain.rustc.clone(),
             rustdoc: prepared.toolchain.rustdoc.clone().unwrap_or_else(|| {
@@ -825,7 +904,7 @@ pub fn build(
 
     // The build is about to start compilers: clean up behind older ones.
     gc::auto(&session.ctx);
-    let mut reporter = ShellReporter::new(shell);
+    let mut reporter = ShellReporter::new(shell).capture(capture);
     let result = match lower {
         Lower::Everything => {
             priority.lower_self();

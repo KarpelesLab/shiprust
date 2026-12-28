@@ -112,6 +112,12 @@ pub enum Command {
     Bench(TestArgs),
     /// `ship clippy`.
     Clippy(ClippyArgs),
+    /// `ship fix`.
+    Fix(FixArgs),
+    /// `ship rustc`.
+    Rustc(RustcArgs),
+    /// `ship rustdoc`.
+    Rustdoc(RustdocArgs),
     /// `ship doc` (`d`).
     Doc(DocArgs),
     /// `ship fmt`.
@@ -163,6 +169,12 @@ pub enum Subcommand {
     Bench,
     /// `clippy`.
     Clippy,
+    /// `fix`.
+    Fix,
+    /// `rustc`.
+    Rustc,
+    /// `rustdoc`.
+    Rustdoc,
     /// `doc`.
     Doc,
     /// `fmt`.
@@ -189,6 +201,9 @@ impl Subcommand {
             Subcommand::Test => "test",
             Subcommand::Bench => "bench",
             Subcommand::Clippy => "clippy",
+            Subcommand::Fix => "fix",
+            Subcommand::Rustc => "rustc",
+            Subcommand::Rustdoc => "rustdoc",
             Subcommand::Doc => "doc",
             Subcommand::Fmt => "fmt",
             Subcommand::Clean => "clean",
@@ -208,6 +223,9 @@ impl Subcommand {
             Subcommand::Test => "ship test [OPTIONS] [TESTNAME] [-- [ARGS]...]",
             Subcommand::Bench => "ship bench [OPTIONS] [BENCHNAME] [-- [ARGS]...]",
             Subcommand::Clippy => "ship clippy [OPTIONS] [-- [ARGS]...]",
+            Subcommand::Fix => "ship fix [OPTIONS]",
+            Subcommand::Rustc => "ship rustc [OPTIONS] [ARGS]...",
+            Subcommand::Rustdoc => "ship rustdoc [OPTIONS] [ARGS]...",
             Subcommand::Doc => "ship doc [OPTIONS]",
             Subcommand::Fmt => "ship fmt [OPTIONS] [-- <rustfmt_options>...]",
             Subcommand::Clean => "ship clean [OPTIONS]",
@@ -353,6 +371,8 @@ pub struct BuildArgs {
     pub message_format: MessageFormat,
     /// `--future-incompat-report` (not `run`).
     pub future_incompat_report: bool,
+    /// `--timings`: write a report of when each unit was built.
+    pub timings: bool,
 }
 
 impl BuildArgs {
@@ -417,6 +437,58 @@ pub struct ClippyArgs {
     pub no_deps: bool,
     /// The lint arguments after `--` (`-D warnings`, `-W clippy::pedantic`).
     pub args: Vec<OsString>,
+    /// `--fix`: apply the suggestions, and how.
+    pub fix: Option<FixOptions>,
+}
+
+/// What `ship fix` and `ship clippy --fix` are told about applying
+/// suggestions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FixOptions {
+    /// `--allow-dirty`: fix even when the working directory has changes.
+    pub allow_dirty: bool,
+    /// `--allow-staged`: fix even when changes are staged.
+    pub allow_staged: bool,
+    /// `--allow-no-vcs`: fix even when there is no version control.
+    pub allow_no_vcs: bool,
+    /// `--broken-code`: fix code that does not compile, and keep fixes
+    /// that leave it so.
+    pub broken_code: bool,
+    /// `--edition`: the lints that prepare the code for the next edition.
+    pub edition: bool,
+    /// `--edition-idioms`: the lints of the current edition's idioms.
+    pub edition_idioms: bool,
+}
+
+/// `ship fix`: `ship check` that applies the compiler's suggestions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixArgs {
+    /// What `check` takes.
+    pub build: BuildArgs,
+    /// What to fix and when.
+    pub fix: FixOptions,
+}
+
+/// `ship rustc [OPTIONS] [ARGS]...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustcArgs {
+    /// The build options.
+    pub build: BuildArgs,
+    /// The arguments for the compiler of the one target built.
+    pub args: Vec<OsString>,
+    /// `--crate-type`, split at commas; empty when not given.
+    pub crate_types: Vec<String>,
+}
+
+/// `ship rustdoc [OPTIONS] [ARGS]...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustdocArgs {
+    /// The build options.
+    pub build: BuildArgs,
+    /// The arguments for `rustdoc` of the one target documented.
+    pub args: Vec<OsString>,
+    /// `--open`: show the documentation in a browser afterwards.
+    pub open: bool,
 }
 
 /// `ship fmt`.
@@ -781,10 +853,12 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
         }
         CommandKind::Build(sub) => {
             let mode = match sub {
-                Subcommand::Build | Subcommand::Check | Subcommand::Clean | Subcommand::Doc => {
-                    Mode::NoPositional
-                }
-                Subcommand::Run => Mode::Run,
+                Subcommand::Build
+                | Subcommand::Check
+                | Subcommand::Clean
+                | Subcommand::Doc
+                | Subcommand::Fix => Mode::NoPositional,
+                Subcommand::Run | Subcommand::Rustc | Subcommand::Rustdoc => Mode::Run,
                 Subcommand::Test | Subcommand::Bench => Mode::Test,
                 Subcommand::Clippy | Subcommand::Fmt => Mode::DashDash,
                 Subcommand::Update | Subcommand::Add | Subcommand::Remove => Mode::Specs,
@@ -825,16 +899,38 @@ pub fn parse(args: &[OsString]) -> Result<Cli, CliError> {
                 | Subcommand::Deps(_) => {
                     unreachable!("handled above")
                 }
-                Subcommand::Clippy => {
-                    if parsed.has(Id::Fix) {
-                        return Err(CliError::Unsupported("clippy --fix".into()));
+                Subcommand::Clippy => Command::Clippy(ClippyArgs {
+                    build,
+                    no_deps: parsed.has(Id::NoDeps),
+                    fix: parsed.has(Id::Fix).then(|| fix_options(&parsed)),
+                    args: parsed.trailing,
+                }),
+                Subcommand::Fix => Command::Fix(FixArgs {
+                    build,
+                    fix: fix_options(&parsed),
+                }),
+                Subcommand::Rustc => {
+                    if parsed.has(Id::Print) {
+                        // Unstable in cargo too (`-Zunstable-options`).
+                        return Err(CliError::Unsupported("rustc --print".into()));
                     }
-                    Command::Clippy(ClippyArgs {
+                    Command::Rustc(RustcArgs {
                         build,
-                        no_deps: parsed.has(Id::NoDeps),
+                        crate_types: parsed
+                            .strings(Id::CrateType, usage)?
+                            .iter()
+                            .flat_map(|list| list.split(','))
+                            .filter(|ty| !ty.is_empty())
+                            .map(str::to_string)
+                            .collect(),
                         args: parsed.trailing,
                     })
                 }
+                Subcommand::Rustdoc => Command::Rustdoc(RustdocArgs {
+                    build,
+                    open: parsed.has(Id::Open),
+                    args: parsed.trailing,
+                }),
                 Subcommand::Build => Command::Build(build),
                 Subcommand::Check => Command::Check(build),
                 Subcommand::Doc => Command::Doc(DocArgs {
@@ -1001,7 +1097,7 @@ const COMMANDS: &[CommandInfo] = {
         command("help", None, Help, "Displays help for a ship command"),
         command("version", None, Version, "Show version information"),
         command("config", None, NotYet, "Inspect configuration values"),
-        command("fix", None, NotYet, "Automatically fix lint warnings reported by rustc"),
+        command("fix", None, Build(S::Fix), "Automatically fix lint warnings reported by rustc"),
         command("info", None, NotYet, "Display information about a package"),
         command("login", None, NotYet, "Log in to a registry"),
         command("logout", None, NotYet, "Remove an API token from the registry locally"),
@@ -1011,8 +1107,8 @@ const COMMANDS: &[CommandInfo] = {
         command("publish", None, NotYet, "Upload a package to the registry"),
         command("read-manifest", None, NotYet, "Print a Cargo.toml manifest as JSON"),
         command("report", None, NotYet, "Generate and display various kinds of reports"),
-        command("rustc", None, NotYet, "Compile a package, and pass extra options to the compiler"),
-        command("rustdoc", None, NotYet, "Build a package's documentation, using specified custom flags"),
+        command("rustc", None, Build(S::Rustc), "Compile a package, and pass extra options to the compiler"),
+        command("rustdoc", None, Build(S::Rustdoc), "Build a package's documentation, using specified custom flags"),
         command("search", None, NotYet, "Search packages in the registry"),
         command("vendor", None, NotYet, "Vendor all dependencies for a project locally"),
         command("verify-project", None, NotYet, "Check correctness of crate manifest"),
@@ -1154,6 +1250,13 @@ enum Id {
     Precise,
     Breaking,
     Fix,
+    AllowDirty,
+    AllowStaged,
+    AllowNoVcs,
+    BrokenCode,
+    EditionIdioms,
+    Print,
+    CrateType,
     NoDeps,
     Open,
     DocumentPrivateItems,
@@ -1464,18 +1567,28 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         Subcommand::Remove => return remove_options(),
         _ => {}
     }
-    // `clippy` has the options of `check`, and two of its own.
+    // `clippy` has the options of `check`, and two of its own; `fix` those
+    // of `check` too, `rustc` those of `build`, `rustdoc` those of `doc`.
     let clippy = sub == Clippy;
     let bench = sub == Bench;
+    let fix = sub == Subcommand::Fix;
+    let rustc = sub == Subcommand::Rustc;
+    let rustdoc = sub == Subcommand::Rustdoc;
+    // The commands about one package.
+    let single = rustc || rustdoc;
     let sub = match sub {
-        Clippy => Check,
+        Clippy | Subcommand::Fix => Check,
         Bench => Test,
+        Subcommand::Rustc => Build,
+        Subcommand::Rustdoc => Doc,
         other => other,
     };
     // The word cargo's help uses for what the command does to a target.
     let doc = sub == Doc;
     let verb = match sub {
+        _ if fix => "Fix",
         Build | Run => "Build",
+        Doc if rustdoc => "Build",
         Doc => "Document",
         Check => "Check",
         _ if bench => "Benchmark",
@@ -1499,8 +1612,69 @@ fn options(sub: Subcommand) -> Vec<Opt> {
             Id::Fix,
             None,
             "fix",
-            format!("Automatically apply lint suggestions{NOT_YET}"),
+            "Automatically apply lint suggestions",
         ));
+    }
+    if fix {
+        opts.push(Opt::new(
+            Id::Edition,
+            None,
+            "edition",
+            "Fix in preparation for the next edition",
+        ));
+        opts.push(Opt::new(
+            Id::EditionIdioms,
+            None,
+            "edition-idioms",
+            "Fix warnings to migrate to the idioms of an edition",
+        ));
+    }
+    if fix || clippy {
+        opts.push(Opt::new(
+            Id::BrokenCode,
+            None,
+            "broken-code",
+            "Fix code even if it already has compiler errors",
+        ));
+        opts.push(Opt::new(
+            Id::AllowNoVcs,
+            None,
+            "allow-no-vcs",
+            "Fix code even if a VCS was not detected",
+        ));
+        opts.push(Opt::new(
+            Id::AllowDirty,
+            None,
+            "allow-dirty",
+            "Fix code even if the working directory is dirty or has staged changes",
+        ));
+        opts.push(Opt::new(
+            Id::AllowStaged,
+            None,
+            "allow-staged",
+            "Fix code even if the working directory has staged changes",
+        ));
+    }
+    if rustc {
+        opts.push(
+            Opt::new(
+                Id::Print,
+                None,
+                "print",
+                format!("Output compiler information without compiling{NOT_YET}"),
+            )
+            .value("INFO"),
+        );
+        opts.push(
+            Opt::new(
+                Id::CrateType,
+                None,
+                "crate-type",
+                "Comma separated list of types of crates for the compiler to emit",
+            )
+            .value("CRATE-TYPE")
+            .multiple(),
+        );
     }
     if doc {
         opts.push(Opt::new(
@@ -1509,6 +1683,8 @@ fn options(sub: Subcommand) -> Vec<Opt> {
             "open",
             "Opens the docs in a browser after the operation",
         ));
+    }
+    if doc && !rustdoc {
         opts.push(Opt::new(
             Id::NoDeps,
             None,
@@ -1574,6 +1750,7 @@ fn options(sub: Subcommand) -> Vec<Opt> {
     opts.extend(common);
 
     let package = match sub {
+        _ if fix => "Package(s) to fix",
         Build => "Package to build",
         Check => "Package(s) to check",
         Run => "Package with the target to run",
@@ -1592,7 +1769,7 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         .multiple()
         .under(Heading::Package),
     );
-    if sub != Run {
+    if sub != Run && !single {
         opts.push(
             Opt::new(
                 Id::Workspace,
@@ -1660,7 +1837,7 @@ fn options(sub: Subcommand) -> Vec<Opt> {
             format!("{verb} only the specified example"),
         ));
     }
-    if sub != Run && !doc {
+    if sub != Run && (!doc || rustdoc) {
         opts.push(all(
             Id::Tests,
             "tests",
@@ -1813,7 +1990,7 @@ fn options(sub: Subcommand) -> Vec<Opt> {
         Id::Timings,
         None,
         "timings",
-        format!("Output a build timing report at the end of the build{NOT_YET}"),
+        "Output a build timing report at the end of the build",
     ));
     opts.extend(
         compilation
@@ -2518,7 +2695,6 @@ fn merge_global(
 /// The options the build commands share, out of what was found.
 fn build_args(parsed: &Parsed, usage: &'static str) -> Result<BuildArgs, CliError> {
     for (id, name) in [
-        (Id::Timings, "--timings"),
         (Id::UnitGraph, "--unit-graph"),
         (Id::BuildPlan, "--build-plan"),
         (Id::LockfilePath, "--lockfile-path"),
@@ -2623,7 +2799,20 @@ fn build_args(parsed: &Parsed, usage: &'static str) -> Result<BuildArgs, CliErro
         ignore_rust_version: parsed.has(Id::IgnoreRustVersion),
         message_format: message_format(&parsed.strings(Id::MessageFormat, usage)?)?,
         future_incompat_report: parsed.has(Id::FutureIncompatReport),
+        timings: parsed.has(Id::Timings),
     })
+}
+
+/// The options of `ship fix`, which `ship clippy --fix` has too.
+fn fix_options(parsed: &Parsed) -> FixOptions {
+    FixOptions {
+        allow_dirty: parsed.has(Id::AllowDirty),
+        allow_staged: parsed.has(Id::AllowStaged),
+        allow_no_vcs: parsed.has(Id::AllowNoVcs),
+        broken_code: parsed.has(Id::BrokenCode),
+        edition: parsed.has(Id::Edition),
+        edition_idioms: parsed.has(Id::EditionIdioms),
+    }
 }
 
 /// `-p` values, each of which must be there.
@@ -2990,7 +3179,13 @@ fn command_help(sub: Subcommand) -> String {
         .expect("every build command is in the table");
     let mut text = format!("{}\n\nUsage: {}\n", info.about, sub.usage());
     match sub {
-        Subcommand::Build | Subcommand::Check | Subcommand::Clean | Subcommand::Doc => {}
+        Subcommand::Build
+        | Subcommand::Check
+        | Subcommand::Clean
+        | Subcommand::Doc
+        | Subcommand::Fix => {}
+        Subcommand::Rustc => text.push_str("\nArguments:\n  [ARGS]...  Extra rustc flags\n"),
+        Subcommand::Rustdoc => text.push_str("\nArguments:\n  [ARGS]...  Extra rustdoc flags\n"),
         Subcommand::Run => {
             text.push_str("\nArguments:\n  [ARGS]...  Arguments for the binary or example to run\n")
         }
@@ -3159,8 +3354,8 @@ mod tests {
             Command::Help(HelpTopic::Command(Subcommand::Doc))
         );
         assert_eq!(
-            cli(&["help", "fix"]).command,
-            Command::Unsupported("fix".into())
+            cli(&["help", "miri"]).command,
+            Command::Unsupported("miri".into())
         );
         assert!(matches!(
             err(&["help", "zzz"]),
@@ -3758,8 +3953,7 @@ mod tests {
     #[test]
     fn what_is_not_there_yet_is_refused() {
         for (args, what) in [
-            (&["build", "--timings"][..], "--timings"),
-            (&["check", "--unit-graph"], "--unit-graph"),
+            (&["check", "--unit-graph"][..], "--unit-graph"),
             (&["build", "--build-plan"], "--build-plan"),
             (&["build", "--lockfile-path", "x"], "--lockfile-path"),
         ] {
@@ -3768,8 +3962,8 @@ mod tests {
             assert_eq!(e.exit_code(), 101);
         }
         assert_eq!(
-            err(&["build", "--timings"]).to_string(),
-            "`--timings` is not supported yet"
+            err(&["build", "--unit-graph"]).to_string(),
+            "`--unit-graph` is not supported yet"
         );
         assert!(matches!(
             err(&["build", "--timings=html"]),
@@ -3964,7 +4158,7 @@ mod tests {
 
     #[test]
     fn cargo_commands_not_written_yet() {
-        for (given, name) in [("fix", "fix"), ("publish", "publish")] {
+        for (given, name) in [("miri", "miri"), ("publish", "publish")] {
             assert_eq!(
                 cli(&[given, "--whatever", "x"]).command,
                 Command::Unsupported(name.into())
@@ -4197,8 +4391,7 @@ Compilation Options:
       --target [<TUPLE>]        Check for the target tuple
       --target-dir <DIRECTORY>  Directory for all generated artifacts
       --unit-graph              Output build graph in JSON (not supported yet)
-      --timings                 Output a build timing report at the end of the build (not supported
-                                yet)
+      --timings                 Output a build timing report at the end of the build
 
 Manifest Options:
   -m, --manifest-path <PATH>  Path to Cargo.toml
@@ -4477,10 +4670,68 @@ Manifest Options:
         assert!(args.no_deps && args.build.targets.all_targets);
         assert_eq!(args.build.packages, ["a"]);
         assert_eq!(args.args, os(&["-D", "warnings"]));
+        assert_eq!(args.fix, None);
+        let Command::Clippy(args) = cli(&["clippy", "--fix", "--allow-dirty"]).command else {
+            panic!("not clippy");
+        };
         assert_eq!(
-            err(&["clippy", "--fix"]),
-            CliError::Unsupported("clippy --fix".into())
+            args.fix,
+            Some(FixOptions {
+                allow_dirty: true,
+                ..FixOptions::default()
+            })
         );
+        let Command::Fix(args) = cli(&[
+            "fix",
+            "--allow-no-vcs",
+            "--allow-staged",
+            "--broken-code",
+            "--edition",
+            "--edition-idioms",
+            "--lib",
+        ])
+        .command
+        else {
+            panic!("not fix");
+        };
+        assert!(args.build.targets.lib);
+        assert_eq!(
+            args.fix,
+            FixOptions {
+                allow_dirty: false,
+                allow_staged: true,
+                allow_no_vcs: true,
+                broken_code: true,
+                edition: true,
+                edition_idioms: true,
+            }
+        );
+        let Command::Rustc(args) = cli(&[
+            "rustc",
+            "--lib",
+            "--crate-type",
+            "cdylib,rlib",
+            "--timings",
+            "--",
+            "-C",
+            "debuginfo=1",
+        ])
+        .command
+        else {
+            panic!("not rustc");
+        };
+        assert!(args.build.targets.lib && args.build.timings);
+        assert_eq!(args.crate_types, ["cdylib", "rlib"]);
+        assert_eq!(args.args, os(&["-C", "debuginfo=1"]));
+        assert_eq!(
+            err(&["rustc", "--print", "cfg"]),
+            CliError::Unsupported("rustc --print".into())
+        );
+        let Command::Rustdoc(args) = cli(&["rustdoc", "--open", "--", "--cfg", "x"]).command else {
+            panic!("not rustdoc");
+        };
+        assert!(args.open);
+        assert_eq!(args.args, os(&["--cfg", "x"]));
         assert!(matches!(
             err(&["clippy", "extra"]),
             CliError::UnexpectedArgument { .. }

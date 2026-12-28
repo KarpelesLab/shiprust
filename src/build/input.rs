@@ -365,6 +365,15 @@ pub struct Request {
     /// `CARGO_INCREMENTAL` / `build.incremental`: overrides the profiles'
     /// `incremental` when given. Never on for registry packages.
     pub incremental: Option<bool>,
+    /// Arguments for the compiler, or `rustdoc`, of the requested units
+    /// alone, after everything else (`ship rustc -- ARGS`, `ship rustdoc
+    /// -- ARGS`). As in cargo they are part of what the unit is: what is
+    /// built with them is kept apart from what is built without.
+    pub extra_args: Vec<std::ffi::OsString>,
+    /// Arguments for every compiler run of the packages the roots name
+    /// (not their build scripts' runs): the lints of `ship fix --edition`.
+    /// Part of what those units are, like [`Request::extra_args`].
+    pub primary_args: Vec<String>,
     /// The compiler and its companions.
     pub toolchain: Toolchain,
     /// The value of `CARGO` for the compiler and build scripts. `None` uses

@@ -90,6 +90,40 @@ pub struct Artifact {
     pub doc: bool,
 }
 
+/// When a unit of a build ran, in seconds since the build started: what
+/// `--timings` draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnitTiming {
+    /// The package, as the status lines name it: `foo v1.0.0`.
+    pub package: String,
+    /// The unit: `lib`, `bin "foo"`, `build script`, `build script run`.
+    pub unit: String,
+    /// When its process was started.
+    pub start: f64,
+    /// When the compiler had written its metadata and the libraries
+    /// depending on it could start; `None` for what does not pipeline.
+    pub metadata: Option<f64>,
+    /// When it ended.
+    pub end: f64,
+    /// Whether it succeeded.
+    pub ok: bool,
+}
+
+/// A stretch of a build during which jobs were held back, in seconds
+/// since the build started.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hold {
+    /// When the hold began.
+    pub start: f64,
+    /// When it ended.
+    pub end: f64,
+    /// Whether the memory gate held the jobs (otherwise the jobserver had
+    /// no token to give).
+    pub memory: bool,
+    /// The most jobs it held back at once.
+    pub held: usize,
+}
+
 /// The result of a build.
 #[derive(Debug, Clone)]
 pub struct Outcome {
@@ -114,6 +148,12 @@ pub struct Outcome {
     /// The warnings of the compiler, shown or replayed.
     #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
     pub warnings: usize,
+    /// When each unit that was built ran, in the order they started.
+    pub timings: Vec<UnitTiming>,
+    /// When jobs were held back, by the memory gate or for a job token.
+    pub holds: Vec<Hold>,
+    /// How long the build took, in seconds.
+    pub elapsed: f64,
 }
 
 /// Asks the compiler who it is and what the platforms of `req` look like,
@@ -1059,11 +1099,34 @@ pub fn run(
     let mut announced: HashSet<(usize, u8)> = HashSet::new();
     // The units running, as the progress bar names them.
     let mut active: Vec<(JobId, String)> = Vec::new();
+    // When things happened, for `--timings`.
+    let mut timings: Vec<(JobId, UnitTiming)> = Vec::new();
+    let mut holds: Vec<Hold> = Vec::new();
+    let mut holding = false;
     let mut on_event = |event: sched::Event<'_>, progress: &sched::Progress| {
         drain(&received, reporter);
+        let now = start.elapsed().as_secs_f64();
         match event {
             sched::Event::Started { job, .. } => {
                 if let Job::Unit(unit) = jobs[job.index()] {
+                    let run = match plan.units[unit].mode {
+                        UnitMode::RunBuildScript => " run",
+                        _ => "",
+                    };
+                    timings.push((
+                        job,
+                        UnitTiming {
+                            package: {
+                                let id = &req.packages[plan.units[unit].pkg].id;
+                                format!("{} v{}", id.name, id.version)
+                            },
+                            unit: format!("{}{run}", plan.describe(req, unit)),
+                            start: now,
+                            metadata: None,
+                            end: now,
+                            ok: false,
+                        },
+                    ));
                     let of = &plan.units[unit];
                     let package = plan.package_label(req, unit);
                     if of.mode == UnitMode::Doc {
@@ -1086,8 +1149,17 @@ pub fn run(
             }
             // What a job said, or that the dependents of a library may
             // start: nothing to show beyond what was drained above.
-            sched::Event::Message { .. } | sched::Event::Reached { .. } => {}
+            sched::Event::Message { .. } => {}
+            sched::Event::Reached { job, .. } => {
+                if let Some((_, timing)) = timings.iter_mut().find(|(of, _)| *of == job) {
+                    timing.metadata = Some(now);
+                }
+            }
             sched::Event::Finished { job, error, .. } => {
+                if let Some((_, timing)) = timings.iter_mut().find(|(of, _)| *of == job) {
+                    timing.end = now;
+                    timing.ok = error.is_none();
+                }
                 if let Some(text) = error.filter(|text| !text.is_empty()) {
                     reporter.report(Event::Error {
                         text: text.to_string(),
@@ -1105,13 +1177,38 @@ pub fn run(
                     sched::Hold::Memory { available, .. } => ("not enough memory", Some(available)),
                     sched::Hold::Jobserver => ("no job token", None),
                 };
+                let memory = available.is_some();
+                match holds.last_mut() {
+                    Some(last) if holding && last.memory == memory => {
+                        last.end = now;
+                        last.held = last.held.max(held);
+                    }
+                    _ => {
+                        if let Some(last) = holds.last_mut().filter(|_| holding) {
+                            last.end = now;
+                        }
+                        holds.push(Hold {
+                            start: now,
+                            end: now,
+                            memory,
+                            held,
+                        });
+                    }
+                }
+                holding = true;
                 reporter.report(Event::Waiting {
                     held,
                     why: why.to_string(),
                     available,
                 });
             }
-            sched::Event::Resumed => reporter.report(Event::Resumed),
+            sched::Event::Resumed => {
+                if let Some(last) = holds.last_mut().filter(|_| holding) {
+                    last.end = now;
+                }
+                holding = false;
+                reporter.report(Event::Resumed)
+            }
             sched::Event::Interrupted(_) => reporter.report(Event::Interrupted),
         }
     };
@@ -1122,6 +1219,10 @@ pub fn run(
         .map_err(|e| Error::new(e.to_string()))?;
     drain(&received, reporter);
 
+    let elapsed = start.elapsed().as_secs_f64();
+    if let Some(last) = holds.last_mut().filter(|_| holding) {
+        last.end = elapsed;
+    }
     let status = match report.outcome {
         sched::Outcome::Success => Status::Success,
         sched::Outcome::Failed => Status::Failed,
@@ -1171,5 +1272,8 @@ pub fn run(
         units: count,
         fresh: dirty.iter().filter(|verdict| verdict.is_none()).count(),
         warnings: state.warnings.load(Ordering::Relaxed),
+        timings: timings.into_iter().map(|(_, timing)| timing).collect(),
+        holds,
+        elapsed,
     })
 }

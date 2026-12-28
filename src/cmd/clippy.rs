@@ -15,7 +15,7 @@
 //!
 //! # What differs from cargo
 //!
-//! - `--fix` is not supported yet.
+//! - `--fix` is [`super::fix`]'s, with the differences said there.
 //! - A configured `RUSTC_WORKSPACE_WRAPPER` is replaced by the driver, as
 //!   cargo-clippy replaces it.
 
@@ -43,6 +43,9 @@ fn clippy_args(no_deps: bool, args: &[OsString]) -> OsString {
 
 /// `ship clippy`.
 pub fn clippy(session: &mut Session, args: &ClippyArgs) -> Outcome {
+    if let Some(options) = &args.fix {
+        super::fix::check_vcs(&session.ctx.cwd, options)?;
+    }
     // Before anything starts a thread: the compilers inherit it, and the
     // driver names it as something its results depend on.
     // SAFETY: `ship` has started no thread yet.
@@ -58,6 +61,9 @@ pub fn clippy(session: &mut Session, args: &ClippyArgs) -> Outcome {
         )));
     }
     prepared.for_clippy(driver);
+    if let Some(options) = &args.fix {
+        return super::fix::run(session, prepared, &args.build, options);
+    }
     let roots = select::targets(&prepared.packages, &args.build.targets, Intent::Check)?;
     let outcome = compile::build(session, &prepared, &args.build, roots, Lower::Everything)?;
     match outcome.status {

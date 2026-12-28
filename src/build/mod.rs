@@ -190,7 +190,7 @@ pub mod unit;
 #[cfg(test)]
 mod tests;
 
-pub use exec::{Artifact, LOCK_FILE, Outcome, Status, build};
+pub use exec::{Artifact, Hold, LOCK_FILE, Outcome, Status, UnitTiming, build};
 pub use input::{
     Activation, Dep, DepKind, DocOptions, DoctestOptions, Intent, JsonOptions, Mode, PackageId,
     PackageInput, PackageKind, Request, Root, Selected, Toolchain, Verbosity,

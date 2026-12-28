@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Sandbox, ok};
+use common::{Sandbox, fails, ok};
 
 /// Whether the toolchain of the tests has `name` beside its compiler.
 fn tool(name: &str) -> bool {
@@ -129,4 +129,187 @@ fn commands_do_not_invalidate_each_other() {
     assert!(said.stderr.contains("Documenting app "), "{}", said.stderr);
     let said = ok(&mut sandbox.ship("ws", &["doc"]));
     assert_eq!(built(&said.stderr).len(), 1, "{}", said.stderr);
+}
+
+/// `ship rustc` and `ship rustdoc` hand their arguments to the one target
+/// they are about, and `--timings` writes its report.
+#[test]
+fn rustc_rustdoc_and_timings() {
+    let sandbox = Sandbox::new("rustc");
+    sandbox.package("p", "p", "");
+    sandbox.write(
+        "p/src/lib.rs",
+        "#[cfg(special)]\ncompile_error!(\"special seen\");\n\n/// One.\npub fn one() -> u32 {\n    1\n}\n",
+    );
+    sandbox.write(
+        "p/src/main.rs",
+        "fn main() {\n    println!(\"{}\", p::one());\n}\n",
+    );
+
+    let said = ok(&mut sandbox.ship("p", &["build", "--timings", "--target-dir", "t"]));
+    assert!(
+        said.stderr.contains("Timing report saved to"),
+        "{}",
+        said.stderr
+    );
+    let report =
+        std::fs::read_to_string(sandbox.path("p/t/cargo-timings/ship-timing.html")).unwrap();
+    assert!(
+        report.contains("<svg") && report.contains("p v0.1.0 (lib)"),
+        "{report}"
+    );
+
+    // Arguments need one target; with one, they reach its compiler and no
+    // other, and what `ship build` made is left alone.
+    fails(
+        &mut sandbox.ship(
+            "p",
+            &["rustc", "--target-dir", "t", "--", "--cfg", "special"],
+        ),
+        101,
+        "extra arguments to `rustc` can only be passed to one target",
+    );
+    fails(
+        &mut sandbox.ship(
+            "p",
+            &[
+                "rustc",
+                "--target-dir",
+                "t",
+                "--lib",
+                "--",
+                "--cfg",
+                "special",
+            ],
+        ),
+        101,
+        "special seen",
+    );
+    let said = ok(&mut sandbox.ship(
+        "p",
+        &[
+            "rustc",
+            "--target-dir",
+            "t",
+            "--bin",
+            "p",
+            "--",
+            "--cfg",
+            "special",
+        ],
+    ));
+    assert_eq!(built(&said.stderr).len(), 1, "{}", said.stderr);
+    let said = ok(&mut sandbox.ship("p", &["build", "--target-dir", "t"]));
+    assert!(built(&said.stderr).is_empty(), "{}", said.stderr);
+    fails(
+        &mut sandbox.ship("p", &["rustc", "--bin", "p", "--crate-type", "cdylib"]),
+        101,
+        "crate types can only be specified for libraries and example libraries",
+    );
+
+    fails(
+        &mut sandbox.ship(
+            "p",
+            &[
+                "rustdoc",
+                "--target-dir",
+                "t",
+                "--lib",
+                "--",
+                "--cfg",
+                "special",
+            ],
+        ),
+        101,
+        "special seen",
+    );
+    let said = ok(&mut sandbox.ship("p", &["rustdoc", "--target-dir", "t", "--lib"]));
+    assert!(said.stderr.contains("Generated"), "{}", said.stderr);
+}
+
+/// `ship fix` writes the compiler's suggestions into the sources, as
+/// `cargo fix` does, and only where version control allows.
+#[test]
+fn fix_applies_suggestions() {
+    let sandbox = Sandbox::new("fix");
+    sandbox.package("p", "p", "");
+    let before = "use std::collections::{HashMap, HashSet};\nuse std::fmt;\n\n\
+                  pub fn count(items: &[u32]) -> usize {\n    \
+                  let mut set = HashSet::new();\n    \
+                  for item in items {\n        set.insert(item);\n    };\n    \
+                  return set.len();\n}\n\n\
+                  pub fn twice(x: u32) -> u32 {\n    let mut y = (x * 2);\n    y\n}\n";
+    sandbox.write("p/src/lib.rs", before);
+
+    // Not without version control, unless told.
+    fails(
+        &mut sandbox.ship("p", &["fix"]),
+        101,
+        "pass `--allow-no-vcs`",
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandbox.path("p/src/lib.rs")).unwrap(),
+        before
+    );
+
+    let said = ok(&mut sandbox.ship("p", &["fix", "--allow-no-vcs"]));
+    assert!(
+        said.stderr.contains("Fixed src/lib.rs (4 fixes)"),
+        "{}",
+        said.stderr
+    );
+    // What `cargo fix` 1.101 leaves of the same file.
+    let rustc_fixed = "use std::collections::HashSet;\n\n\
+                       pub fn count(items: &[u32]) -> usize {\n    \
+                       let mut set = HashSet::new();\n    \
+                       for item in items {\n        set.insert(item);\n    };\n    \
+                       return set.len();\n}\n\n\
+                       pub fn twice(x: u32) -> u32 {\n    let y = x * 2;\n    y\n}\n";
+    assert_eq!(
+        std::fs::read_to_string(sandbox.path("p/src/lib.rs")).unwrap(),
+        rustc_fixed
+    );
+    let said = ok(&mut sandbox.ship("p", &["fix", "--allow-no-vcs"]));
+    assert!(!said.stderr.contains("Fixed"), "{}", said.stderr);
+
+    // In a repository, uncommitted changes stop it.
+    ok(&mut sandbox.ship("", &["new", "--lib", "q"]));
+    sandbox.write("q/src/lib.rs", "use std::fmt;\n");
+    let said = fails(
+        &mut sandbox.ship("q", &["fix"]),
+        101,
+        "pass `--allow-dirty`",
+    );
+    assert!(
+        said.stderr.contains("  * src/lib.rs (dirty)"),
+        "{}",
+        said.stderr
+    );
+    let said = ok(&mut sandbox.ship("q", &["fix", "--allow-dirty"]));
+    assert!(
+        said.stderr.contains("Fixed src/lib.rs (1 fix)"),
+        "{}",
+        said.stderr
+    );
+
+    if !tool("clippy-driver") {
+        eprintln!("skipped: the toolchain has no clippy-driver");
+        return;
+    }
+    let said = ok(&mut sandbox.ship("p", &["clippy", "--fix", "--allow-no-vcs"]));
+    assert!(
+        said.stderr.contains("Fixed src/lib.rs (2 fixes)"),
+        "{}",
+        said.stderr
+    );
+    let clippy_fixed = "use std::collections::HashSet;\n\n\
+                        pub fn count(items: &[u32]) -> usize {\n    \
+                        let mut set = HashSet::new();\n    \
+                        for item in items {\n        set.insert(item);\n    };\n    \
+                        set.len()\n}\n\n\
+                        pub fn twice(x: u32) -> u32 {\n    \n    x * 2\n}\n";
+    assert_eq!(
+        std::fs::read_to_string(sandbox.path("p/src/lib.rs")).unwrap(),
+        clippy_fixed
+    );
 }

@@ -31,15 +31,14 @@ use super::compile::{self, Lower};
 use super::select::{self, Roots};
 use super::{Failure, Outcome, Session};
 use crate::build::{self, Intent, Mode, Selected};
-use crate::cli::DocArgs;
+use crate::cli::{BuildArgs, DocArgs, Targets};
 use crate::manifest::TargetKind;
 use crate::ui::Verbosity;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// The targets `ship doc` documents.
-fn targets(packages: &select::Packages, args: &DocArgs) -> Result<Roots, String> {
-    let filter = &args.build.targets;
+/// The targets `ship doc` documents, given its target options.
+pub(super) fn targets(packages: &select::Packages, filter: &Targets) -> Result<Roots, String> {
     if !filter.is_default() {
         // What `ship build` would build of them, documented instead.
         let mut roots = select::targets(packages, filter, Intent::Build)?;
@@ -107,8 +106,19 @@ pub fn doc(session: &mut Session, args: &DocArgs) -> Outcome {
         no_deps: args.no_deps,
         private_items: args.private_items,
     };
-    let roots = targets(&prepared.packages, args)?;
-    let outcome = compile::build(session, &prepared, &args.build, roots, Lower::Everything)?;
+    let roots = targets(&prepared.packages, &args.build.targets)?;
+    document(session, &prepared, &args.build, roots, args.open)
+}
+
+/// Documents `roots` and says where the pages are, or opens them.
+pub(super) fn document(
+    session: &mut Session,
+    prepared: &compile::Prepared,
+    args: &BuildArgs,
+    roots: Roots,
+    open: bool,
+) -> Outcome {
+    let outcome = compile::build(session, prepared, args, roots, Lower::Everything)?;
     if outcome.status != build::Status::Success {
         return Err(compile::failed(&outcome));
     }
@@ -122,7 +132,7 @@ pub fn doc(session: &mut Session, args: &DocArgs) -> Outcome {
         }
     }
     pages.sort();
-    if args.open {
+    if open {
         let Some(page) = pages.first() else {
             return Err(Failure::new("no crates with documentation"));
         };

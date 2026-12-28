@@ -102,6 +102,18 @@ itself.
 - `ship clippy`: `ship check` through the toolchain's `clippy-driver`, lint
   arguments after `--`, `--no-deps`. What is not a workspace member is
   checked once for `ship check` and `ship clippy`.
+- `ship fix` and `ship clippy --fix`: the suggestions the compiler (or
+  clippy) marks as safe to apply are written into the sources, as `cargo
+  fix` does (`Fixed src/lib.rs (2 fixes)`), with `--allow-dirty`,
+  `--allow-staged`, `--allow-no-vcs`, `--broken-code`, `--edition` and
+  `--edition-idioms`. Files are only touched in a clean git repository
+  unless told otherwise.
+- `ship rustc` and `ship rustdoc`: arguments after `--` for the compiler
+  or `rustdoc` of the one target built, `ship rustc --crate-type` and
+  `--profile check|test|bench`.
+- `--timings`: `<target-dir>/cargo-timings/ship-timing.html`, one page
+  showing when each unit was compiled, how many at once, and when the
+  memory gate held jobs back.
 - `ship fmt`: the toolchain's `rustfmt` on the targets of the workspace
   members, `--check`, `--all`, `-p`, arguments after `--`. Nothing is
   compiled.
@@ -129,11 +141,12 @@ itself.
 
 ## Not supported yet
 
-- Every other cargo command (`publish`, `fix`, `vendor`, ...):
-  ``ship: `fix` is not supported yet``.
+- Every other cargo command (`publish`, `vendor`, `miri`, ...):
+  ``ship: `miri` is not supported yet``.
 - `-p` naming a dependency that is in the graph but that the selected
   features and platform do not build (one for another platform).
-- `ship clippy --fix`, `ship fmt --message-format`, `ship update
+- `ship rustc --print`, `ship fix --edition` across packages on different
+  editions (and its rewriting of the manifest), `ship fmt --message-format`, `ship update
   --breaking`, and `ship update --precise` with a short commit id for a git
   dependency (the full id works).
 - Registries with a git index, registries that need authentication
@@ -144,7 +157,7 @@ itself.
   directory.
 - Git dependencies over SSH or with credentials.
 - `[replace]`.
-- `--timings`, `--unit-graph`, `--artifact-dir`, `--future-incompat-report`,
+- `--unit-graph`, `--artifact-dir`, `--future-incompat-report`,
   `-Z` flags and `cargo-features`.
 - Profile `rustflags` (unstable in cargo, which refuses it on stable too).
 - Artifact dependencies, several build scripts in one package, per-package

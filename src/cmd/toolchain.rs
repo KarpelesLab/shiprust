@@ -58,6 +58,9 @@ fn build_args(command: &Command) -> Option<&BuildArgs> {
         Command::Run(args) => Some(&args.build),
         Command::Test(args) | Command::Bench(args) => Some(&args.build),
         Command::Clippy(args) => Some(&args.build),
+        Command::Fix(args) => Some(&args.build),
+        Command::Rustc(args) => Some(&args.build),
+        Command::Rustdoc(args) => Some(&args.build),
         _ => None,
     }
 }

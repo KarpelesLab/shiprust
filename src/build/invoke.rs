@@ -709,6 +709,12 @@ impl<'a> Invoker<'a> {
                 .iter()
                 .map(OsString::from),
         );
+        if primary {
+            args.extend(self.req.primary_args.iter().map(OsString::from));
+        }
+        if self.plan.roots.contains(&unit) {
+            args.extend(self.req.extra_args.iter().cloned());
+        }
 
         // What the build scripts said.
         let own_script = of
@@ -940,6 +946,9 @@ impl<'a> Invoker<'a> {
             }
         }
         args.extend(self.req.rustdocflags.iter().map(OsString::from));
+        if self.plan.roots.contains(&unit) {
+            args.extend(self.req.extra_args.iter().cloned());
+        }
         args.extend([
             "--crate-version".into(),
             package.manifest.version.clone().into(),

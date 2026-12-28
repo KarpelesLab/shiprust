@@ -5,7 +5,8 @@
 //! - `build`, `check`, `run`, `test`, `bench` and `clippy` go through
 //!   [`compile`], the one pipeline from a command line to a finished
 //!   build, then [`run`] and [`test`] start what was built;
-//! - `doc` is [`doc`], which builds through [`compile`] too;
+//! - `doc` is [`doc`], which builds through [`compile`] too, as do
+//!   `rustc` and `rustdoc` ([`rustc`]) and `fix` ([`fix`]);
 //! - `clean`, `update` and `fmt` are [`clean`], [`update`] and [`fmt`];
 //! - `tree`, `metadata`, `generate-lockfile`, `fetch`, `pkgid` and
 //!   `locate-project`, which only need the resolved graph, are [`deps`]'s;
@@ -33,6 +34,7 @@ mod clippy;
 mod compile;
 mod deps;
 mod doc;
+mod fix;
 mod fmt;
 mod install;
 mod metadata;
@@ -40,9 +42,11 @@ mod new;
 mod profile;
 mod report;
 mod run;
+mod rustc;
 mod select;
 mod spec;
 mod test;
+mod timings;
 // (`toolchain` is the crate's, used here.)
 mod tomledit;
 #[path = "toolchain.rs"]
@@ -212,6 +216,9 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Remove(args) => add::remove(&mut session, &args),
         Command::Bench(args) => test::bench(&mut session, &args),
         Command::Clippy(args) => clippy::clippy(&mut session, &args),
+        Command::Fix(args) => fix::fix(&mut session, &args),
+        Command::Rustc(args) => rustc::rustc(&mut session, &args),
+        Command::Rustdoc(args) => rustc::rustdoc(&mut session, &args),
         Command::Doc(args) => doc::doc(&mut session, &args),
         Command::Fmt(args) => fmt::fmt(&mut session, &args),
         Command::Gc(args) => gc::main(&session.ctx, &args).map_err(Failure::from),

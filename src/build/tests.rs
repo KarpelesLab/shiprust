@@ -117,6 +117,8 @@ impl Scratch {
             linker: None,
             host_linker: None,
             incremental: Some(false),
+            extra_args: Vec::new(),
+            primary_args: Vec::new(),
             toolchain: Toolchain::from_path(),
             cargo_exe: Some(PathBuf::from("/opt/ship/bin/ship")),
             priority: crate::prio::Priority::unchanged(),

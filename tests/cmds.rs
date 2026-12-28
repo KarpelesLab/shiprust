@@ -217,11 +217,6 @@ fn clippy_and_fmt_use_the_toolchains_tools() {
     } else {
         eprintln!("skipped: the toolchain has no clippy-driver");
     }
-    fails(
-        &mut sandbox.ship("l", &["clippy", "--fix"]),
-        101,
-        "`clippy --fix` is not supported yet",
-    );
 }
 
 /// A git dependency from the network, by tag: resolved, checked out, built
