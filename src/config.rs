@@ -1,0 +1,228 @@
+//! Cargo configuration lookup.
+//!
+//! `ship` reads its settings from the same hierarchical `config.toml` files
+//! cargo uses (`.cargo/config.toml` in the current directory and each parent,
+//! then `$CARGO_HOME/config.toml`), under a `[ship]` table. Each setting can
+//! also be given as an environment variable: `[ship] gc-max-age` is
+//! `SHIP_GC_MAX_AGE`. The environment wins.
+//!
+//! Each feature module reads and documents its own keys through the accessors
+//! here; there is no central list of keys.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use toml::{Table, Value};
+
+/// The merged cargo configuration visible from a directory.
+#[derive(Debug, Default, Clone)]
+pub struct Config {
+    root: Table,
+}
+
+impl Config {
+    /// Loads and merges every cargo config file visible from `cwd`. Files
+    /// that are missing or do not parse are skipped (cargo itself will report
+    /// a broken file).
+    pub fn load(cwd: &Path) -> Config {
+        let mut files = Vec::new();
+        for dir in cwd.ancestors() {
+            push_config_file(&mut files, &dir.join(".cargo"));
+        }
+        if let Some(home) = cargo_home() {
+            push_config_file(&mut files, &home);
+        }
+        let mut root = Table::new();
+        // Nearest file first: a key already present wins over later files.
+        for file in files {
+            if let Ok(text) = std::fs::read_to_string(&file)
+                && let Ok(table) = text.parse::<Table>()
+            {
+                merge(&mut root, table);
+            }
+        }
+        Config { root }
+    }
+
+    /// Builds a configuration from TOML text (for tests).
+    pub fn from_toml(text: &str) -> Result<Config, toml::de::Error> {
+        Ok(Config {
+            root: text.parse::<Table>()?,
+        })
+    }
+
+    /// Looks up a dotted path in the cargo configuration, such as
+    /// `build.target-dir`. Environment variables are not consulted.
+    pub fn get(&self, path: &str) -> Option<&Value> {
+        let mut parts = path.split('.');
+        let mut value = self.root.get(parts.next()?)?;
+        for part in parts {
+            value = value.as_table()?.get(part)?;
+        }
+        Some(value)
+    }
+
+    /// A `[ship]` setting: the `SHIP_<KEY>` environment variable if set (as a
+    /// string value), otherwise the `[ship]` table entry.
+    pub fn ship(&self, key: &str) -> Option<Value> {
+        let env = format!("SHIP_{}", key.to_uppercase().replace('-', "_"));
+        if let Ok(v) = std::env::var(env) {
+            return Some(Value::String(v));
+        }
+        self.get(&format!("ship.{key}")).cloned()
+    }
+
+    /// A `[ship]` setting as a string. Non-string values are rendered.
+    pub fn ship_str(&self, key: &str) -> Option<String> {
+        Some(match self.ship(key)? {
+            Value::String(s) => s,
+            other => other.to_string(),
+        })
+    }
+
+    /// A `[ship]` setting as a boolean. Accepts TOML booleans and the strings
+    /// `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`; anything else is `None`.
+    pub fn ship_bool(&self, key: &str) -> Option<bool> {
+        match self.ship(key)? {
+            Value::Boolean(b) => Some(b),
+            Value::Integer(i) => Some(i != 0),
+            Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Some(true),
+                "false" | "0" | "no" | "off" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// A `[ship]` setting as an integer (TOML integer or numeric string).
+    pub fn ship_int(&self, key: &str) -> Option<i64> {
+        match self.ship(key)? {
+            Value::Integer(i) => Some(i),
+            Value::String(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// A `[ship]` setting as a duration, see [`parse_duration`].
+    pub fn ship_duration(&self, key: &str) -> Option<Duration> {
+        parse_duration(&self.ship_str(key)?)
+    }
+
+    /// A `[ship]` setting as a byte size, see [`parse_size`].
+    pub fn ship_size(&self, key: &str) -> Option<u64> {
+        parse_size(&self.ship_str(key)?)
+    }
+}
+
+/// `$CARGO_HOME`, or `~/.cargo`.
+pub fn cargo_home() -> Option<PathBuf> {
+    match std::env::var_os("CARGO_HOME") {
+        Some(home) if !home.is_empty() => Some(PathBuf::from(home)),
+        _ => Some(std::env::home_dir()?.join(".cargo")),
+    }
+}
+
+fn push_config_file(files: &mut Vec<PathBuf>, dir: &Path) {
+    for name in ["config.toml", "config"] {
+        let file = dir.join(name);
+        if file.is_file() {
+            files.push(file);
+            return;
+        }
+    }
+}
+
+/// Adds the entries of `from` that `into` does not already have, descending
+/// into tables present on both sides.
+fn merge(into: &mut Table, from: Table) {
+    for (key, value) in from {
+        match (into.get_mut(&key), value) {
+            (Some(Value::Table(a)), Value::Table(b)) => merge(a, b),
+            (Some(_), _) => {}
+            (None, value) => {
+                into.insert(key, value);
+            }
+        }
+    }
+}
+
+/// Parses a duration: a number followed by `s`, `m`, `h`, `d` or `w`. A bare
+/// number is a count of days.
+pub fn parse_duration(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let number: f64 = text[..split].parse().ok()?;
+    let unit = match text[split..].trim().to_ascii_lowercase().as_str() {
+        "s" => 1.0,
+        "m" => 60.0,
+        "h" => 3600.0,
+        "" | "d" => 86400.0,
+        "w" => 604800.0,
+        _ => return None,
+    };
+    Duration::try_from_secs_f64(number * unit).ok()
+}
+
+/// Parses a byte size: a number optionally followed by `K`, `M`, `G` or `T`
+/// (powers of 1024; a trailing `B` or `iB` is accepted).
+pub fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let split = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let number: f64 = text[..split].parse().ok()?;
+    let unit = text[split..].trim().to_ascii_lowercase();
+    let unit = unit.trim_end_matches("ib").trim_end_matches('b');
+    let shift = match unit {
+        "" => 0,
+        "k" => 10,
+        "m" => 20,
+        "g" => 30,
+        "t" => 40,
+        _ => return None,
+    };
+    let bytes = number * (1u64 << shift) as f64;
+    (bytes.is_finite() && bytes >= 0.0).then_some(bytes as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("7d"), Some(Duration::from_secs(7 * 86400)));
+        assert_eq!(parse_duration("3"), Some(Duration::from_secs(3 * 86400)));
+        assert_eq!(parse_duration("12h"), Some(Duration::from_secs(43200)));
+        assert_eq!(parse_duration("1.5m"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_duration("x"), None);
+        assert_eq!(parse_duration("3y"), None);
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("512"), Some(512));
+        assert_eq!(parse_size("2G"), Some(2 << 30));
+        assert_eq!(parse_size("1.5GiB"), Some(3 << 29));
+        assert_eq!(parse_size("100 MB"), Some(100 << 20));
+        assert_eq!(parse_size("1Q"), None);
+    }
+
+    #[test]
+    fn lookup_and_merge() {
+        let mut near = "[ship]\nnice = 5\n[build]\njobs = 2\n"
+            .parse::<Table>()
+            .unwrap();
+        let far = "[ship]\nnice = 9\nionice = 'idle'\n"
+            .parse::<Table>()
+            .unwrap();
+        merge(&mut near, far);
+        let cfg = Config { root: near };
+        assert_eq!(cfg.get("ship.nice").and_then(Value::as_integer), Some(5));
+        assert_eq!(cfg.get("ship.ionice").and_then(Value::as_str), Some("idle"));
+        assert_eq!(cfg.get("build.jobs").and_then(Value::as_integer), Some(2));
+        assert!(cfg.get("build.jobs.x").is_none());
+    }
+}

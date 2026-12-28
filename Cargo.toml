@@ -16,3 +16,7 @@ name = "ship"
 path = "src/main.rs"
 
 [dependencies]
+toml = "1.2.3"
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.192"
