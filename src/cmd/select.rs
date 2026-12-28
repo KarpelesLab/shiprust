@@ -13,11 +13,13 @@
 
 use super::spec::{self, Candidate, Spec};
 use crate::build::{Intent, Mode, Selected};
+use crate::cfgexpr::CfgSet;
 use crate::cli::{BuildArgs, Targets};
 use crate::lock::PackageId;
 use crate::manifest::{Package, Target, TargetKind};
-use crate::resolve::{Location, Resolve};
+use crate::resolve::{CliFeatures, FeatureRequest, Location, PackageInfo, Resolve, TargetCfg};
 use crate::ui::Shell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -103,6 +105,20 @@ fn is_glob(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
 }
 
+/// For a walk of the features that does not tell the host from the
+/// target.
+pub(super) struct NoInfo;
+
+impl PackageInfo for NoInfo {
+    fn is_proc_macro(&self, _id: &PackageId) -> bool {
+        false
+    }
+
+    fn lib_name(&self, _id: &PackageId) -> Option<String> {
+        None
+    }
+}
+
 /// Every package of the graph as what a specification may name.
 pub fn candidates(resolved: &Resolve) -> Vec<Candidate<'_>> {
     resolved
@@ -181,6 +197,40 @@ pub fn packages(
     if args.packages.is_empty() {
         return Ok((resolved.default_members(), Scope::Default));
     }
+    // A package that is not a member is one of those the whole workspace
+    // uses with its default features, as cargo has it; features cannot
+    // be asked of it.
+    let is_member = |spec: &str| members.iter().any(|c| member_matches(spec, c));
+    let used: Vec<Candidate<'_>> = if args.packages.iter().all(|spec| is_member(spec)) {
+        Vec::new()
+    } else {
+        if !args.features.is_empty() || args.all_features || args.no_default_features {
+            return Err("cannot specify features for packages outside of workspace".to_string());
+        }
+        let ids: Vec<PackageId> = resolved.members().map(|p| p.id.clone()).collect();
+        let every = TargetCfg {
+            triple: crate::resolve::ALL_PLATFORMS,
+            cfg: &CfgSet::default(),
+        };
+        let request = FeatureRequest {
+            members: &ids,
+            cli: &CliFeatures::default(),
+            dev: true,
+            target: every,
+            host: every,
+        };
+        let active: HashSet<PackageId> =
+            crate::resolve::unified_features(resolved, &NoInfo, &request)
+                .map_err(|e| e.to_string())?
+                .packages()
+                .map(|active| active.id.clone())
+                .collect();
+        everything
+            .iter()
+            .filter(|candidate| active.contains(candidate.id))
+            .copied()
+            .collect()
+    };
     let mut patterns: Vec<&str> = Vec::new();
     let mut named: Vec<&PackageId> = Vec::new();
     for spec in &args.packages {
@@ -193,7 +243,7 @@ pub fn packages(
             }
             patterns.push(spec);
         } else {
-            named.push(spec::find(spec, &everything)?);
+            named.push(spec::find(spec, &used)?);
         }
     }
     let mut kept =

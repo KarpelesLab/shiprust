@@ -754,19 +754,6 @@ impl Printer<'_, '_> {
     }
 }
 
-/// For a walk that does not tell the host from the target.
-struct NoInfo;
-
-impl PackageInfo for NoInfo {
-    fn is_proc_macro(&self, _id: &PackageId) -> bool {
-        false
-    }
-
-    fn lib_name(&self, _id: &PackageId) -> Option<String> {
-        None
-    }
-}
-
 /// `ship tree`.
 pub fn tree(session: &mut Session, args: &TreeArgs) -> Outcome {
     let edges = Edges::parse(&args.edges)?;
@@ -916,7 +903,7 @@ pub fn tree(session: &mut Session, args: &TreeArgs) -> Outcome {
             target: every.target_cfg(),
             host: every.target_cfg(),
         };
-        resolve::unified_features(resolved, &NoInfo, &request)
+        resolve::unified_features(resolved, &select::NoInfo, &request)
             .map_err(Failure::new)?
             .packages()
             .map(|active| active.id.clone())

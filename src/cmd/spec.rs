@@ -255,41 +255,80 @@ impl Spec {
         let found: Vec<&Candidate<'a>> = candidates.iter().filter(|c| self.matches(c)).collect();
         match found.as_slice() {
             [one] => Ok(one.id),
-            [] => Err(format!(
-                "package ID specification `{}` did not match any packages{}",
-                self.text,
-                similar(self.name.as_deref().unwrap_or(&self.text), candidates)
-            )),
-            many => {
-                let mut message = format!(
-                    "specification `{}` is ambiguous\nhelp: re-run this command with one of the \
-                     following specifications",
-                    self.text
-                );
-                for candidate in many {
-                    let id = candidate.id;
-                    let short = format!("{}@{}", id.name, id.version);
-                    let unique = many
-                        .iter()
-                        .filter(|other| other.id.name == id.name && other.id.version == id.version)
-                        .count()
-                        == 1;
-                    let shown = match (&id.source, unique) {
-                        (_, true) => short,
-                        (Some(source), false) => {
-                            format!("{}#{short}", source.without_precise())
-                        }
-                        (None, false) => match candidate.dir {
-                            Some(dir) => format!("path+{}#{short}", super::deps::file_url(dir)),
-                            None => short,
-                        },
-                    };
-                    message.push_str(&format!("\n  {shown}"));
+            [] => {
+                // As cargo: the packages a looser specification names,
+                // else a name that is near.
+                let looser = |spec: Spec| -> Vec<&Candidate<'a>> {
+                    candidates.iter().filter(|c| spec.matches(c)).collect()
+                };
+                let mut near = Vec::new();
+                if self.url.is_some() && self.name.is_some() {
+                    near = looser(Spec {
+                        url: None,
+                        kind: None,
+                        ..self.clone()
+                    });
                 }
-                Err(message)
+                let whole = |version: &String| version.parse::<crate::semver::Version>().is_ok();
+                if near.is_empty()
+                    && self.name.is_some()
+                    && self.version.as_ref().is_some_and(whole)
+                {
+                    near = looser(Spec {
+                        url: None,
+                        kind: None,
+                        version: None,
+                        ..self.clone()
+                    });
+                }
+                let help = if near.is_empty() {
+                    similar(self.name.as_deref().unwrap_or(&self.text), candidates)
+                } else {
+                    format!(
+                        "\nhelp: there are similar package ID specifications:\n{}",
+                        minimal(&near)
+                    )
+                };
+                Err(format!(
+                    "package ID specification `{}` did not match any packages{help}",
+                    self.text
+                ))
             }
+            many => Err(format!(
+                "specification `{}` is ambiguous\nhelp: re-run this command with one of the \
+                 following specifications{}",
+                self.text,
+                minimal(many)
+            )),
         }
     }
+}
+
+/// The shortest specification of each of `many`, one per line: the
+/// version, and the source when two share a name and a version.
+fn minimal(many: &[&Candidate<'_>]) -> String {
+    let mut text = String::new();
+    for candidate in many {
+        let id = candidate.id;
+        let short = format!("{}@{}", id.name, id.version);
+        let unique = many
+            .iter()
+            .filter(|other| other.id.name == id.name && other.id.version == id.version)
+            .count()
+            == 1;
+        let shown = match (&id.source, unique) {
+            (_, true) => short,
+            (Some(source), false) => {
+                format!("{}#{short}", source.without_precise())
+            }
+            (None, false) => match candidate.dir {
+                Some(dir) => format!("path+{}#{short}", super::deps::file_url(dir)),
+                None => short,
+            },
+        };
+        text.push_str(&format!("\n  {shown}"));
+    }
+    text
 }
 
 /// Whether the `file://` URL `url` is the one of the directory `dir`, as
@@ -497,6 +536,16 @@ mod tests {
             found("bitflags@3").unwrap_err(),
             "package ID specification `bitflags@3` did not match any packages\n\nhelp: a \
              package with a similar name exists: `bitflags`"
+        );
+        assert_eq!(
+            found("bitflags@3.0.0").unwrap_err(),
+            "package ID specification `bitflags@3.0.0` did not match any packages\nhelp: there \
+             are similar package ID specifications:\n\n  bitflags@1.3.2\n  bitflags@2.4.0"
+        );
+        assert_eq!(
+            found("https://example.com/x#itoa").unwrap_err(),
+            "package ID specification `https://example.com/x#itoa` did not match any \
+             packages\nhelp: there are similar package ID specifications:\n\n  itoa@1.0.5"
         );
         assert_eq!(
             found("nothing-like-it").unwrap_err(),
