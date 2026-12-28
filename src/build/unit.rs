@@ -288,7 +288,14 @@ fn target_for_host(target: &Target) -> bool {
 }
 
 fn profile_key(profile: &ProfileSettings) -> String {
-    format!("{profile:?}")
+    // Not the name: `test` is `dev` by another name unless the manifest
+    // says otherwise, and what `ship build` compiled, `ship test` uses.
+    // Profiles that share a directory (`dev` and `test`, `release` and
+    // `bench`) agree on what the name alone decides, a build script's
+    // `PROFILE`.
+    let mut settings = profile.clone();
+    settings.name = String::new();
+    format!("{settings:?}")
 }
 
 impl<'a> Builder<'a> {

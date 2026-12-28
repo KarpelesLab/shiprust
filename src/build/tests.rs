@@ -1590,6 +1590,12 @@ fn unit_hashes_change_when_they_should() {
             .all(|unit| { unit.1.len() == 16 && unit.1.bytes().all(|b| b.is_ascii_hexdigit()) })
     );
 
+    // The `test` profile is `dev` unless the manifest sets it apart: what
+    // was built for one is used for the other.
+    let mut test = base.clone();
+    test.profile = "test".to_string();
+    assert_eq!(changed(&hashes(&test, &compiler)), set(&[]));
+
     // What does not change what is built does not change the hashes.
     let mut same = base.clone();
     same.verbosity = Verbosity::Quiet;
