@@ -517,7 +517,7 @@ fn errors_name_the_package_the_version_and_the_repository() {
         "{error}"
     );
     assert!(
-        error.contains(&format!("location searched: {url}\n")),
+        error.contains(&format!("location searched: Git repository {url}\n")),
         "{error}"
     );
     assert!(
@@ -531,7 +531,7 @@ fn errors_name_the_package_the_version_and_the_repository() {
     let error = w.err();
     assert!(
         error.starts_with(&format!(
-            "no matching package named `other` found\nlocation searched: {url}\n"
+            "no matching package named `other` found\nlocation searched: Git repository {url}?tag=v1\n"
         )),
         "{error}"
     );
@@ -542,7 +542,15 @@ fn errors_name_the_package_the_version_and_the_repository() {
     ));
     let error = w.err();
     assert!(
-        error.contains(&url) && error.contains("has no branch `nope`"),
+        error.starts_with("failed to get `sample` as a dependency of package `root v0.1.0 ("),
+        "{error}"
+    );
+    assert!(
+        error.ends_with(&format!(
+            ")`\n\nCaused by:\n  failed to load source for dependency `sample`\n\n\
+             Caused by:\n  unable to update {url}?branch=nope\n\n\
+             Caused by:\n  the repository has no branch `nope`"
+        )),
         "{error}"
     );
     w.world
@@ -593,6 +601,103 @@ fn errors_name_the_package_the_version_and_the_repository() {
         error.contains(&format!(
             "commit {} of the git repository {url}",
             "0".repeat(40)
+        )),
+        "{error}"
+    );
+}
+
+/// `repo`, `repo.git` and `repo/` are one repository, as in cargo: one
+/// package, fetched once, under the URL written first; then the URL the
+/// lock file has, however the manifest spells it later.
+#[test]
+fn spellings_of_one_repository_are_one_source() {
+    let mut w = GitWorld::new("git-spellings");
+    let origin = w.origin("sample");
+    let [_, c2, _] = sample(&origin);
+    let url = origin.url();
+    let two = |first: &str, second: &str| {
+        format!(
+            "sample = {{ git = \"{first}\" }}\n\
+             again = {{ package = \"sample\", git = \"{second}\" }}\n"
+        )
+    };
+    // The second spelling (dependencies go by name: `again` is first) is
+    // of a directory that is not there: were it fetched, resolving would
+    // fail.
+    w.world.root(&two(&format!("{url}.git/"), &url));
+    let first = w.ok();
+    assert_eq!(versions(&first), ["root 0.1.0", "sample 2.0.0"]);
+    assert_eq!(git_sources(first.lock_text()), [format!("{url}#{c2}")]);
+
+    // The manifest now spells both the other way: the lock file holds.
+    w.world.root(&two(&format!("{url}/"), &format!("{url}/")));
+    let second = w.ok();
+    assert_eq!(second.lock_status(), LockStatus::Unchanged);
+    assert_eq!(second.lock_text(), first.lock_text());
+}
+
+/// `ship update --precise` with what is not a full commit id: the start
+/// of one, a tag; and what names nothing or several commits.
+#[test]
+fn precise_takes_a_short_commit_id() {
+    let mut w = GitWorld::new("git-precise");
+    let origin = w.origin("sample");
+    let [c1, c2, c3] = sample(&origin);
+    let url = origin.url();
+    w.world.root(&format!("sample = {{ git = \"{url}\" }}\n"));
+    let first = w.ok();
+    assert_eq!(precise(&first, "sample"), c2);
+    let id = package(&first, "sample").id.clone();
+    let to = |w: &mut GitWorld, text: &str| {
+        w.world.options.unlock = Unlock::Packages {
+            ids: vec![id.clone()],
+            recursive: false,
+            precise: Some(text.to_string()),
+        };
+        let result = w.resolve();
+        w.world.options.unlock = Unlock::Nothing;
+        result
+    };
+    let moved = to(&mut w, &c3[..7]).unwrap();
+    assert_eq!(precise(&moved, "sample"), c3);
+    // The source is still the default branch.
+    assert_eq!(git_sources(moved.lock_text()), [format!("{url}#{c3}")]);
+    let moved = to(&mut w, &c1[..9].to_uppercase()).unwrap();
+    assert_eq!(precise(&moved, "sample"), c1);
+    let moved = to(&mut w, &c2).unwrap();
+    assert_eq!(precise(&moved, "sample"), c2);
+    let moved = to(&mut w, "v1").unwrap();
+    assert_eq!(precise(&moved, "sample"), c1);
+    // And it stays there.
+    assert_eq!(precise(&w.ok(), "sample"), c1);
+
+    let error = to(&mut w, "0123abc").unwrap_err().to_string();
+    assert!(
+        error.ends_with(&format!(
+            "failed to load source for dependency `sample`\n\n\
+             Caused by:\n  unable to update {url}#0123abc\n\n\
+             Caused by:\n  the repository has no revision `0123abc`"
+        )),
+        "{error}"
+    );
+
+    // Commits until two start with the same four digits.
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut parent = oid(&c3);
+    let short = loop {
+        let files = files("", "[package]\nname = \"sample\"\nversion = \"4.0.0\"\n");
+        parent = oid(&commit(&origin, &files, &[parent]));
+        let hex = parent.to_hex();
+        if seen.insert(hex[..4].to_string(), hex.clone()).is_some() {
+            break hex[..4].to_string();
+        }
+    };
+    origin.set("refs/heads/dev", parent);
+    let error = to(&mut w, &short).unwrap_err().to_string();
+    assert!(
+        error.ends_with(&format!(
+            "unable to update {url}#{short}\n\n\
+             Caused by:\n  short object ID {short} is ambiguous: several commits start so"
         )),
         "{error}"
     );

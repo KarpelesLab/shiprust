@@ -478,6 +478,11 @@ pub fn resolve(
         None => None,
     };
 
+    if let Some(lock) = &previous_lock
+        && options.unlock != Unlock::Everything
+    {
+        sources.keep_spellings(lock);
+    }
     let mut member_summaries = Vec::with_capacity(ws.members.len());
     for member in &ws.members {
         member_summaries.push(sources.add_local(member)?);
@@ -729,17 +734,16 @@ fn previous_locks(
         if let (Some(precise), Some(id)) = (precise, ids.first()) {
             match &id.source {
                 Some(source) if source.is_git() => {
-                    let full =
-                        precise.len() == 40 && precise.bytes().all(|b| b.is_ascii_hexdigit());
-                    if !full {
-                        return Err(ResolveError::Unsupported(format!(
-                            "`--precise {precise}` for a git dependency: only a full commit \
-                             hash is supported yet"
-                        )));
-                    }
+                    let full = matches!(precise.len(), 40 | 64)
+                        && precise.bytes().all(|b| b.is_ascii_hexdigit());
                     let mut pinned = source.without_precise();
-                    pinned.precise = Some(precise.to_ascii_lowercase());
-                    sources.pin(&pinned);
+                    if full {
+                        pinned.precise = Some(precise.to_ascii_lowercase());
+                        sources.pin(&pinned);
+                    } else {
+                        // As cargo: what a `rev` of that text would name.
+                        sources.pin_rev(&pinned, precise);
+                    }
                 }
                 Some(_) => {
                     let version = precise.parse().map_err(|_| {

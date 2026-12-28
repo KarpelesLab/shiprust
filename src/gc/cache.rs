@@ -17,11 +17,10 @@
 //! is under that size.
 //!
 //! "Last used" is the newest access or modification time of any file of
-//! the entry: compiling a crate reads its sources, and with `relatime`
-//! (the Linux default) that shows within a day. On a `noatime` mount
-//! sources look unused from the day they were unpacked, and are unpacked
-//! again once a month. The marker of an entry (`.ship-ok`, `<commit>.ok`)
-//! counts like any other file: whoever touches it marks the entry used.
+//! the entry, its marker (`.ship-ok`, `<commit>.ok`) included. `ship`
+//! sets the time of the marker to now when it uses unpacked sources whose
+//! marker is more than a day old, so this does not depend on the file
+//! system keeping access times (`noatime`).
 //!
 //! Removing an entry must only ever cost time:
 //!
@@ -279,6 +278,11 @@ impl Cache {
         };
         let mut now = Measure::default();
         measure_tree(&entry.parent, &entry.name, &meta, dev, &mut now);
+        if let Some(Mark::Beside(mark)) = &entry.mark
+            && let Ok(meta) = entry.parent.symlink_metadata(&mark[..])
+        {
+            now.used(last_used(&meta));
+        }
         if now.pinned || now.newest.is_some_and(|newest| newest >= cutoff) {
             entry.newest = now.newest;
             return false;

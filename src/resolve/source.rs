@@ -352,7 +352,44 @@ impl<'a> Sources<'a> {
                 let name = &id.url[NAMED_REGISTRY.len()..];
                 Ok((Location::Remote(self.registry_id(name)?), None))
             }
-            _ => Ok((location, unsupported)),
+            _ => Ok((self.spell(location), unsupported)),
+        }
+    }
+
+    /// `location`, under the URL its git repository goes by in this
+    /// resolution: two spellings of one repository are one source, named
+    /// as it was first.
+    pub(super) fn spell(&self, location: Location) -> Location {
+        match (&location, &self.git) {
+            (Location::Remote(id), Some(git)) if id.is_git() => Location::Remote(git.spell(id)),
+            _ => location,
+        }
+    }
+
+    /// Has the git repositories of a lock file go by the URLs it has for
+    /// them, however the manifests spell them now.
+    pub(super) fn keep_spellings(&self, lock: &crate::lock::Lockfile) {
+        let Some(git) = &self.git else {
+            return;
+        };
+        let used = lock.packages.iter().filter_map(|p| p.source.as_ref());
+        let unused = lock
+            .unused_patches
+            .iter()
+            .filter_map(|id| id.source.as_ref());
+        for source in used.chain(unused).filter(|source| source.is_git()) {
+            git.spell(source);
+        }
+    }
+
+    /// Tells the git source `id` names to use the commit `rev` names in
+    /// its repository: `ship update --precise` with something that is not
+    /// a full commit id.
+    pub(super) fn pin_rev(&mut self, id: &SourceId, rev: &str) {
+        if id.is_git()
+            && let Some(git) = &mut self.git
+        {
+            git.pin_rev(id, rev);
         }
     }
 

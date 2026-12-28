@@ -32,11 +32,23 @@
 //! Offline, what the cache does not hold is a
 //! [`ResolveError::Offline`] naming the commit or the reference.
 //!
+//! # One repository, several spellings
+//!
+//! As in cargo, two URLs that differ in what [`git::canonical_url`] drops
+//! (a trailing `/` or `.git`, the case of the host) name one repository:
+//! one source, fetched once. The URL that is fetched and written to the
+//! lock file is the one met first: the one the lock file has, else the
+//! first a manifest writes ([`GitSources::spell`]).
+//!
+//! # `ship update --precise`
+//!
+//! A full commit id pins the source to that commit ([`GitSources::pin`]).
+//! Anything else is looked up in the repository as a `rev` would be
+//! ([`GitSources::pin_rev`]): a tag, a branch, or the start of a commit id,
+//! which must name one commit.
+//!
 //! # Differences from cargo
 //!
-//! - cargo compares the URLs of two git dependencies in a canonical form
-//!   (`repo` and `repo.git` are one source). Here two spellings are two
-//!   sources; they share the cache, and each is resolved on its own.
 //! - The URL is written to the lock file as the manifest has it, with the
 //!   few normalisations of cargo's URL parser that matter in practice (see
 //!   [`source_id`]).
@@ -55,9 +67,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 /// Whether two ids name the same source, the locked commit of a git source
-/// aside.
+/// and the spelling of its URL aside.
 pub(super) fn same_source(a: &SourceId, b: &SourceId) -> bool {
-    a.kind == b.kind && a.url == b.url
+    a.kind == b.kind
+        && (a.url == b.url
+            || (a.is_git() && git::canonical_url(&a.url) == git::canonical_url(&b.url)))
 }
 
 /// The source a git dependency names: the repository at `url` as the
@@ -106,6 +120,9 @@ struct Shared<'a> {
     /// Told the URL of a repository that is about to be fetched; the
     /// cache then stays silent.
     notify: RefCell<Option<Notify<'a>>>,
+    /// The URL each repository goes by in this resolution, by canonical
+    /// URL: the first spelling met.
+    spellings: RefCell<HashMap<String, String>>,
 }
 
 /// What is told that a repository is fetched.
@@ -117,6 +134,23 @@ impl Shared<'_> {
             .get_or_init(Cache::open)
             .as_ref()
             .map_err(|e| ResolveError::Graph(format!("cannot use git dependencies: {e}")))
+    }
+
+    /// `id` with the URL its repository goes by in this resolution: the
+    /// spelling met first, which `id`'s becomes if it is the first.
+    fn spell(&self, id: &SourceId) -> SourceId {
+        let mut spellings = self.spellings.borrow_mut();
+        let known = spellings
+            .entry(git::canonical_url(&id.url))
+            .or_insert_with(|| id.url.clone());
+        if *known == id.url {
+            return id.clone();
+        }
+        SourceId {
+            kind: id.kind.clone(),
+            url: known.clone(),
+            precise: id.precise.clone(),
+        }
     }
 }
 
@@ -146,6 +180,7 @@ impl<'a> GitSources<'a> {
                 cache: cell,
                 options,
                 notify: RefCell::new(None),
+                spellings: RefCell::new(HashMap::new()),
             }),
             sources: Vec::new(),
         }
@@ -160,6 +195,7 @@ impl<'a> GitSources<'a> {
                     id: id.without_precise(),
                     shared: self.shared.clone(),
                     pinned: None,
+                    moved: None,
                     head: None,
                     repos: HashMap::new(),
                 });
@@ -179,6 +215,19 @@ impl<'a> GitSources<'a> {
             }
         }
     }
+
+    /// Makes the source `id` names use the commit `rev` names in its
+    /// repository (a tag, a branch, the start of a commit id) in place of
+    /// what it follows: `ship update --precise <rev>`.
+    pub(super) fn pin_rev(&mut self, id: &SourceId, rev: &str) {
+        self.source(id).moved = Some(rev.to_string());
+    }
+
+    /// The git source `id` under the URL its repository goes by in this
+    /// resolution: see the module documentation.
+    pub(super) fn spell(&self, id: &SourceId) -> SourceId {
+        self.shared.spell(id)
+    }
 }
 
 /// One repository and what is followed in it.
@@ -188,6 +237,8 @@ pub(super) struct GitSource<'a> {
     shared: Rc<Shared<'a>>,
     /// The commit the lock file has for this source.
     pinned: Option<String>,
+    /// What `ship update --precise` named that is not a full commit id.
+    moved: Option<String>,
     /// The commit this resolution uses, once it is known; a failure is
     /// kept so that the repository is asked once.
     head: Option<Result<String, ResolveError>>,
@@ -221,7 +272,12 @@ struct Loaded {
 
 impl Repo {
     /// Reads the package `name` of the checkout, as a package of `id`.
-    fn load(&mut self, name: &str, id: &SourceId) -> Result<Option<Loaded>, ResolveError> {
+    fn load(
+        &mut self,
+        name: &str,
+        id: &SourceId,
+        shared: &Shared<'_>,
+    ) -> Result<Option<Loaded>, ResolveError> {
         let by_search = self.found.iter().find(|found| found.name == name);
         let manifest_path = match by_search {
             Some(found) => found.manifest_path.clone(),
@@ -248,6 +304,11 @@ impl Repo {
         for dep in &mut summary.deps {
             // A path in a repository is a package of that repository.
             let Location::Path(dir) = &dep.location else {
+                if let Location::Remote(other) = &dep.location
+                    && other.is_git()
+                {
+                    dep.location = Location::Remote(shared.spell(other));
+                }
                 continue;
             };
             let known = |list: &[(String, PathBuf)]| list.iter().any(|(n, _)| *n == dep.package);
@@ -276,8 +337,9 @@ impl GitSource<'_> {
     }
 
     /// Has a commit checked out and its packages listed: `precise`, or the
-    /// one the reference names now. Returns the commit.
-    fn open(&mut self, precise: Option<&str>) -> Result<String, ResolveError> {
+    /// one `rev` names in the repository, or the one the reference names
+    /// now. Returns the commit.
+    fn open(&mut self, precise: Option<&str>, rev: Option<&str>) -> Result<String, ResolveError> {
         let precise = precise.map(str::to_ascii_lowercase);
         if let Some(commit) = &precise
             && self.repos.contains_key(commit)
@@ -297,9 +359,13 @@ impl GitSource<'_> {
             }
             options.quiet = true;
         }
+        let followed = match rev {
+            Some(rev) => GitReference::Rev(rev.to_string()),
+            None => reference.clone(),
+        };
         let checkout = cache
-            .checkout(&self.id.url, &reference, precise.as_deref(), &options)
-            .map_err(|error| self.failed(error, precise.as_deref()))?;
+            .checkout(&self.id.url, &followed, precise.as_deref(), &options)
+            .map_err(|error| self.failed(error, precise.as_deref().or(rev)))?;
         if !self.repos.contains_key(&checkout.commit) {
             let found = git::packages(&checkout.dir).map_err(ResolveError::Graph)?;
             let repo = Repo {
@@ -317,7 +383,15 @@ impl GitSource<'_> {
     /// The error for a checkout that failed.
     fn failed(&self, error: String, precise: Option<&str>) -> ResolveError {
         if !(self.shared.options.offline && error.contains("ship is offline")) {
-            return ResolveError::Graph(error);
+            let mut shown = self.id.clone();
+            shown.precise = precise.map(str::to_string);
+            let shown = shown.to_string();
+            let prefix = format!("git repository {}: ", self.id.url);
+            return ResolveError::Git {
+                context: None,
+                url: shown.strip_prefix("git+").unwrap_or(&shown).to_string(),
+                message: error.strip_prefix(&prefix).unwrap_or(&error).to_string(),
+            };
         }
         let what = match (precise, self.reference()) {
             (Some(commit), _) => format!("commit {commit}"),
@@ -339,7 +413,8 @@ impl GitSource<'_> {
             return known.clone();
         }
         let pinned = self.pinned.clone();
-        let result = self.open(pinned.as_deref());
+        let moved = self.moved.clone().filter(|_| pinned.is_none());
+        let result = self.open(pinned.as_deref(), moved.as_deref());
         self.head = Some(result.clone());
         result
     }
@@ -350,7 +425,7 @@ impl GitSource<'_> {
             return Ok(None);
         };
         if !repo.loaded.contains_key(name) {
-            let result = repo.load(name, &self.id);
+            let result = repo.load(name, &self.id, &self.shared);
             repo.loaded.insert(name.to_string(), result);
         }
         repo.loaded[name].clone()
@@ -394,7 +469,7 @@ impl Source for GitSource<'_> {
             Some(Err(_)) => return None,
             _ => {}
         }
-        let commit = self.open(Some(&precise)).ok()?;
+        let commit = self.open(Some(&precise), None).ok()?;
         let loaded = self.package(&commit, &id.name).ok()??;
         if loaded.summary.id.version != id.version {
             return None;
@@ -421,7 +496,7 @@ impl Source for GitSource<'_> {
                         summary.id
                     )));
                 };
-                let commit = self.open(Some(precise))?;
+                let commit = self.open(Some(precise), None)?;
                 match self.package(&commit, &summary.id.name)? {
                     Some(loaded) => Ok(loaded.dir),
                     None => Err(ResolveError::Graph(format!(

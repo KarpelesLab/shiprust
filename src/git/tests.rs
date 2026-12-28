@@ -820,6 +820,43 @@ fn a_locked_commit_checked_out_needs_no_network() {
     assert_eq!(cache.cached(url, unknown), None);
 }
 
+/// Using a checkout says so on its mark, at most once a day: the cache's
+/// collection reads that time, not access times.
+#[test]
+fn using_a_checkout_refreshes_its_mark() {
+    let t = Temp::new("touch");
+    let s = sample(t.path("origin"));
+    let cache = t.cache();
+    let url = s.origin.url();
+    let main = GitReference::Branch("main".into());
+    let first = cache.checkout(&url, &main, None, &QUIET).unwrap();
+    let mark = first.dir.with_extension("ok");
+    let age = |mark: &Path| {
+        let modified = fs::metadata(mark).unwrap().modified().unwrap();
+        SystemTime::now().duration_since(modified).unwrap()
+    };
+    let set = |ago: u64| {
+        let time = SystemTime::now() - std::time::Duration::from_secs(ago);
+        let file = File::options().write(true).open(&mark).unwrap();
+        file.set_modified(time).unwrap();
+    };
+    let hour = std::time::Duration::from_secs(3600);
+    // Used an hour ago: left alone.
+    set(2 * 3600);
+    assert!(cache.cached(&url, &first.commit).is_some());
+    assert!(age(&mark) > hour, "{:?}", age(&mark));
+    // Three days ago: now, by either way to the checkout.
+    set(3 * 86400);
+    assert!(cache.cached(&url, &first.commit).is_some());
+    assert!(age(&mark) < hour, "{:?}", age(&mark));
+    set(3 * 86400);
+    let again = cache
+        .checkout(&url, &main, Some(&first.commit), &OFFLINE)
+        .unwrap();
+    assert_eq!(again, first);
+    assert!(age(&mark) < hour, "{:?}", age(&mark));
+}
+
 #[test]
 fn a_checkout_without_its_mark_is_written_again() {
     let t = Temp::new("mark");

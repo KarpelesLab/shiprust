@@ -67,7 +67,9 @@
 //!
 //! A checkout is written under a temporary name, renamed to its commit, and
 //! only then marked with its `.ok` file: a directory without the mark is
-//! never used, and is written again. Whoever removes a checkout must remove
+//! never used, and is written again. The time of the mark is when the
+//! checkout was last used, to the day: using a checkout whose mark is more
+//! than a day old sets it to now. Whoever removes a checkout must remove
 //! the mark first. Two `ship` processes (or threads) wanting the same
 //! repository take turns on its lock file; the second finds the work done.
 //!
@@ -134,6 +136,11 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::SystemTime;
 use toctou::Dir;
+
+/// How old the mark of a checkout may get before using the checkout sets
+/// its time to now: the collection of the cache ([`crate::gc`]) reads that
+/// time as "last used", whatever the file system does with access times.
+const MARK_REFRESH: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// How deep submodules may nest.
 const MAX_SUBMODULE_DEPTH: usize = 8;
@@ -263,9 +270,25 @@ impl Cache {
     fn ready(&self, ident: &str, commit: &ObjectId) -> Option<PathBuf> {
         let parent = self.checkouts_path(ident);
         let hex = commit.to_hex();
-        let marked = parent.join(format!("{hex}.ok")).is_file();
+        let mark = parent.join(format!("{hex}.ok"));
+        let meta = fs::metadata(&mark).ok().filter(|meta| meta.is_file())?;
         let dir = parent.join(hex);
-        (marked && dir.is_dir()).then_some(dir)
+        if !dir.is_dir() {
+            return None;
+        }
+        // The time of the mark says when the checkout was last used, for
+        // the collection of the cache: set to now when it is a day old.
+        let now = SystemTime::now();
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > MARK_REFRESH);
+        if stale && let Ok(file) = File::options().write(true).open(&mark) {
+            // Best effort: a cache that cannot be written is still read.
+            let _ = file.set_modified(now);
+        }
+        Some(dir)
     }
 
     /// Takes the lock of a repository, waiting for another `ship` that has
@@ -792,7 +815,9 @@ fn find_prefix(db: &Repository, prefix: &str) -> Result<ObjectId, String> {
     });
     match (commits.next(), commits.next()) {
         (Some(commit), None) => Ok(commit),
-        (Some(_), Some(_)) => Err(format!("the revision `{prefix}` names several commits")),
+        (Some(_), Some(_)) => Err(format!(
+            "short object ID {prefix} is ambiguous: several commits start so"
+        )),
         (None, _) => Err(format!("the repository has no revision `{prefix}`")),
     }
 }

@@ -42,6 +42,19 @@ pub enum ResolveError {
     /// A dependency cycle, a package that cannot be told apart from another
     /// in a lock file, a checksum that changed: the graph is not usable.
     Graph(String),
+    /// A git repository could not be fetched, or does not have what a
+    /// dependency follows in it.
+    Git {
+        /// Who needs it: ``failed to get `b` as a dependency of package
+        /// `a v0.1.0 (/a)` `` and the name of the dependency, when someone
+        /// does.
+        context: Option<(String, String)>,
+        /// The repository as cargo names it there: the URL, `?tag=v1` for
+        /// what is followed, `#rev` for what `--precise` asked for.
+        url: String,
+        /// What went wrong.
+        message: String,
+    },
     /// The registry could not answer (the network, the server, a checksum).
     Registry(registry::Error),
     /// Offline, and these are not in the cache: index entries or crate
@@ -106,6 +119,20 @@ impl fmt::Display for ResolveError {
             ResolveError::Conflict(message)
             | ResolveError::Graph(message)
             | ResolveError::Features(message) => f.write_str(message),
+            ResolveError::Git {
+                context,
+                url,
+                message,
+            } => {
+                if let Some((context, name)) = context {
+                    write!(
+                        f,
+                        "{context}\n\nCaused by:\n  failed to load source for dependency \
+                         `{name}`\n\nCaused by:\n  "
+                    )?;
+                }
+                write!(f, "unable to update {url}\n\nCaused by:\n  {message}")
+            }
             ResolveError::Registry(error) => write!(f, "{error}"),
             ResolveError::Offline(missing) => {
                 write!(

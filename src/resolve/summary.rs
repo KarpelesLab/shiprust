@@ -58,7 +58,11 @@ impl fmt::Display for Location {
             Location::Remote(id) if id.is_registry() => {
                 write!(f, "registry `{}`", id.url.trim_end_matches('/'))
             }
-            Location::Remote(id) => write!(f, "{}", id.url),
+            Location::Remote(id) => {
+                let text = id.without_precise().to_string();
+                let shown = text.strip_prefix("git+").unwrap_or(&text);
+                write!(f, "Git repository {shown}")
+            }
         }
     }
 }

@@ -439,6 +439,17 @@ impl<'s, 'a> Pool<'s, 'a> {
                         error,
                     });
                 }
+                Err(ResolveError::Git {
+                    context: None,
+                    url,
+                    message,
+                }) => {
+                    return Err(ResolveError::Git {
+                        context: Some((context, name)),
+                        url,
+                        message,
+                    });
+                }
                 Err(error) => return Err(error),
             };
             let lid = self.lid(&location, &name);

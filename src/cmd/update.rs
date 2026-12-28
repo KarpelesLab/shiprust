@@ -6,8 +6,8 @@
 //!   on stays where it is unless the new version cannot do with it
 //!   (`--recursive` lets all of it move).
 //! - `--precise <version>` sets the one registry package named to that
-//!   version; for a git dependency, `--precise <commit>` (a full hash)
-//!   sets the commit of its repository.
+//!   version; for a git dependency, `--precise <rev>` sets the commit of
+//!   its repository: a commit id, whole or its start, a tag or a branch.
 //! - `--workspace`: only brings the entries of the workspace's own
 //!   packages up to date.
 //! - `--dry-run` writes nothing; `--locked` fails if the lock file would
@@ -21,8 +21,7 @@
 //!
 //! # What differs from cargo
 //!
-//! - `--precise` takes one package at a time, and for git a full commit
-//!   hash.
+//! - `--precise` takes one package at a time.
 //! - `--breaking` (unstable in cargo) is not supported.
 //! - `--workspace` asks the registry for the newest versions, to count
 //!   what is behind; cargo counts from its copy of the index.
