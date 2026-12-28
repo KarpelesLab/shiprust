@@ -159,8 +159,10 @@
 //!   `--force-warn=unused_crate_dependencies` to every compiler, which
 //!   then names the `--extern` crates it did not use
 //!   (`{"$message_type":"unused_extern",...}`). Cargo gathers the answers
-//!   of all the targets of a package and, on the stable channel, shows
-//!   nothing; neither flag is passed here and nothing is reported.
+//!   of all the targets of a package and warns about a dependency none of
+//!   them used (``warning: unused dependency `dep` ``, its lint
+//!   `cargo::unused_dependencies`, on by default); neither flag is passed
+//!   here and nothing is reported.
 //! - `lto = true` is passed as `-C lto=fat`, which is the same thing.
 //! - `CARGO_TRIM_PATHS_*` (an unstable feature's) are not set for build
 //!   scripts.

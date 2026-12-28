@@ -226,6 +226,8 @@ Besides what the top of this page lists, in small things:
   edit faithfully: an inline table with dotted keys, adding to an inline
   table that ends with a comma, removing an entry that shares its line.
 - `ship update --precise` takes one package at a time.
+- cargo 1.101 warns about a dependency that no target of a package uses
+  (`cargo::unused_dependencies`); `ship` does not look for them.
 - `ship config get` shows what `ship` uses: an array that several
   configuration files set is the nearest file's (cargo joins them), and
   the paths of the `[source]` and `[patch]` tables are absolute.
