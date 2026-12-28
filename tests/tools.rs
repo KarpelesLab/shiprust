@@ -161,6 +161,89 @@ fn installs_and_uninstalls_a_package() {
     );
 }
 
+/// `ship new` and `ship init` make cargo's files, and tell the workspace.
+#[test]
+fn makes_new_packages() {
+    use common::{fails, ok};
+    use std::fs;
+
+    let sandbox = Sandbox::new("new");
+    sandbox.write(
+        "ws/Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\n\n[workspace.package]\nlicense = \"MIT\"\n",
+    );
+    let read = |path: &str| fs::read_to_string(sandbox.path(path)).unwrap();
+
+    // A program, in a repository of its own, added to the workspace.
+    let said = ok(&mut ship(&sandbox, "ws", &["new", "app", "--vcs", "git"]));
+    assert!(
+        said.stderr.starts_with("    Creating binary (application) `app` package\n      Adding `app` as member of workspace at `")
+            && said.stderr.ends_with("note: see more `Cargo.toml` keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html\n"),
+        "{}",
+        said.stderr
+    );
+    assert_eq!(
+        read("ws/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\nlicense.workspace = true\n\n[dependencies]\n"
+    );
+    assert_eq!(
+        read("ws/app/src/main.rs"),
+        "fn main() {\n    println!(\"Hello, world!\");\n}\n"
+    );
+    assert_eq!(read("ws/app/.gitignore"), "/target\n");
+    assert_eq!(read("ws/app/.git/HEAD"), "ref: refs/heads/main\n");
+    assert!(read("ws/Cargo.toml").contains("members = [\"crates/*\", \"app\"]\n"));
+
+    // A library the workspace has already, with no repository.
+    let new_lib = [
+        "new",
+        "crates/util",
+        "--lib",
+        "--vcs",
+        "none",
+        "--edition",
+        "2021",
+    ];
+    let said = ok(&mut ship(&sandbox, "ws", &new_lib));
+    assert!(
+        said.stderr
+            .starts_with("    Creating library `util` package\nnote: "),
+        "{}",
+        said.stderr
+    );
+    assert!(read("ws/crates/util/Cargo.toml").contains("edition = \"2021\"\n"));
+    assert!(
+        read("ws/crates/util/src/lib.rs")
+            .starts_with("pub fn add(left: u64, right: u64) -> u64 {\n")
+    );
+    assert!(!sandbox.path("ws/crates/util/.gitignore").exists());
+    assert!(read("ws/Cargo.toml").contains("members = [\"crates/*\", \"app\"]\n"));
+    fails(
+        &mut ship(&sandbox, "ws", &new_lib),
+        101,
+        "already exists\n\nUse `ship init` to initialize the directory",
+    );
+    fails(
+        &mut ship(&sandbox, "", &["new", "fn", "--vcs", "none"]),
+        101,
+        "error: invalid package name `fn`: it is a Rust keyword",
+    );
+
+    // `init` keeps the sources that are there.
+    sandbox.write("old/main.rs", "fn main() {}\n");
+    ok(&mut ship(&sandbox, "old", &["init", "--vcs", "none"]));
+    assert_eq!(
+        read("old/Cargo.toml"),
+        "[package]\nname = \"old\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n\n[[bin]]\nname = \"old\"\npath = \"main.rs\"\n"
+    );
+    assert!(!sandbox.path("old/src").exists());
+    fails(
+        &mut ship(&sandbox, "old", &["init"]),
+        101,
+        "error: `ship init` cannot be run on existing Cargo packages",
+    );
+}
+
 /// `ship run` goes through the runner of the target: one of a file is
 /// from the directory of that file's `.cargo`, wherever `ship` is started.
 #[cfg(unix)]

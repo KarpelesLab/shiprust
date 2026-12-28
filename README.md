@@ -100,6 +100,10 @@ itself.
   installed is recorded in cargo's `.crates.toml` and `.crates2.json`, so
   cargo and `ship` see each other's installs. A package that is not from a
   directory is built from a copy in a temporary directory.
+- `ship new` and `ship init`: `--bin`, `--lib`, `--name`, `--edition`,
+  `--vcs git|none`; cargo's files, its checks of the name, and the new
+  member added to the workspace above. The git repository is made without
+  `git`, on the branch `main`.
 - `ship --version`, `ship --list`, `ship help`, `ship --explain`, `ship gc`.
 
 `ship` builds and tests itself this way.
@@ -126,6 +130,7 @@ itself.
   targets, `metabuild`, path bases.
 - `ship install --registry` and `--index`, and installing a package of
   the current workspace by its name alone (use `--path`).
+- `ship new --vcs hg|pijul|fossil` and `--registry`.
 - The `[alias]` table.
 
 ## Configuration
