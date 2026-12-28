@@ -42,7 +42,7 @@
 //!
 //! # Automatic cleanup
 //!
-//! Any `ship` command starts a `ship gc --all` in the background when the
+//! A `ship` command that builds starts a `ship gc --all` in the background when the
 //! last one is older than `gc-interval` (the modification time of
 //! `.ship-gc-stamp` in the target root); when none is due this costs one
 //! `stat`. The helper is detached from the terminal (it outlives the build

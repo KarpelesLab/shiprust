@@ -1,163 +1,93 @@
-//! Runs the `ship` binary against fake toolchains: shell scripts standing in
-//! for cargo that report who they are and what they were given.
+//! Toolchain selection through the `ship` binary: `+toolchain`, a
+//! toolchain file and `[ship] rustc`, against a rustup home made here whose
+//! toolchains run the real compiler.
+
 #![cfg(unix)]
 
+mod common;
+
+use common::{Sandbox, fails, ok, rustc};
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
-const HOST: &str = env!("SHIP_HOST");
-
-/// A scratch directory with a fake rustup home, removed when dropped.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!(
-            "shiprust-toolchain-it-{}-{tag}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("proj")).unwrap();
-        Scratch(dir.canonicalize().unwrap())
-    }
-
-    /// A fake cargo printing `label`, `RUSTUP_TOOLCHAIN`, the first `PATH`
-    /// entry and its arguments.
-    fn cargo(&self, rel: &str, label: &str) {
-        let file = self.0.join(rel);
-        fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let script = format!(
-            "#!/bin/sh\necho \"cargo={label} toolchain=${{RUSTUP_TOOLCHAIN:-none}} path0=${{PATH%%:*}} args=$*\"\n"
-        );
-        fs::write(&file, script).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    fn toolchain(&self, name: &str) {
-        self.cargo(&format!("rustup/toolchains/{name}/bin/cargo"), name);
-    }
-
-    /// Runs `ship` in `proj/` with `bin/` (then the system directories, for
-    /// `sh`) on `PATH`; returns its exit status and output.
-    fn ship(&self, ship: &Path, args: &[&str]) -> (bool, String) {
-        let out = Command::new(ship)
-            .args(args)
-            .current_dir(self.0.join("proj"))
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", self.0.join("bin").display()),
-            )
-            .env("HOME", &self.0)
-            .env("RUSTUP_HOME", self.0.join("rustup"))
-            .env("CARGO_HOME", self.0.join("cargo"))
-            .env_remove("RUSTUP_TOOLCHAIN")
-            .env("SHIP_GC", "false")
-            .env("SHIP_TARGET_DIR", "false")
-            .env("SHIP_AUTO_INSTALL", "false")
-            .env_remove("SHIP_CARGO")
-            .output()
-            .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (out.status.success(), text)
-    }
+/// A toolchain `name` in the sandbox's rustup home: its `rustc` hands over
+/// to the real one.
+fn toolchain(sandbox: &Sandbox, name: &str) {
+    let rel = format!("rustup/toolchains/{name}/bin/rustc");
+    sandbox.write(
+        &rel,
+        &format!("#!/bin/sh\nexec '{}' \"$@\"\n", rustc().display()),
+    );
+    fs::set_permissions(sandbox.path(&rel), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+/// `ship` with the sandbox's rustup home and nothing else choosing a
+/// compiler.
+fn ship(sandbox: &Sandbox, cwd: &str, args: &[&str]) -> Command {
+    let mut cmd = sandbox.ship(cwd, args);
+    cmd.env_remove("SHIP_RUSTC")
+        .env("RUSTUP_HOME", sandbox.path("rustup"));
+    cmd
 }
 
 #[test]
-fn plus_toolchain_runs_that_toolchain() {
-    let s = Scratch::new("plus");
-    let ship = Path::new(env!("CARGO_BIN_EXE_ship"));
-    s.cargo("bin/cargo", "default");
-    let stable = format!("stable-{HOST}");
-    let old = format!("1.95.0-{HOST}");
-    let new = format!("1.95.2-{HOST}");
-    for name in [&stable, &old, &new] {
-        s.toolchain(name);
-    }
-
-    let (ok, out) = s.ship(ship, &["build", "--release"]);
-    assert!(ok, "{out}");
-    assert!(out.contains("cargo=default toolchain=none"), "{out}");
-    assert!(out.contains("build --release"), "{out}");
-
-    let (ok, out) = s.ship(ship, &["+1.95", "check"]);
-    assert!(ok, "{out}");
-    assert!(
-        out.contains(&format!("cargo={new} toolchain={new}")),
-        "{out}"
-    );
-    // No rustc proxy on PATH: the toolchain's bin directory comes first.
-    let bin = s.0.join(format!("rustup/toolchains/{new}/bin"));
-    assert!(out.contains(&format!("path0={} ", bin.display())), "{out}");
-    assert!(out.contains("check"), "{out}");
-    assert!(!out.contains("+1.95"), "{out}");
-
-    let (ok, out) = s.ship(ship, &["+stable", "check"]);
-    assert!(ok, "{out}");
-    assert!(
-        out.contains(&format!("cargo={stable} toolchain={stable}")),
-        "{out}"
+fn selects_the_toolchain_asked_for() {
+    let sandbox = Sandbox::new("toolchain");
+    toolchain(&sandbox, "mine");
+    toolchain(&sandbox, "other");
+    sandbox.package("p", "p", "");
+    sandbox.write(
+        "p/src/main.rs",
+        "fn main() {\n    println!(\"built\");\n}\n",
     );
 
-    let (ok, out) = s.ship(ship, &["+nightly", "check"]);
-    assert!(!ok, "{out}");
+    // `+name`, and it builds with it.
+    let said = ok(&mut ship(&sandbox, "p", &["+mine", "-vV"]));
     assert!(
-        out.contains("toolchain 'nightly' is not installed"),
-        "{out}"
+        said.stdout.contains("toolchain: mine (+mine)"),
+        "{}",
+        said.stdout
     );
-    assert!(out.contains(&stable), "{out}");
-
-    // A toolchain file is honored, since the default cargo is no rustup proxy.
-    fs::write(
-        s.0.join("proj/rust-toolchain.toml"),
-        "[toolchain]\nchannel = \"1.95.0\"\n",
-    )
-    .unwrap();
-    let (ok, out) = s.ship(ship, &["check"]);
-    assert!(ok, "{out}");
+    let said = ok(&mut ship(&sandbox, "p", &["+mine", "run", "-v"]));
+    assert_eq!(said.stdout.trim(), "built");
+    let compiler = sandbox.path("rustup/toolchains/mine/bin/rustc");
     assert!(
-        out.contains(&format!("cargo={old} toolchain={old}")),
-        "{out}"
+        said.stderr.contains(compiler.to_str().unwrap()),
+        "{}",
+        said.stderr
     );
-}
 
-#[test]
-fn ship_named_cargo_does_not_run_itself() {
-    let s = Scratch::new("alias");
-    s.cargo("real/cargo", "real");
-    fs::create_dir_all(s.0.join("bin")).unwrap();
-    symlink(env!("CARGO_BIN_EXE_ship"), s.0.join("bin/cargo")).unwrap();
-    symlink(s.0.join("real/cargo"), s.0.join("bin/cargo-real")).unwrap();
-    // `bin/cargo` is ship; the real cargo is later on PATH.
-    let out = Command::new(s.0.join("bin/cargo"))
-        .arg("check")
-        .current_dir(s.0.join("proj"))
-        .env(
-            "PATH",
-            format!("{0}/bin:{0}/real:/usr/bin:/bin", s.0.display()),
-        )
-        .env("HOME", &s.0)
-        .env("RUSTUP_HOME", s.0.join("rustup"))
-        .env("CARGO_HOME", s.0.join("cargo"))
-        .env_remove("RUSTUP_TOOLCHAIN")
-        .env("SHIP_GC", "false")
-        .env("SHIP_TARGET_DIR", "false")
-        .env("SHIP_AUTO_INSTALL", "false")
-        .env_remove("SHIP_CARGO")
-        .output()
-        .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{text}");
-    assert!(text.contains("cargo=real"), "{text}");
+    // A toolchain file, found from a directory below it.
+    sandbox.write(
+        "p/rust-toolchain.toml",
+        "[toolchain]\nchannel = \"other\"\n",
+    );
+    let said = ok(&mut ship(&sandbox, "p/src", &["-vV"]));
+    assert!(
+        said.stdout.contains("toolchain: other (from "),
+        "{}",
+        said.stdout
+    );
+    // `+name` wins over it, and `RUSTUP_TOOLCHAIN` too.
+    let said = ok(&mut ship(&sandbox, "p", &["+mine", "-vV"]));
+    assert!(said.stdout.contains("toolchain: mine"), "{}", said.stdout);
+    let said = ok(ship(&sandbox, "p", &["-vV"]).env("RUSTUP_TOOLCHAIN", "mine"));
+    assert!(
+        said.stdout.contains("toolchain: mine (RUSTUP_TOOLCHAIN)"),
+        "{}",
+        said.stdout
+    );
+    // `[ship] rustc` wins over the file.
+    let said = ok(ship(&sandbox, "p", &["-vV"]).env("SHIP_RUSTC", rustc()));
+    assert!(said.stdout.contains("([ship] rustc)"), "{}", said.stdout);
+
+    // A toolchain that is not there is not replaced by another one, and
+    // (with the download turned off) the build fails saying what there is.
+    let said = fails(
+        &mut ship(&sandbox, "p", &["+missing", "build"]),
+        101,
+        "toolchain 'missing'",
+    );
+    assert!(said.stderr.contains("mine, other"), "{}", said.stderr);
 }
