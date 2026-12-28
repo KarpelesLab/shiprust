@@ -37,7 +37,7 @@ fn local_packages_are_reported_when_the_lock_changes() {
         format!(
             "     Locking 1 package to highest compatible version\n      \
              Adding two v0.1.0 ({})\n",
-            sandbox.path("two").display()
+            shown(&sandbox.path("two"))
         )
     );
     let said = ok(&mut sandbox.ship("app", &["tree"]));
@@ -134,7 +134,7 @@ fn aliases_use_the_configuration_of_the_command() {
          tree = \"nonsense\"\n",
     );
     sandbox.write("elsewhere/x", "");
-    let manifest = sandbox.path("app").join("Cargo.toml").display().to_string();
+    let manifest = shown(&sandbox.path("app").join("Cargo.toml"));
     let found = |args: &[&str], cwd: &str| {
         let said = ok(&mut sandbox.ship(cwd, args));
         assert_eq!(said.stdout.trim_end(), manifest, "{args:?}");
@@ -192,20 +192,41 @@ fn metadata_keeps_the_order_of_the_manifest() {
     ] {
         assert!(said.stdout.contains(expected), "{}", said.stdout);
     }
-    let json = |path: std::path::PathBuf| path.display().to_string().replace('\\', "\\\\");
+    // The value of `build_directory`, as JSON writes it.
+    let built_in = |stdout: &str| {
+        let key = "\"build_directory\":\"";
+        let from = stdout.find(key).expect("no build_directory") + key.len();
+        let value = &stdout[from..];
+        value[..value.find('"').unwrap()].replace("\\\\", "\\")
+    };
     sandbox.write("ws/.cargo/config.toml", "[build]\nbuild-dir = \"bd\"\n");
     let said = ok(&mut sandbox.ship("ws/app", &args));
-    let expected = format!(
-        "\"build_directory\":\"{}\"",
-        json(sandbox.path("ws").join("bd"))
+    let expected = shown(&sandbox.path("ws").join("bd"));
+    assert!(
+        built_in(&said.stdout).ends_with(&expected),
+        "{}",
+        said.stdout
     );
-    assert!(said.stdout.contains(&expected), "{}", said.stdout);
     let said = ok(sandbox
         .ship("ws/app", &args)
         .env("CARGO_BUILD_BUILD_DIR", "{workspace-root}/out"));
-    let out = format!("{}/out", sandbox.path("ws").display());
-    let expected = format!("\"build_directory\":\"{}\"", json(out.into()));
-    assert!(said.stdout.contains(&expected), "{}", said.stdout);
+    let expected = format!("{}/out", shown(&sandbox.path("ws")));
+    assert!(
+        built_in(&said.stdout).ends_with(&expected),
+        "{}",
+        said.stdout
+    );
+}
+
+/// A path as `ship` prints it: the sandbox is a canonical path, which on
+/// Windows carries the verbatim prefix (`\\?\`) that `ship`, like cargo,
+/// leaves out of what it shows.
+fn shown(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
 }
 
 /// The branch of a new repository is the `init.defaultBranch` of the
