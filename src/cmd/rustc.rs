@@ -33,15 +33,17 @@ use std::process::ExitCode;
 /// The commands are about one package.
 fn one_package(prepared: &Prepared) -> Result<(), Failure> {
     let members = &prepared.packages.members;
-    if members.len() == 1 {
-        return Ok(());
-    }
-    if prepared.packages.scope == Scope::Default && prepared.ws.is_virtual() {
+    // At the root of a virtual workspace nothing says which, even when
+    // the default members are one package: cargo refuses there too.
+    if prepared.packages.scope == Scope::Default && prepared.ws.current.is_none() {
         return Err(Failure::new(format!(
             "manifest path `{}` is a virtual manifest, but this command requires running \
              against an actual package in this workspace",
             prepared.ws.root_manifest.display()
         )));
+    }
+    if members.len() == 1 {
+        return Ok(());
     }
     Err(Failure::new(
         "this command is about one package: name it with `-p`",

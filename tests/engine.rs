@@ -225,6 +225,24 @@ fn rustc_rustdoc_and_timings() {
     );
     let said = ok(&mut sandbox.ship("p", &["rustdoc", "--target-dir", "t", "--lib"]));
     assert!(said.stderr.contains("Generated"), "{}", said.stderr);
+
+    // At the root of a virtual workspace the commands want `-p`, even
+    // when the default members are one package: as cargo.
+    sandbox.write(
+        "v/Cargo.toml",
+        "[workspace]\nmembers = [\"one\"]\ndefault-members = [\"one\"]\nresolver = \"2\"\n",
+    );
+    sandbox.package("v/one", "one", "");
+    sandbox.write("v/one/src/lib.rs", "");
+    for command in ["rustc", "rustdoc"] {
+        fails(
+            &mut sandbox.ship("v", &[command]),
+            101,
+            "is a virtual manifest, but this command requires running against an actual package",
+        );
+    }
+    ok(&mut sandbox.ship("v/one", &["rustc", "--target-dir", "t"]));
+    ok(&mut sandbox.ship("v", &["rustc", "--target-dir", "t", "-p", "one"]));
 }
 
 /// Checks that `page` is well-formed: every tag is closed by its own
