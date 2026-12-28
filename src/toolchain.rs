@@ -28,12 +28,15 @@
 //!      `1.95.0-<host>`). A full version such as `+1.95.0` only matches
 //!      itself.
 //!
-//! If the toolchain is not installed, `ship` hands over to rustup, which can
-//! install it: to a rustup `cargo` proxy (`cargo +<spec> ...`, the one on
-//! `PATH` or in `$CARGO_HOME/bin`) if there is one, otherwise to
-//! `rustup run --install <spec> cargo ...` if there is a `rustup` on `PATH`
-//! or in `$CARGO_HOME/bin`. Without rustup, `ship` fails and lists the
-//! installed toolchains.
+//! If the toolchain is not installed, `ship` downloads and installs it
+//! itself from the Rust distribution server, into `$RUSTUP_HOME/toolchains`
+//! under the name rustup would give it (see the `install` module, and
+//! `[ship] auto-install`). When that is turned off, or the name is not one
+//! the server knows (a custom toolchain), `ship` hands over to rustup if it
+//! is there: to a rustup `cargo` proxy (`cargo +<spec> ...`, the one on
+//! `PATH` or in `$CARGO_HOME/bin`), otherwise to
+//! `rustup run --install <spec> cargo ...`. Without rustup, `ship` fails and
+//! lists the installed toolchains.
 //!
 //! # Without `+<spec>`
 //!
@@ -53,7 +56,8 @@
 //!      then a `rust-toolchain` file (a toolchain name alone, or TOML), then
 //!      a `rust-toolchain.toml` file (`[toolchain]` with `channel = "..."`
 //!      or `path = "..."`). The `components`, `targets` and `profile` keys
-//!      are ignored: `ship` does not install anything.
+//!      are ignored, and nothing is installed for a toolchain requested
+//!      this way: only `+<spec>` installs.
 //!
 //!    The toolchain found is run as with `+<spec>`. If it is not installed
 //!    or the file cannot be read, `ship` warns and runs the default cargo,
@@ -96,11 +100,39 @@ use std::process::Command;
 /// The command for the real cargo, for the toolchain this invocation asks for.
 pub fn command(ctx: &Ctx) -> Result<Command, String> {
     let env = Env::from_process(ctx);
+    if let Some(spec) = ctx.toolchain.as_deref() {
+        install_missing(ctx, &env, spec)?;
+    }
     let (plan, warning) = plan(&env, ctx.toolchain.as_deref())?;
     if let Some(warning) = warning {
         eprintln!("ship: warning: {warning}");
     }
     Ok(plan.into_command(&env))
+}
+
+/// Downloads and installs the toolchain `ship +spec` asks for when it is not
+/// installed, so that planning then finds it. Does nothing when it is already
+/// there, when `[ship] auto-install` is off, or when `spec` is not something
+/// the distribution server has (a custom toolchain name): planning then falls
+/// back to rustup, or reports the toolchain as missing.
+fn install_missing(ctx: &Ctx, env: &Env, spec: &str) -> Result<(), String> {
+    let installed = env.installed();
+    if env
+        .locate(&Request::Name(spec.to_string()), &installed)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let (Some(home), Some(host)) = (&env.rustup_home, env.hosts.first()) else {
+        return Ok(());
+    };
+    if parse_name(spec).is_none() {
+        return Ok(());
+    }
+    if ctx.cfg.ship_bool("auto-install") == Some(false) {
+        return Ok(());
+    }
+    crate::install::install(&ctx.cfg, spec, host, home).map(drop)
 }
 
 /// What the choice of cargo depends on, besides the `+toolchain` argument.

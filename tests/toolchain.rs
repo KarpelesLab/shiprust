@@ -55,6 +55,7 @@ impl Scratch {
             .env_remove("RUSTUP_TOOLCHAIN")
             .env("SHIP_GC", "false")
             .env("SHIP_TARGET_DIR", "false")
+            .env("SHIP_AUTO_INSTALL", "false")
             .env_remove("SHIP_CARGO")
             .output()
             .unwrap();
@@ -152,6 +153,7 @@ fn ship_named_cargo_does_not_run_itself() {
         .env_remove("RUSTUP_TOOLCHAIN")
         .env("SHIP_GC", "false")
         .env("SHIP_TARGET_DIR", "false")
+        .env("SHIP_AUTO_INSTALL", "false")
         .env_remove("SHIP_CARGO")
         .output()
         .unwrap();

@@ -247,7 +247,9 @@ fn limit_jobs(ctx: &Ctx, cmd: &mut Command) {
     };
     if let Some(jobs) = job_limit(available, per_job, cpus.get()) {
         cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
-        if !quiet(ctx) {
+        // Worth a line only when it costs real parallelism: on a machine
+        // with many cores, losing a few of them to memory is the normal case.
+        if !quiet(ctx) && jobs * 2 <= cpus.get() {
             eprintln!(
                 "ship: {:.1} GiB of memory available, limiting build to {jobs} job{}",
                 available as f64 / (1u64 << 30) as f64,

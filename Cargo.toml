@@ -23,5 +23,6 @@ rsurl = { version = "0.1.24", default-features = false, features = ["purecrypto-
 toctou = "0.1.0"
 toml = "1.2.3"
 
-[target."cfg(unix)".dependencies]
+# Only for the calls oscall does not cover outside Linux (marked `LIBC:`).
+[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 libc = "0.2.192"

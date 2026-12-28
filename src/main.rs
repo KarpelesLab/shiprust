@@ -5,13 +5,11 @@
 //! cargo then inherits from) before `ship` replaces itself with cargo:
 //!
 //! - [`toolchain`]: picks the cargo to run, including `ship +toolchain ...`.
+//! - [`install`]: downloads a toolchain that `+toolchain` asks for and is missing.
 //! - [`target`]: a per-project target directory outside the source tree.
 //! - [`mem`]: sizes the build to the available memory and keeps it out of swap.
 //! - [`gc`]: removes old build artifacts (`ship gc`, and automatically).
 //! - [`prio`]: lowers the CPU and I/O priority of the build.
-
-// The feature modules are being filled in; drop this once they all are.
-#![allow(dead_code)]
 
 mod config;
 mod gc;

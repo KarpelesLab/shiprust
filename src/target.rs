@@ -157,14 +157,28 @@ pub fn root(cfg: &Config) -> PathBuf {
     std::path::absolute(&root).unwrap_or(root)
 }
 
+/// The real user id of this process.
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        oscall::process::linux::user_id()
+    }
+    // LIBC: oscall has no getuid outside Linux.
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: getuid has no preconditions and cannot fail.
+        unsafe { libc::getuid() }
+    }
+}
+
 /// The root used when `root` cannot be trusted: `<root>-<uid>`. There is none
 /// on platforms without the ownership check.
 pub fn fallback_root(root: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         let mut name = root.file_name()?.to_os_string();
-        // SAFETY: getuid has no preconditions and cannot fail.
-        name.push(format!("-{}", unsafe { libc::getuid() }));
+        name.push(format!("-{}", current_uid()));
         Some(root.with_file_name(name))
     }
     #[cfg(not(unix))]
@@ -200,8 +214,7 @@ pub fn check_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // SAFETY: getuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::getuid() };
+        let uid = current_uid();
         if meta.uid() != uid {
             return Err(format!("it belongs to uid {}, not {uid}", meta.uid()));
         }
@@ -757,7 +770,7 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         fn uid() -> u32 {
-            unsafe { libc::getuid() }
+            current_uid()
         }
 
         #[test]
