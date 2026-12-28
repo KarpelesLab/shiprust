@@ -1,6 +1,7 @@
 //! `ship clean`: removes what builds left in the target directory.
 //!
-//! - No option: the whole target directory of the project.
+//! - No option: the whole target directory of the project, and the build
+//!   directory when `build.build-dir` names another.
 //! - `--release`, `--profile`: the directory of that profile.
 //! - `--doc`: the `doc` directory.
 //! - `-p <spec>` (or `--workspace`): what was built of those packages, in
@@ -268,6 +269,101 @@ fn profile_dirs(held: &Held, rel: &[u8], profile: Option<&str>) -> Vec<Vec<u8>> 
         .collect()
 }
 
+/// Cleans one directory, the target directory or the build directory,
+/// of what `args` name. `profiles` are the profile directories found so
+/// far, to which this directory's are added: the files of a package are
+/// looked for in all of them.
+fn clean_held(
+    session: &mut Session,
+    held: Held,
+    args: &CleanArgs,
+    ws: &Workspace,
+    profile_dir: Option<&str>,
+    profiles: &mut Vec<Vec<u8>>,
+) -> Result<Removed, Failure> {
+    let dry_run = args.dry_run;
+    let verbose = session.shell.verbosity() >= Verbosity::Verbose;
+    let mut total = Removed::default();
+    // No build may be running in what goes.
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .open(held.path().join(LOCK_FILE))
+        .ok();
+    if let Some(file) = &lock
+        && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    {
+        session
+            .shell
+            .status("Blocking", "waiting for file lock on build directory");
+        file.lock()
+            .map_err(|e| Failure::new(format!("cannot lock the build directory: {e}")))?;
+    }
+
+    let by_package = args.workspace || !args.packages.is_empty();
+    let rels: Option<Vec<Vec<u8>>> = if args.doc {
+        // Where `ship doc` writes: `doc`, and `<triple>/doc` for the
+        // targets named.
+        let mut rels = vec![b"doc".to_vec()];
+        for triple in &args.targets {
+            rels.push(join(target_name(triple).as_bytes(), b"doc"));
+        }
+        Some(rels)
+    } else if by_package {
+        let targets = targets(ws, args, session)?;
+        // The host's directories.
+        let mut places: Vec<Vec<u8>> = vec![Vec::new()];
+        places.extend(
+            args.targets
+                .iter()
+                .map(|triple| target_name(triple).as_bytes().to_vec()),
+        );
+        let mut rels = Vec::new();
+        for place in places {
+            for base in profile_dirs(&held, &place, profile_dir) {
+                if !profiles.contains(&base) {
+                    profiles.push(base);
+                }
+            }
+        }
+        for base in profiles.iter() {
+            rels.extend(in_profile_dir(&held, base, &targets));
+        }
+        Some(rels)
+    } else {
+        profile_dir.map(|dir| vec![dir.as_bytes().to_vec()])
+    };
+
+    // With `-v`, what goes: each file of a dry run (as cargo lists
+    // them), else what is removed as a whole.
+    let mut seen = |path: &Path| {
+        if verbose && dry_run {
+            println!("{}", path.display());
+        }
+    };
+    let shell = &mut session.shell;
+    match rels {
+        Some(rels) => {
+            for rel in rels {
+                if verbose && !dry_run {
+                    let path = held.path().join(String::from_utf8_lossy(&rel).as_ref());
+                    shell.status("Removing", path.display());
+                }
+                let removed = held.remove(&rel, dry_run, &mut seen);
+                total.files += removed.files;
+                total.bytes += removed.bytes;
+                total.errors += removed.errors;
+            }
+        }
+        None => {
+            if verbose && !dry_run {
+                shell.status("Removing", held.path().display());
+            }
+            total = held.remove_all(LOCK_FILE, lock, dry_run, &mut seen);
+        }
+    }
+    Ok(total)
+}
+
 /// `ship clean`.
 pub fn clean(session: &mut Session, args: &CleanArgs) -> Outcome {
     if args.doc && !args.packages.is_empty() {
@@ -291,87 +387,34 @@ pub fn clean(session: &mut Session, args: &CleanArgs) -> Outcome {
         }
         None => Held::of_project(cfg, &ws.root_dir)?,
     };
+    // The build directory first, when `build.build-dir` names another
+    // than the target directory: cargo cleans both.
+    let build = match compile::configured_build_dir(cfg, &ws.root_dir)? {
+        Some(dir) if held.as_ref().is_none_or(|held| held.path() != dir) => Held::open(&dir)?,
+        _ => None,
+    };
     let dry_run = args.dry_run;
-    let verbose = session.shell.verbosity() >= Verbosity::Verbose;
     let mut total = Removed::default();
-
-    if let Some(held) = held {
-        // No build may be running in what goes.
-        let lock = std::fs::OpenOptions::new()
-            .write(true)
-            .open(held.path().join(LOCK_FILE))
-            .ok();
-        if let Some(file) = &lock
-            && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
-        {
-            session
-                .shell
-                .status("Blocking", "waiting for file lock on build directory");
-            file.lock()
-                .map_err(|e| Failure::new(format!("cannot lock the build directory: {e}")))?;
-        }
-
-        let by_package = args.workspace || !args.packages.is_empty();
-        let rels: Option<Vec<Vec<u8>>> = if args.doc {
-            // Where `ship doc` writes: `doc`, and `<triple>/doc` for the
-            // targets named.
-            let mut rels = vec![b"doc".to_vec()];
-            for triple in &args.targets {
-                rels.push(join(target_name(triple).as_bytes(), b"doc"));
-            }
-            Some(rels)
-        } else if by_package {
-            let targets = targets(&ws, args, session)?;
-            // The host's directories.
-            let mut places: Vec<Vec<u8>> = vec![Vec::new()];
-            places.extend(
-                args.targets
-                    .iter()
-                    .map(|triple| target_name(triple).as_bytes().to_vec()),
-            );
-            let mut rels = Vec::new();
-            for place in places {
-                for base in profile_dirs(&held, &place, profile_dir.as_deref()) {
-                    rels.extend(in_profile_dir(&held, &base, &targets));
-                }
-            }
-            Some(rels)
-        } else {
-            profile_dir.map(|dir| vec![dir.into_bytes()])
-        };
-
-        // With `-v`, what goes: each file of a dry run (as cargo lists
-        // them), else what is removed as a whole.
-        let mut seen = |path: &Path| {
-            if verbose && dry_run {
-                println!("{}", path.display());
-            }
-        };
-        let shell = &mut session.shell;
-        match rels {
-            Some(rels) => {
-                for rel in rels {
-                    if verbose && !dry_run {
-                        let path = held.path().join(String::from_utf8_lossy(&rel).as_ref());
-                        shell.status("Removing", path.display());
-                    }
-                    let removed = held.remove(&rel, dry_run, &mut seen);
-                    total.files += removed.files;
-                    total.bytes += removed.bytes;
-                    total.errors += removed.errors;
-                }
-            }
-            None => {
-                if verbose && !dry_run {
-                    shell.status("Removing", held.path().display());
-                }
-                total = held.remove_all(LOCK_FILE, lock, dry_run, &mut seen);
-            }
-        }
-    } else if args.workspace || !args.packages.is_empty() {
+    if build.is_none() && held.is_none() && (args.workspace || !args.packages.is_empty()) {
         // Nothing to clean, but a package that does not exist is still an
         // error.
         targets(&ws, args, session)?;
+    }
+    // The profile directories the build directory has: the target
+    // directory's have no `build` to be known by.
+    let mut profiles: Vec<Vec<u8>> = Vec::new();
+    for held in build.into_iter().chain(held) {
+        let removed = clean_held(
+            session,
+            held,
+            args,
+            &ws,
+            profile_dir.as_deref(),
+            &mut profiles,
+        )?;
+        total.files += removed.files;
+        total.bytes += removed.bytes;
+        total.errors += removed.errors;
     }
 
     let shell = &mut session.shell;

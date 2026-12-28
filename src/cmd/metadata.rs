@@ -25,8 +25,6 @@
 //!
 //! - `{workspace-path-hash}` in `build.build-dir` is refused: the hash is
 //!   cargo's own.
-//! - `build_directory` is only reported: `ship` builds everything in the
-//!   target directory, whatever `build.build-dir` says.
 
 use super::deps::{self, Platform};
 use super::{Failure, Outcome, Session};
@@ -40,7 +38,7 @@ use crate::resolve::{
 use crate::semver::VersionReq;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use toml::de::{DeTable, DeValue};
 
@@ -557,38 +555,6 @@ fn resolve_graph(
     (graph, reached)
 }
 
-/// The directory `build.build-dir` of the configuration names for the
-/// workspace in `root`, as cargo works it out: relative to the directory
-/// that holds the `.cargo` of the file that sets it (to the current
-/// directory for the environment and `--config`), with `{workspace-root}`
-/// and `{cargo-cache-home}` filled in.
-fn build_dir(cfg: &crate::config::Config, root: &Path) -> Result<Option<PathBuf>, Failure> {
-    let Some(text) = cfg
-        .cargo_str("build.build-dir")
-        .filter(|dir| !dir.is_empty())
-    else {
-        return Ok(None);
-    };
-    if text.contains("{workspace-path-hash}") {
-        return Err(Failure::new(
-            "`{workspace-path-hash}` in `build.build-dir` is not supported yet",
-        ));
-    }
-    let home = crate::config::cargo_home().unwrap_or_default();
-    let known = "available template variables are `{workspace-root}`, `{cargo-cache-home}`";
-    let filled = text
-        .replace("{workspace-root}", &root.display().to_string())
-        .replace("{cargo-cache-home}", &home.display().to_string());
-    if let Some(open) = filled.find('{') {
-        let name = filled[open..].split('}').next().unwrap_or_default();
-        return Err(Failure::new(format!(
-            "unexpected variable `{}` in build.build-dir path `{text}`\n\nhelp: {known}",
-            name.trim_start_matches('{')
-        )));
-    }
-    Ok(Some(cfg.base_dir(&["build", "build-dir"]).join(filled)))
-}
-
 /// `ship metadata`.
 pub fn metadata(session: &mut Session, args: &MetadataArgs) -> Outcome {
     match args.format_version.as_deref() {
@@ -702,7 +668,7 @@ pub fn metadata(session: &mut Session, args: &MetadataArgs) -> Outcome {
     };
     let workspace_metadata = std::fs::read_to_string(&ws.root_manifest)
         .map_or(Json::Null, |text| metadata_of(&text, &["workspace"]));
-    let build_dir = match build_dir(cfg, &ws.root_dir)? {
+    let build_dir = match super::compile::configured_build_dir(cfg, &ws.root_dir)? {
         Some(dir) => dir,
         None => target_dir.clone(),
     };

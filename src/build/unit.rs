@@ -186,6 +186,15 @@ pub struct Layout {
     /// `<target-dir>/<triple>/<profile-dir>` with `--target`; the same as
     /// `host` without.
     pub target: PathBuf,
+    /// The build directory (`build.build-dir`): the target directory
+    /// unless the configuration names another.
+    pub build_root: PathBuf,
+    /// `<build-dir>/<profile-dir>`: where the units of the host side are
+    /// built.
+    pub build_host: PathBuf,
+    /// `<build-dir>/<triple>/<profile-dir>` with `--target`; the same as
+    /// `build_host` without.
+    pub build_target: PathBuf,
 }
 
 impl Layout {
@@ -208,9 +217,19 @@ impl Layout {
         }
     }
 
-    /// `CARGO_TARGET_TMPDIR`: a directory integration tests may write to.
+    /// The profile directory of a side in the build directory: its unit
+    /// directories are in `build` there.
+    pub fn build_base(&self, side: Side) -> &PathBuf {
+        match side {
+            Side::Host => &self.build_host,
+            Side::Target => &self.build_target,
+        }
+    }
+
+    /// `CARGO_TARGET_TMPDIR`: a directory integration tests may write to,
+    /// in the build directory as cargo has it.
     pub fn tmp(&self) -> PathBuf {
-        self.root.join("tmp")
+        self.build_root.join("tmp")
     }
 }
 
@@ -809,6 +828,7 @@ impl Plan {
 
         let profile_dir = req.profiles.dir_name(&req.profile);
         let host = req.target_dir.join(profile_dir);
+        let build_host = req.build_dir.join(profile_dir);
         let layout = Layout {
             root: req.target_dir.clone(),
             target: match &req.target {
@@ -816,6 +836,12 @@ impl Plan {
                 None => host.clone(),
             },
             host,
+            build_root: req.build_dir.clone(),
+            build_target: match &req.target {
+                Some(triple) => req.build_dir.join(target_name(triple)).join(profile_dir),
+                None => build_host.clone(),
+            },
+            build_host,
         };
 
         // Units that came out the same are one unit. Dependencies first,
@@ -1130,7 +1156,7 @@ impl Plan {
             let metadata = meta.finish();
             let dir = self
                 .layout
-                .base(self.placement(req, at))
+                .build_base(self.placement(req, at))
                 .join("build")
                 .join(&package.id.name)
                 .join(&hash);

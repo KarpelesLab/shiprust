@@ -726,7 +726,7 @@ impl<'a> Invoker<'a> {
         for &run in &of.to_link {
             scripts.push((run, self.script_output(run, outputs)?));
         }
-        let target_root = &self.plan.layout.root;
+        let target_root = &self.plan.layout.build_root;
         let mut search: Vec<&String> = scripts
             .iter()
             .flat_map(|(_, output)| &output.library_paths)
@@ -819,9 +819,9 @@ impl<'a> Invoker<'a> {
         dirs.sort();
         if self.req.target.is_some()
             && of.side == Side::Target
-            && let Ok(inside) = of.dir.strip_prefix(&self.plan.layout.target)
+            && let Ok(inside) = of.dir.strip_prefix(&self.plan.layout.build_target)
         {
-            dirs.push(self.plan.layout.host.join(inside).join("out"));
+            dirs.push(self.plan.layout.build_host.join(inside).join("out"));
         }
         let mut args = Vec::new();
         for dir in dirs {
@@ -1076,7 +1076,7 @@ impl<'a> Invoker<'a> {
             .library_paths
             .iter()
             .map(|path| search_dir(path).to_path_buf())
-            .filter(|dir| dir.starts_with(&self.plan.layout.root))
+            .filter(|dir| dir.starts_with(&self.plan.layout.build_root))
             .collect()
     }
 

@@ -99,6 +99,7 @@ impl Scratch {
             profiles: self.profiles(),
             target: None,
             target_dir: self.target_dir.clone(),
+            build_dir: self.target_dir.clone(),
             workspace_root: self.root.clone(),
             sched: sched::Options {
                 jobs: 4,

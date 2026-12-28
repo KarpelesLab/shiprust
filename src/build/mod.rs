@@ -74,6 +74,12 @@
 //!   <triple>/doc/<crate>/            their documentation
 //! ```
 //!
+//! With `build.build-dir` ([`Request::build_dir`]) the `build` directories,
+//! `tmp` and `.ship-rustc-info.json` are under that directory instead,
+//! with the same shape, a `CACHEDIR.TAG` and a lock of its own (taken
+//! after the target directory's); the target directory keeps the files
+//! that were asked for and the documentation.
+//!
 //! This is the layout of current cargo (`build/<package>/<hash>`), which
 //! [`crate::gc`] knows: **everything of a unit is in its directory, and
 //! the directory is what can be removed as one**. Removing it, wholly or

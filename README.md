@@ -93,6 +93,11 @@ itself.
 - `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `build.rustflags`,
   `target.<triple>.rustflags`, `target.<triple>.linker`, `build.jobs`,
   `build.target-dir`, `RUSTC_WRAPPER`.
+- `build.build-dir` (`CARGO_BUILD_BUILD_DIR`): the intermediate files (what
+  each unit compiles to, fingerprints, incremental state, build script
+  output) go there and the final ones stay in the target directory, as in
+  cargo. `ship clean` cleans both; `ship gc` and the automatic cleanup
+  only know the target directory.
 - `ship run`: cargo's choice of the binary (`--bin`, `--example`,
   `default-run`), arguments after `--`, through `target.<triple>.runner`
   (or `target.'cfg(..)'.runner`) when there is one.
@@ -188,8 +193,6 @@ itself.
   crates.io (so a vendored git dependency) or by a git repository.
 - `ship tree` with several `--target` or `-e public`; `ship add
   --registry`, `--public` and `--base`.
-- `build.build-dir`: `ship metadata` reports it as `build_directory`, and
-  builds do not use it. Everything is built in the target directory.
 - Git dependencies over SSH or with credentials.
 - `[replace]`.
 - `--unit-graph`, `--artifact-dir`, `--future-incompat-report`,

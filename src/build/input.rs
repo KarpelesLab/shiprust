@@ -327,8 +327,13 @@ pub struct Request {
     /// `None` builds for the host, and then a package needed both at build
     /// time and at run time is built once when its settings are the same.
     pub target: Option<String>,
-    /// The target directory, absolute.
+    /// The target directory, absolute: where what was asked for ends up
+    /// (the binaries and libraries, the documentation).
     pub target_dir: PathBuf,
+    /// The build directory, absolute: where the units are built (their
+    /// outputs, fingerprints, incremental state, build script output).
+    /// The target directory unless `build.build-dir` names another.
+    pub build_dir: PathBuf,
     /// The workspace root, absolute: the directory the compiler runs in for
     /// the local packages below it, which is what diagnostics' paths are
     /// relative to.

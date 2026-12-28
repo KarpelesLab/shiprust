@@ -157,10 +157,10 @@ pub struct Outcome {
 }
 
 /// Asks the compiler who it is and what the platforms of `req` look like,
-/// through the cache kept in the target directory.
+/// through the cache kept in the build directory.
 pub fn query_compiler(req: &Request) -> Result<Compiler> {
     query_compiler_in(
-        &req.target_dir,
+        &req.build_dir,
         &req.toolchain.rustc,
         req.target.as_deref(),
         &req.rustflags,
@@ -943,11 +943,22 @@ pub fn build(req: &Request, reporter: &mut dyn Reporter) -> Result<Outcome> {
     let start = Instant::now();
     let compiler = query_compiler(req)?;
     let plan = Plan::new(req, &compiler)?;
-    let tag = req.target_dir.join("CACHEDIR.TAG");
-    if !tag.exists() {
-        let _ = fs::write(&tag, CACHEDIR_TAG);
+    // The target directory, then the build directory when it is another:
+    // always in this order, so that two builds cannot hold one each.
+    let mut dirs = vec![&req.target_dir];
+    if req.build_dir != req.target_dir {
+        dirs.push(&req.build_dir);
     }
-    let _lock = lock_target_dir(&req.target_dir, reporter)?;
+    let mut locks = Vec::new();
+    for dir in dirs {
+        fs::create_dir_all(dir)
+            .map_err(|e| Error::new(format!("cannot create `{}`: {e}", dir.display())))?;
+        let tag = dir.join("CACHEDIR.TAG");
+        if !tag.exists() {
+            let _ = fs::write(&tag, CACHEDIR_TAG);
+        }
+        locks.push(lock_target_dir(dir, reporter)?);
+    }
     run(req, &plan, &compiler, reporter, start)
 }
 

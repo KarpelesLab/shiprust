@@ -75,6 +75,9 @@ pub struct Prepared {
     compiler: build::Compiler,
     /// The target directory.
     target_dir: PathBuf,
+    /// The build directory: the target directory unless `build.build-dir`
+    /// names another.
+    build_dir: PathBuf,
     /// The profile's name.
     profile: String,
     /// `--target`.
@@ -341,6 +344,39 @@ pub fn configured_target_dir(cfg: &Config, cwd: &Path, flag: Option<&Path>) -> O
         .map(|dir| cwd.join(dir))
 }
 
+/// The directory `build.build-dir` of the configuration names for the
+/// workspace in `root`, as cargo works it out: relative to the directory
+/// that holds the `.cargo` of the file that sets it (to the current
+/// directory for the environment and `--config`), with `{workspace-root}`
+/// and `{cargo-cache-home}` filled in. `None` without the key: the build
+/// directory is then the target directory.
+pub fn configured_build_dir(cfg: &Config, root: &Path) -> Result<Option<PathBuf>, Failure> {
+    let Some(text) = cfg
+        .cargo_str("build.build-dir")
+        .filter(|dir| !dir.is_empty())
+    else {
+        return Ok(None);
+    };
+    if text.contains("{workspace-path-hash}") {
+        return Err(Failure::new(
+            "`{workspace-path-hash}` in `build.build-dir` is not supported yet",
+        ));
+    }
+    let home = crate::config::cargo_home().unwrap_or_default();
+    let known = "available template variables are `{workspace-root}`, `{cargo-cache-home}`";
+    let filled = text
+        .replace("{workspace-root}", &root.display().to_string())
+        .replace("{cargo-cache-home}", &home.display().to_string());
+    if let Some(open) = filled.find('{') {
+        let name = filled[open..].split('}').next().unwrap_or_default();
+        return Err(Failure::new(format!(
+            "unexpected variable `{}` in build.build-dir path `{text}`\n\nhelp: {known}",
+            name.trim_start_matches('{')
+        )));
+    }
+    Ok(Some(cfg.base_dir(&["build", "build-dir"]).join(filled)))
+}
+
 /// Selects the toolchain, loads and resolves the workspace, and works out
 /// which packages the command line is about.
 pub fn prepare(
@@ -420,6 +456,7 @@ fn prepare_from(
         Some(dir) => dir,
         None => target::default_dir(cfg, &ws.root_dir)?,
     };
+    let build_dir = configured_build_dir(cfg, &ws.root_dir)?.unwrap_or_else(|| target_dir.clone());
 
     let target = match &args.target {
         Some(target) => Some(target.clone()),
@@ -448,13 +485,13 @@ fn prepare_from(
     // platform), then what the platforms look like with them.
     let rustc = &toolchain.rustc;
     let plain =
-        build::exec::query_compiler_in(&target_dir, rustc, None, &[]).map_err(Failure::new)?;
+        build::exec::query_compiler_in(&build_dir, rustc, None, &[]).map_err(Failure::new)?;
     let host_triple = plain.version.host.clone();
     let triple = target.clone().unwrap_or_else(|| host_triple.clone());
     let cfg_tables = has_cfg_tables(cfg);
     let probe = if cfg_tables && target.is_some() {
         Some(
-            build::exec::query_compiler_in(&target_dir, rustc, target.as_deref(), &[])
+            build::exec::query_compiler_in(&build_dir, rustc, target.as_deref(), &[])
                 .map_err(Failure::new)?,
         )
     } else {
@@ -484,7 +521,7 @@ fn prepare_from(
     let compiler = if rustflags.is_empty() && target.is_none() {
         plain
     } else {
-        build::exec::query_compiler_in(&target_dir, rustc, target.as_deref(), &rustflags)
+        build::exec::query_compiler_in(&build_dir, rustc, target.as_deref(), &rustflags)
             .map_err(Failure::new)?
     };
 
@@ -585,6 +622,7 @@ fn prepare_from(
         toolchain,
         compiler,
         target_dir,
+        build_dir,
         profile,
         target,
         rustflags,
@@ -847,6 +885,7 @@ pub fn build_captured(
         profiles: prepared.ws.profiles.clone(),
         target: prepared.target.clone(),
         target_dir: prepared.target_dir.clone(),
+        build_dir: prepared.build_dir.clone(),
         workspace_root: prepared.ws.root_dir.clone(),
         sched: sched_options,
         verbosity: match shell.verbosity() {

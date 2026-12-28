@@ -211,3 +211,38 @@ fn version_and_help() {
         said.stderr
     );
 }
+
+/// `build.build-dir`: the units are built there (outputs, fingerprints,
+/// build script output), and what was asked for is in the target
+/// directory, as cargo 1.101 lays them out. `ship clean` empties both.
+#[test]
+fn build_dir_holds_the_intermediate_files() {
+    let sandbox = Sandbox::new("builddir");
+    sandbox.workspace();
+    let (target, build) = (sandbox.path("t"), sandbox.path("b"));
+    let ship = |args: &[&str]| {
+        let mut cmd = sandbox.ship("ws", args);
+        cmd.env("CARGO_BUILD_BUILD_DIR", &build)
+            .env("CARGO_TARGET_DIR", &target);
+        cmd
+    };
+    let said = ok(&mut ship(&["run", "-p", "app"]));
+    assert_eq!(said.stdout.trim(), "42");
+    let exe = format!("app{}", std::env::consts::EXE_SUFFIX);
+    assert!(target.join("debug").join(&exe).is_file());
+    assert!(!target.join("debug/build").exists());
+    assert!(target.join("CACHEDIR.TAG").is_file() && build.join("CACHEDIR.TAG").is_file());
+    for package in ["app", "num"] {
+        let units = build.join("debug/build").join(package);
+        assert!(units.is_dir(), "{}", units.display());
+    }
+    // Nothing is built again, and the tests find the binary.
+    let said = ok(&mut ship(&["test", "-p", "app"]));
+    assert!(!said.stderr.contains("Compiling num"), "{}", said.stderr);
+
+    ok(&mut ship(&["clean", "-p", "num"]));
+    assert!(!build.join("debug/build/num").exists());
+    assert!(build.join("debug/build/app").exists());
+    ok(&mut ship(&["clean"]));
+    assert!(!target.join("debug").exists() && !build.join("debug").exists());
+}
