@@ -140,6 +140,28 @@ impl Priority {
     pub fn build_child(&self, cmd: &mut Command) {
         self.lower_child(cmd);
         self.oom.apply_to_child(cmd);
+        // Linux lowers the thread that starts the build's processes, which
+        // inherit it. The other Unix systems keep one niceness for the whole
+        // process, so there the child lowers itself before it becomes the
+        // program: `ship` stays as it is for what `ship run` starts.
+        #[cfg(all(unix, not(target_os = "linux")))]
+        if let Some(nice) = self.nice {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: the closure runs in the child between fork and exec
+            // and makes only system calls that take plain integers
+            // (getpriority, setpriority): nothing is allocated or locked.
+            unsafe {
+                cmd.pre_exec(move || {
+                    // LIBC: oscall 0.1.13 has getpriority/setpriority on
+                    // Linux only. A failure is not worth stopping the
+                    // build for.
+                    if libc::getpriority(libc::PRIO_PROCESS, 0) < nice {
+                        libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+                    }
+                    Ok(())
+                });
+            }
+        }
     }
 
     /// Gives a process about to be started this priority, where it is not

@@ -377,8 +377,8 @@ update`, `link`, `default` or `override` yet.
 
 `nice` and `ionice` apply to the build: the compiler, the linker and the
 build scripts. Tests run at low priority too. The program `ship run` starts
-is left alone unless `nice-run` is set; on Linux and Windows its build is
-still lowered.
+is left alone unless `nice-run` is set; its build is still lowered (on
+macOS and the BSDs the niceness only, not the I/O priority).
 
 A compilation, a link or a build script is a job. At most `-j` of them run at
 once (by default the number of logical CPUs). Before each job after the
