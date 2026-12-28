@@ -578,20 +578,73 @@ mod tests {
             assert!(flags.starts_with("-j --jobserver-fds="));
         }
 
-        /// A shell that takes `take` tokens from the jobserver in its
-        /// environment, prints them, and gives them back.
+        /// The variable that turns [`client_helper`] into a jobserver
+        /// client taking that many tokens.
+        const TAKE: &str = "SHIP_TEST_JOBSERVER_TAKE";
+
+        /// A child that takes `take` tokens from the jobserver in its
+        /// environment, prints them, and gives them back: this test binary
+        /// itself, running only [`client_helper`]. (A shell script would do,
+        /// but not every `sh` can redirect descriptors above 9.)
         fn client(take: usize) -> Command {
-            let script = format!(
-                r#"auth=${{CARGO_MAKEFLAGS##*--jobserver-auth=}}
-r=${{auth%,*}}; w=${{auth#*,}}
-( : <&$r >&$w ) 2>/dev/null || exit 3
-tokens=$(dd bs=1 count={take} <&$r 2>/dev/null)
-printf '%s\n' "$tokens"
-printf '%s' "$tokens" >&$w"#
-            );
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c").arg(script).stdin(Stdio::null());
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "sched::jobserver::tests::unix::client_helper"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env(TAKE, take.to_string())
+                .stdin(Stdio::null());
             cmd
+        }
+
+        /// What the client printed: its tokens, or `None` when it could not
+        /// reach the pool.
+        fn printed(out: &std::process::Output) -> Option<String> {
+            // The test harness prints its own text around ours.
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let (_, rest) = stdout.split_once("tokens:")?;
+            Some(rest.lines().next().unwrap_or("").to_string())
+        }
+
+        /// Not a test of its own: the body of the child [`client`] starts.
+        #[test]
+        fn client_helper() {
+            use std::io::{Read, Write};
+            use std::mem::ManuallyDrop;
+            use std::os::fd::FromRawFd;
+            use std::os::unix::fs::FileTypeExt;
+            let Ok(take) = std::env::var(TAKE) else {
+                return;
+            };
+            let take: usize = take.parse().unwrap();
+            let flags = std::env::var("CARGO_MAKEFLAGS").unwrap();
+            let auth = flags.rsplit("--jobserver-auth=").next().unwrap();
+            let (r, w) = auth.split_once(',').unwrap();
+            let open = |fd: &str| {
+                // SAFETY: the descriptor is only used if it turns out to be
+                // a pipe, and is never closed here.
+                let file =
+                    ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd.parse().unwrap()) });
+                let fifo = file.metadata().is_ok_and(|m| m.file_type().is_fifo());
+                fifo.then_some(file)
+            };
+            let (Some(mut r), Some(mut w)) = (open(r), open(w)) else {
+                println!("no pool");
+                return;
+            };
+            let mut got = Vec::new();
+            while got.len() < take {
+                let mut byte = [0u8];
+                match r.read(&mut byte) {
+                    Ok(1) => got.push(byte[0]),
+                    Ok(_) => panic!("the pool was closed"),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            println!("tokens:{}", String::from_utf8_lossy(&got));
+            w.write_all(&got).unwrap();
         }
 
         #[test]
@@ -601,7 +654,7 @@ printf '%s' "$tokens" >&$w"#
             pool.configure(&mut cmd);
             let out = cmd.output().unwrap();
             assert!(out.status.success(), "{out:?}");
-            assert_eq!(String::from_utf8_lossy(&out.stdout), "|||\n");
+            assert_eq!(printed(&out).as_deref(), Some("|||"), "{out:?}");
             // All of them came back.
             assert_eq!(drain(&pool).len(), 3);
         }
@@ -629,7 +682,7 @@ printf '%s' "$tokens" >&$w"#
             drop(ours);
             let out = child.wait_with_output().unwrap();
             assert!(out.status.success(), "{out:?}");
-            assert_eq!(String::from_utf8_lossy(&out.stdout), "||\n");
+            assert_eq!(printed(&out).as_deref(), Some("||"), "{out:?}");
             assert_eq!(drain(&pool).len(), 2);
         }
 
@@ -639,8 +692,9 @@ printf '%s' "$tokens" >&$w"#
             // The same client, told where the pool is but not given it.
             let mut cmd = client(1);
             cmd.env("CARGO_MAKEFLAGS", pool.makeflags());
-            let out = cmd.stderr(Stdio::null()).output().unwrap();
-            assert_eq!(out.status.code(), Some(3), "{out:?}");
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(printed(&out), None, "{out:?}");
             assert_eq!(drain(&pool).len(), 1);
         }
 
@@ -690,7 +744,7 @@ printf '%s' "$tokens" >&$w"#
             let mut cmd = client(2);
             pool.configure(&mut cmd);
             let out = cmd.output().unwrap();
-            assert_eq!(String::from_utf8_lossy(&out.stdout), "||\n");
+            assert_eq!(printed(&out).as_deref(), Some("||"), "{out:?}");
             // Descriptors that are not pipes, or not open.
             assert!(inherited("--jobserver-auth=0,999999").is_none());
             let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();

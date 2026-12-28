@@ -52,13 +52,18 @@ impl Sandbox {
         );
         self.write(
             "ws/a/build.rs",
-            "fn main() {\n    let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
-             std::fs::write(format!(\"{out}/n.rs\"), \"42\").unwrap();\n    \
+            "fn main() {\n    let out = std::env::var_os(\"OUT_DIR\").unwrap();\n    \
+             std::fs::write(std::path::Path::new(&out).join(\"n.rs\"), \"42\").unwrap();\n    \
              println!(\"cargo:rerun-if-changed=build.rs\");\n}\n",
         );
+        // OUT_DIR can be a verbatim path on Windows, where `/` is not a
+        // separator: join with the platform's own.
+        let sep = if cfg!(windows) { "\\\\" } else { "/" };
         self.write(
             "ws/a/src/lib.rs",
-            "pub fn n() -> u32 {\n    include!(concat!(env!(\"OUT_DIR\"), \"/n.rs\"))\n}\n",
+            &format!(
+                "pub fn n() -> u32 {{\n    include!(concat!(env!(\"OUT_DIR\"), \"{sep}n.rs\"))\n}}\n"
+            ),
         );
         self.write(
             "ws/b/Cargo.toml",
