@@ -757,22 +757,7 @@ impl Packager<'_> {
         for warning in resolved.warnings() {
             shell.warning(warning);
         }
-        // The text is only to be had from the file (`Resolve::lock_text`
-        // is for tests): written into the staging directory, which had
-        // none; a resolution that is the workspace's lock file, unchanged,
-        // writes nothing.
-        resolved
-            .write_lock()
-            .map_err(|e| format!("failed to write {}: {e}", resolved.lock_path().display()))?;
-        match std::fs::read_to_string(resolved.lock_path()) {
-            Ok(text) => Ok(text),
-            Err(e) => previous.ok_or_else(|| {
-                Failure::new(format!(
-                    "failed to read {}: {e}",
-                    resolved.lock_path().display()
-                ))
-            }),
-        }
+        Ok(resolved.lock_text().to_string())
     }
 
     /// Unpacks the `.crate` file of `one` and builds what it holds.

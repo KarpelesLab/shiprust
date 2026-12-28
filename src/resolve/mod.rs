@@ -411,8 +411,9 @@ impl Resolve {
         &self.lock
     }
 
-    /// The text of the lock file, as cargo writes it.
-    #[cfg(test)]
+    /// The text of the lock file, as cargo writes it: what
+    /// [`Resolve::write_lock`] writes, for who wants it elsewhere than at
+    /// [`Resolve::lock_path`] (`ship package`, for the archive).
     pub fn lock_text(&self) -> &str {
         &self.lock_text
     }
