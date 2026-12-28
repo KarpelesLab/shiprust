@@ -154,6 +154,8 @@ impl Sandbox {
         }
         cmd.env("CARGO_HOME", self.0.join("cargo-home"))
             .env("CARGO_NET_OFFLINE", "true")
+            // Not the git configuration of whoever runs the tests.
+            .env("GIT_CONFIG_GLOBAL", self.0.join("gitconfig"))
             .env("SHIP_TARGET_ROOT", self.root())
             .env("SHIP_RUSTC", rustc())
             .env("SHIP_GC", "false")

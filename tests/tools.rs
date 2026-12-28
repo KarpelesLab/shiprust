@@ -191,7 +191,12 @@ fn makes_new_packages() {
         "fn main() {\n    println!(\"Hello, world!\");\n}\n"
     );
     assert_eq!(read("ws/app/.gitignore"), "/target\n");
-    assert_eq!(read("ws/app/.git/HEAD"), "ref: refs/heads/main\n");
+    // With no git configuration, git's own branch; what `git init` leaves.
+    assert_eq!(read("ws/app/.git/HEAD"), "ref: refs/heads/master\n");
+    assert!(read("ws/app/.git/description").starts_with("Unnamed repository"));
+    assert!(read("ws/app/.git/config").contains("logallrefupdates = true"));
+    assert!(sandbox.path("ws/app/.git/info/exclude").is_file());
+    assert!(sandbox.path("ws/app/.git/hooks").is_dir());
     assert!(read("ws/Cargo.toml").contains("members = [\"crates/*\", \"app\"]\n"));
 
     // A library the workspace has already, with no repository.

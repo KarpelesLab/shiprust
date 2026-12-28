@@ -14,17 +14,26 @@
 //!
 //! `--vcs git` (the default outside a repository; `cargo-new.vcs` in the
 //! configuration) makes an empty git repository, through the `puregit`
-//! crate, and a `.gitignore`; `--vcs none` makes neither.
+//! crate, and a `.gitignore`; `--vcs none` makes neither. The repository
+//! has what `git init` leaves (`description`, `info/exclude`, an empty
+//! `hooks`), and its branch is the `init.defaultBranch` of the user's git
+//! configuration, `master` without one. That configuration is the file
+//! `$GIT_CONFIG_GLOBAL` names, or else `$XDG_CONFIG_HOME/git/config`
+//! (`~/.config/git/config`) and then `~/.gitconfig`.
 //!
 //! # What differs from cargo
 //!
-//! - The new repository's branch is `main`; cargo asks git's own
-//!   configuration (`init.defaultBranch`) and has `master` without it.
-//!   The `.git` directory has no `description`, `hooks` or `info`.
+//! - The system's git configuration (`/etc/gitconfig`), files a
+//!   configuration includes, and `GIT_CONFIG_COUNT` are not read for the
+//!   branch. No sample hooks are written.
 //! - `--vcs hg`, `pijul` and `fossil`, and `--registry`, are not supported.
 //! - The workspace is not loaded to check that the new member fits it.
-//! - A name is checked with the standard library's notion of a letter,
-//!   which is close to and not exactly Unicode's XID classes.
+//! - cargo checks a name against Unicode's XID classes, from a table.
+//!   Here the standard library's letters and numbers stand for them, with
+//!   the common combining marks and `·`: among the characters outside
+//!   ASCII, some rare numbers (`⅕`, `①`) are let through, and the
+//!   combining marks of some scripts are refused. Either way the name
+//!   gets cargo's warning that Rust supports no such crate name.
 
 use super::{Failure, Outcome, Session};
 use crate::cli::NewArgs;
@@ -66,6 +75,161 @@ fn is_windows_reserved(name: &str) -> bool {
     matches!(name.as_str(), "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt")
 }
 
+/// Whether `c` is one of the marks that combine with the letter before:
+/// what a decomposed `é` is made of. The blocks of them that serve many
+/// scripts, not every mark there is.
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{300}'..='\u{36f}'
+            | '\u{1ab0}'..='\u{1abd}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20dc}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+/// Whether a name may start with `c`: near enough Unicode's `XID_Start`,
+/// or `_`.
+fn starts_name(c: char) -> bool {
+    c == '_' || (c.is_alphabetic() && !is_combining_mark(c))
+}
+
+/// Whether a name may go on with `c`: near enough Unicode's
+/// `XID_Continue`, or `-`.
+fn continues_name(c: char) -> bool {
+    // The numbers of Latin-1 that are no digits: `²`, `³`, `¹`, `¼`..
+    let fraction = matches!(c, '\u{b2}' | '\u{b3}' | '\u{b9}' | '\u{bc}'..='\u{be}');
+    c == '-'
+        || c == '_'
+        || c == '\u{b7}'
+        || is_combining_mark(c)
+        || (c.is_alphanumeric() && !fraction)
+}
+
+/// The branch of a new repository: `init.defaultBranch` of the user's
+/// git configuration, `master` without one or when it cannot name a
+/// branch.
+fn default_branch() -> String {
+    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let files: Vec<PathBuf> = match var("GIT_CONFIG_GLOBAL") {
+        Some(file) => vec![PathBuf::from(file)],
+        None => {
+            let home = std::env::home_dir();
+            let xdg = match var("XDG_CONFIG_HOME") {
+                Some(dir) => Some(PathBuf::from(dir)),
+                None => home.as_ref().map(|home| home.join(".config")),
+            };
+            let xdg = xdg.map(|dir| dir.join("git").join("config"));
+            // The later one wins, as in git.
+            let own = home.map(|home| home.join(".gitconfig"));
+            xdg.into_iter().chain(own).collect()
+        }
+    };
+    let found = files
+        .iter()
+        .filter_map(|file| fs::read_to_string(file).ok())
+        .filter_map(|text| git_config_value(&text, "init", "defaultbranch"))
+        .next_back();
+    found
+        .filter(|branch| is_branch_name(branch))
+        .unwrap_or_else(|| "master".to_string())
+}
+
+/// The last value of `key` in the section `section` (both in lower case)
+/// of a git configuration: `[init]`, then `defaultBranch = name`, with
+/// git's quotes and comments. Sections with a subsection, and included
+/// files, are not looked at.
+fn git_config_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut inside = false;
+    let mut found = None;
+    for line in text.lines() {
+        let mut line = line.trim();
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some((name, rest)) = rest.split_once(']') else {
+                inside = false;
+                continue;
+            };
+            inside = name.trim().eq_ignore_ascii_case(section);
+            // A value may follow the header on its line.
+            line = rest.trim();
+        }
+        if !inside || line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case(key) {
+            continue;
+        }
+        let mut out = String::new();
+        let mut quoted = false;
+        let mut chars = value.trim().chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => quoted = !quoted,
+                '\\' => out.extend(chars.next()),
+                '#' | ';' if !quoted => break,
+                c => out.push(c),
+            }
+        }
+        found = Some(out.trim_end().to_string());
+    }
+    found
+}
+
+/// Whether git would take `name` for a branch: the rules of
+/// `git check-ref-format` that matter for one written by hand.
+fn is_branch_name(name: &str) -> bool {
+    let bad = |c: char| c.is_control() || " ~^:?*[\\".contains(c);
+    !name.is_empty()
+        && !name.contains(bad)
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains("//")
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.ends_with(".lock")
+        && !name.contains("/.")
+        && name != "@"
+        && name != "HEAD"
+}
+
+/// Makes the git repository of a new package in `dir`: what `git init`
+/// leaves there, on the branch of [`default_branch`].
+fn init_repository(dir: &Path) -> Result<(), Failure> {
+    puregit::Repository::init(dir)
+        .map_err(|e| Failure::new(format!("failed to make a git repository: {e}")))?;
+    let git = dir.join(".git");
+    write(
+        &git.join("HEAD"),
+        &format!("ref: refs/heads/{}\n", default_branch()),
+    )?;
+    write(
+        &git.join("description"),
+        "Unnamed repository; edit this file 'description' to name the repository.\n",
+    )?;
+    write(
+        &git.join("info").join("exclude"),
+        "# git ls-files --others --exclude-from=.git/info/exclude\n\
+         # Lines that start with '#' are comments.\n",
+    )?;
+    fs::create_dir_all(git.join("hooks"))
+        .map_err(|e| Failure::new(format!("failed to make `.git/hooks`: {e}")))?;
+    // As `git init`: a repository with files keeps a log of its branches.
+    let config = git.join("config");
+    if let Ok(text) = fs::read_to_string(&config)
+        && !text.to_ascii_lowercase().contains("logallrefupdates")
+        && let Some(at) = text.find("[core]\n")
+    {
+        let mut text = text;
+        text.insert_str(at + "[core]\n".len(), "\tlogallrefupdates = true\n");
+        write(&config, &text)?;
+    }
+    Ok(())
+}
+
 /// What is wrong with `name` as a package name, as cargo says it.
 fn invalid_name(name: &str) -> Option<String> {
     let mut chars = name.chars();
@@ -78,20 +242,18 @@ fn invalid_name(name: &str) -> Option<String> {
              digit"
         ));
     }
-    if !(first.is_alphabetic() || first == '_') {
+    if !starts_name(first) {
         return Some(format!(
             "invalid character `{first}` in package name: `{name}`, the first character must be a \
              Unicode XID start character (most letters or `_`)"
         ));
     }
-    chars
-        .find(|&c| !(c.is_alphanumeric() || c == '-' || c == '_'))
-        .map(|c| {
-            format!(
-                "invalid character `{c}` in package name: `{name}`, characters must be Unicode \
+    chars.find(|&c| !continues_name(c)).map(|c| {
+        format!(
+            "invalid character `{c}` in package name: `{name}`, characters must be Unicode \
                  XID characters (numbers, `-`, `_`, or most letters)"
-            )
-        })
+        )
+    })
 }
 
 /// Checks the name of the new package: an error, or warnings to show.
@@ -543,11 +705,7 @@ pub fn new(session: &mut Session, args: &NewArgs, init: bool) -> Outcome {
         .map_err(|e| failed(Failure::new(format!("failed to create the directory: {e}"))))?;
     if git {
         if !dir.join(".git").exists() {
-            puregit::Repository::init(&dir).map_err(|e| {
-                failed(Failure::new(format!(
-                    "failed to make a git repository: {e}"
-                )))
-            })?;
+            init_repository(&dir).map_err(failed)?;
         }
         let ignore = dir.join(".gitignore");
         let existing = fs::read_to_string(&ignore).ok();
@@ -652,6 +810,14 @@ mod tests {
               package names, consider `upper`"
             ]
         );
+        // Outside ASCII: what cargo takes, with its warning.
+        for name in ["héllo", "日本", "a·b", "ªb", "a٣", "ⅷ", "e\u{301}"] {
+            assert!(warnings(name, true)[0].contains("contains non-ASCII characters"));
+        }
+        assert!(error("x²", true).contains("characters must be Unicode XID characters"));
+        for name in ["٣abc", "\u{301}e", "·a"] {
+            assert!(error(name, true).contains("must be a Unicode XID start character"));
+        }
         assert!(warnings("build", false)[0].contains("will not support binary executables"));
         assert!(warnings("core", true)[0].contains("may be confused with the package"));
         if cfg!(not(windows)) {
@@ -715,5 +881,28 @@ mod tests {
             "/target\nfoo\n\n# Added by cargo\n#\n# already existing elements were commented \
              out\n\n#/target\n"
         );
+    }
+
+    #[test]
+    fn the_branch_of_gits_configuration() {
+        let value = |text: &str| git_config_value(text, "init", "defaultbranch");
+        assert_eq!(
+            value("[init]\n\tdefaultBranch = trunk\n").as_deref(),
+            Some("trunk")
+        );
+        assert_eq!(
+            value("[user]\nname = x\n[INIT] defaultbranch=\"a b\" # no\n[core]\nx = 1\n")
+                .as_deref(),
+            Some("a b")
+        );
+        // The last one wins; another section's key is not this one.
+        let text = "[init]\ndefaultBranch = one\n[init \"x\"]\ndefaultBranch = no\n\
+                    [init]\n; defaultBranch = no\ndefaultBranch = two ; yes\n";
+        assert_eq!(value(text).as_deref(), Some("two"));
+        assert_eq!(value("[core]\ndefaultBranch = x\n"), None);
+        assert!(is_branch_name("main") && is_branch_name("feature/x-1"));
+        for bad in ["", "a b", "-x", "a..b", "x.lock", "a/", "HEAD", "a:b"] {
+            assert!(!is_branch_name(bad), "{bad}");
+        }
     }
 }

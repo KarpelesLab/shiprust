@@ -207,3 +207,41 @@ fn metadata_keeps_the_order_of_the_manifest() {
     let expected = format!("\"build_directory\":\"{}\"", json(out.into()));
     assert!(said.stdout.contains(&expected), "{}", said.stdout);
 }
+
+/// The branch of a new repository is the `init.defaultBranch` of the
+/// user's git configuration: `GIT_CONFIG_GLOBAL`, or the files of the
+/// home directory, `~/.gitconfig` over `$XDG_CONFIG_HOME/git/config`.
+#[test]
+fn new_takes_the_branch_of_the_git_configuration() {
+    let sandbox = Sandbox::new("polish-new");
+    sandbox.write("gitconfig", "[init]\n\tdefaultBranch = trunk\n");
+    sandbox.write(
+        "home/.gitconfig",
+        "[user]\n\tname = x\n[init]\ndefaultBranch = \"dev\"\n",
+    );
+    sandbox.write("xdg/git/config", "[init]\ndefaultBranch = other\n");
+    sandbox.write("empty/x", "");
+    let head = |name: &str| {
+        let path = sandbox.path(name).join(".git").join("HEAD");
+        std::fs::read_to_string(path).unwrap()
+    };
+    ok(&mut sandbox.ship("", &["new", "one", "--vcs", "git"]));
+    assert_eq!(head("one"), "ref: refs/heads/trunk\n");
+    let at_home = |name: &str, home: &str, xdg: bool| {
+        let mut cmd = sandbox.ship("", &["new", name, "--vcs", "git"]);
+        cmd.env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("XDG_CONFIG_HOME")
+            .env("HOME", sandbox.path(home))
+            .env("USERPROFILE", sandbox.path(home));
+        if xdg {
+            cmd.env("XDG_CONFIG_HOME", sandbox.path("xdg"));
+        }
+        ok(&mut cmd);
+    };
+    at_home("two", "home", true);
+    assert_eq!(head("two"), "ref: refs/heads/dev\n");
+    at_home("three", "empty", true);
+    assert_eq!(head("three"), "ref: refs/heads/other\n");
+    at_home("four", "empty", false);
+    assert_eq!(head("four"), "ref: refs/heads/master\n");
+}
