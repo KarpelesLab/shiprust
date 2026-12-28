@@ -266,6 +266,9 @@ fn available_memory() -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn available_memory() -> Option<u64> {
+    // LIBC: oscall 0.1.13 has nothing for the host's memory statistics
+    // (host_statistics64 with HOST_VM_INFO64, mach_host_self), only
+    // `oscall::mem::page_size`.
     // SAFETY: host_statistics64 fills `stats`, a plain struct of counters,
     // and is told its size in `count`.
     unsafe {
@@ -279,14 +282,13 @@ fn available_memory() -> Option<u64> {
             (&raw mut stats).cast(),
             &mut count,
         );
-        let page = libc::sysconf(libc::_SC_PAGESIZE);
-        if ret != 0 || page <= 0 {
+        if ret != 0 {
             return None;
         }
         let pages = u64::from(stats.free_count)
             + u64::from(stats.inactive_count)
             + u64::from(stats.purgeable_count);
-        Some(pages * page as u64)
+        Some(pages * oscall::mem::page_size() as u64)
     }
 }
 

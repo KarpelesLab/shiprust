@@ -181,8 +181,22 @@ fn parse_ionice(value: &Value) -> Result<Option<IoPrio>, ()> {
 
 /// Raises the niceness of this process to `nice`, unless it is already at
 /// least that nice.
-#[cfg(unix)]
-fn set_nice(nice: i32, _cmd: &mut Command) -> Result<(), std::io::Error> {
+#[cfg(target_os = "linux")]
+fn set_nice(nice: i32, _cmd: &mut Command) -> Result<(), String> {
+    use oscall::thread::linux;
+    // Linux keeps the niceness per thread. This is the only thread, and the
+    // one that becomes cargo.
+    if linux::nice().is_ok_and(|current| current >= nice) {
+        return Ok(());
+    }
+    linux::set_nice(nice).map_err(|e| e.to_string())
+}
+
+/// As on Linux, for the other Unix systems.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn set_nice(nice: i32, _cmd: &mut Command) -> Result<(), String> {
+    // LIBC: oscall 0.1.13 has getpriority/setpriority on Linux only
+    // (`oscall::thread::linux::{nice, set_nice}`).
     // SAFETY: plain system calls on this process, no pointers involved.
     unsafe {
         // -1 is both a legitimate niceness and the error value; taking it for
@@ -193,7 +207,7 @@ fn set_nice(nice: i32, _cmd: &mut Command) -> Result<(), std::io::Error> {
             return Ok(());
         }
         if libc::setpriority(libc::PRIO_PROCESS, 0, nice) != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(std::io::Error::last_os_error().to_string());
         }
     }
     Ok(())
@@ -203,7 +217,7 @@ fn set_nice(nice: i32, _cmd: &mut Command) -> Result<(), std::io::Error> {
 /// property of the process being created: cargo is started "below normal",
 /// which the processes it starts inherit.
 #[cfg(windows)]
-fn set_nice(_nice: i32, cmd: &mut Command) -> Result<(), std::io::Error> {
+fn set_nice(_nice: i32, cmd: &mut Command) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
     cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
@@ -211,7 +225,7 @@ fn set_nice(_nice: i32, cmd: &mut Command) -> Result<(), std::io::Error> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn set_nice(_nice: i32, _cmd: &mut Command) -> Result<(), std::io::Error> {
+fn set_nice(_nice: i32, _cmd: &mut Command) -> Result<(), String> {
     Ok(())
 }
 
@@ -243,28 +257,29 @@ fn ioprio_rank(value: u16) -> (u8, u8) {
 }
 
 #[cfg(target_os = "linux")]
-fn set_ionice(prio: IoPrio) -> Result<(), std::io::Error> {
-    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+fn set_ionice(prio: IoPrio) -> Result<(), String> {
+    use oscall::raw::linux::syscall;
+    const IOPRIO_WHO_PROCESS: usize = 1;
     let wanted = ioprio_value(prio);
-    // SAFETY: plain system calls on this process (pid 0), no pointers
-    // involved.
+    // SAFETY: ioprio_get and ioprio_set on this process (pid 0) take plain
+    // integers and touch no memory.
     unsafe {
-        let current = libc::syscall(libc::SYS_ioprio_get, IOPRIO_WHO_PROCESS, 0);
-        if current >= 0 && ioprio_rank(current as u16) >= ioprio_rank(wanted) {
+        if let Ok(current) = syscall!(IOPRIO_GET, IOPRIO_WHO_PROCESS, 0usize)
+            && ioprio_rank(current as u16) >= ioprio_rank(wanted)
+        {
             return Ok(());
         }
-        let wanted = libc::c_int::from(wanted);
-        if libc::syscall(libc::SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, wanted) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        syscall!(IOPRIO_SET, IOPRIO_WHO_PROCESS, 0usize, usize::from(wanted))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
-fn set_ionice(prio: IoPrio) -> Result<(), std::io::Error> {
+fn set_ionice(prio: IoPrio) -> Result<(), String> {
+    use oscall::raw::apple::cvt;
     use std::ffi::c_int;
-    // From <sys/resource.h>; the libc crate does not have these.
+    // From <sys/resource.h>; oscall has no wrapper for these.
     const IOPOL_TYPE_DISK: c_int = 0;
     const IOPOL_SCOPE_PROCESS: c_int = 0;
     const IOPOL_THROTTLE: c_int = 3;
@@ -277,25 +292,24 @@ fn set_ionice(prio: IoPrio) -> Result<(), std::io::Error> {
         IoPrio::Idle => IOPOL_THROTTLE,
         IoPrio::BestEffort(_) => IOPOL_UTILITY,
     };
-    // SAFETY: plain system calls on this process, no pointers involved.
+    // SAFETY: both functions take plain integers and touch no memory.
     unsafe {
         let current = getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS);
         // Throttled is the lowest there is; never raise from it.
         if current == IOPOL_THROTTLE || current == wanted {
             return Ok(());
         }
-        if setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, wanted) != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
+        cvt(setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, wanted))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
-    Ok(())
 }
 
 /// No inheritable I/O priority to set here. (On Windows the equivalent is the
 /// background mode, `SetPriorityClass(PROCESS_MODE_BACKGROUND_BEGIN)`, which
 /// a process can only enter itself and which also shrinks its working set.)
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn set_ionice(_prio: IoPrio) -> Result<(), std::io::Error> {
+fn set_ionice(_prio: IoPrio) -> Result<(), String> {
     Ok(())
 }
 
