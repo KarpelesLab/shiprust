@@ -64,6 +64,25 @@ itself.
 - Dependencies from crates.io (sparse index, no credentials), from a path,
   and from git (anonymous HTTPS, shallow fetch, submodules; no SSH and no
   credentials). `Cargo.lock` is read, and written when it changes.
+- `[patch]` tables, of the root manifest and of the configuration: a path,
+  a git repository or a registry in place of a package of crates.io, of
+  another registry or of a git repository, with cargo's rules, lock file
+  (`[[patch.unused]]`) and warnings.
+- Other registries with a sparse index (`[registries.<name>] index =
+  "sparse+https://..."`, `registry = "<name>"` on a dependency), without
+  credentials, and crates.io replaced (`[source.crates-io] replace-with`)
+  by a sparse mirror, a `directory` (what `cargo vendor` makes) or a
+  `local-registry`.
+- `ship tree` (`-e`, `-i`, `--prune`, `--depth`, `--prefix`, `--no-dedupe`,
+  `-d`, `--charset`, `-f`, `--target`, package and feature selection),
+  `ship metadata --format-version 1` (`--no-deps`, `--filter-platform`,
+  features), `ship generate-lockfile`, `ship fetch`, `ship pkgid` and
+  `ship locate-project`, with cargo's output.
+- `ship add` and `ship remove`: cargo's forms (`name@req`, `--path`,
+  `--git`, `--dev`, `--build`, `--target`, `--features`, `--optional`,
+  `--rename`, ...). `Cargo.toml` is edited in place: comments and layout
+  stay.
+- The `[alias]` table of the configuration.
 - Build scripts, procedural macros, workspaces, incremental compilation.
 - `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `build.rustflags`,
   `target.<triple>.rustflags`, `target.<triple>.linker`, `build.jobs`,
@@ -110,18 +129,21 @@ itself.
 
 ## Not supported yet
 
-- Every other cargo command (`publish`, `add`, `tree`,
-  `metadata`, `fix`, ...): ``ship: `fix` is not supported yet``.
-- `-p` naming a dependency that the selected workspace members do not
-  build (an optional one that is off, one for another platform).
+- Every other cargo command (`publish`, `fix`, `vendor`, ...):
+  ``ship: `fix` is not supported yet``.
+- `-p` naming a dependency that is in the graph but that the selected
+  features and platform do not build (one for another platform).
 - `ship clippy --fix`, `ship fmt --message-format`, `ship update
   --breaking`, and `ship update --precise` with a short commit id for a git
   dependency (the full id works).
-- Registries other than crates.io, the git index protocol, source
-  replacement (so `cargo vendor` directories too), registries that need
-  authentication.
+- Registries with a git index, registries that need authentication
+  (no token is ever sent), the replacement of a source other than
+  crates.io (so a vendored git dependency) or by a git repository.
+- `ship tree` with several `--target` or `-e public`; `ship add
+  --registry`; `ship metadata`'s `build_directory` is always the target
+  directory.
 - Git dependencies over SSH or with credentials.
-- `[patch]` and `[replace]`.
+- `[replace]`.
 - `--timings`, `--unit-graph`, `--artifact-dir`, `--future-incompat-report`,
   `-Z` flags and `cargo-features`.
 - Profile `rustflags` and `trim-paths`, and package overrides given in the
@@ -131,7 +153,6 @@ itself.
 - `ship install --registry` and `--index`, and installing a package of
   the current workspace by its name alone (use `--path`).
 - `ship new --vcs hg|pijul|fossil` and `--registry`.
-- The `[alias]` table.
 
 ## Configuration
 
