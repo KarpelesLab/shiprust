@@ -31,7 +31,7 @@
 //!   (cargo: from the directory of the file that sets it).
 //! - `--artifact-dir` and `--future-incompat-report` are refused as not
 //!   supported yet, like what the command line parser refuses.
-//! - The line ``Locking N packages to latest compatible versions`` is not
+//! - The line ``Locking N packages to highest compatible versions`` is not
 //!   followed by cargo's notes on versions that are behind the latest.
 
 use super::report::ShellReporter;
@@ -445,28 +445,14 @@ fn report_lock(shell: &mut ui::Shell, resolved: &Resolve) {
                 .filter(|package| remote(&&package.id))
                 .count();
             if count > 0 {
-                shell.status(
-                    "Locking",
-                    format_args!(
-                        "{} to latest compatible version{}",
-                        ui::plural(count, "package"),
-                        if count == 1 { "" } else { "s" }
-                    ),
-                );
+                super::update::locking(shell, count);
             }
         }
         LockStatus::Updated => {
             let (added, removed) = resolved.lock_changes();
             let count = added.iter().filter(remote).count();
             if count > 0 {
-                shell.status(
-                    "Locking",
-                    format_args!(
-                        "{} to latest compatible version{}",
-                        ui::plural(count, "package"),
-                        if count == 1 { "" } else { "s" }
-                    ),
-                );
+                super::update::locking(shell, count);
             }
             for id in added {
                 shell.status("Adding", label(id));
@@ -717,8 +703,9 @@ pub fn build(
         priority,
     };
 
-    // The build is about to start compilers: clean up behind older ones,
-    // and make this one the first to go if memory runs out.
+    // The build is about to start compilers: clean up behind older ones.
+    // (The call after it does nothing anymore: the build's processes get
+    // their memory score as they are started.)
     gc::auto(&session.ctx);
     mem::raise_oom_score_adj(cfg);
     let mut reporter = ShellReporter::new(shell);

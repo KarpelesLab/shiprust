@@ -357,3 +357,89 @@ fn the_lock_file_is_what_cargo_writes() {
     assert_eq!(fs::read_to_string(resolved.lock_path()).unwrap(), expected);
     assert_eq!(resolved.lock_path(), world.temp.dir("Cargo.lock"));
 }
+
+/// The package `name` as the lock file of `resolved` has it.
+fn locked_id(resolved: &Resolve, name: &str) -> PackageId {
+    let package = resolved.packages().iter().find(|p| p.id.name == name);
+    package.unwrap_or_else(|| panic!("no {name}")).id.clone()
+}
+
+#[test]
+fn update_unlocks_what_it_is_told_to() {
+    let mut world = abc("unlock");
+    let first = world.ok();
+    world
+        .publish(krate("a", "1.1.0").dep(dep("c", "1")))
+        .publish(krate("a", "1.2.0").dep(dep("c", "1.4")))
+        .publish(krate("b", "1.0.1"))
+        .publish(krate("c", "1.5.0"));
+    let lock = world.lock.clone();
+    let packages = |ids: Vec<PackageId>, recursive, precise: Option<&str>| Unlock::Packages {
+        ids,
+        recursive,
+        precise: precise.map(str::to_string),
+    };
+
+    // One package, to a precise version: its dependency stays.
+    world.options.unlock = packages(vec![locked_id(&first, "a")], false, Some("1.1.0"));
+    let resolved = world.ok();
+    assert_eq!(
+        registry_versions(&resolved),
+        ["a 1.1.0", "b 1.0.0", "c 1.0.0"]
+    );
+    assert_eq!(resolved.lock_status(), LockStatus::Updated);
+
+    // One package, as far as it goes: its dependency follows only because
+    // the new version needs a newer one.
+    world.lock = lock.clone();
+    world.options.unlock = packages(vec![locked_id(&first, "a")], false, None);
+    assert_eq!(
+        registry_versions(&world.ok()),
+        ["a 1.2.0", "b 1.0.0", "c 1.5.0"]
+    );
+
+    // A leaf alone.
+    world.lock = lock.clone();
+    world.options.unlock = packages(vec![locked_id(&first, "c")], false, None);
+    assert_eq!(
+        registry_versions(&world.ok()),
+        ["a 1.0.0", "b 1.0.0", "c 1.5.0"]
+    );
+
+    // `--recursive`: the package and what it depends on.
+    world.lock = lock.clone();
+    world.crates.retain(|c| !c.line().contains("\"1.2.0\""));
+    world.options.unlock = packages(vec![locked_id(&first, "a")], true, None);
+    assert_eq!(
+        registry_versions(&world.ok()),
+        ["a 1.1.0", "b 1.0.0", "c 1.5.0"]
+    );
+
+    // Everything, and what is newer still.
+    world.lock = lock.clone();
+    world.publish(krate("b", "2.0.0"));
+    world.options.unlock = Unlock::Everything;
+    world.options.find_latest = true;
+    let resolved = world.ok();
+    assert_eq!(
+        registry_versions(&resolved),
+        ["a 1.1.0", "b 1.0.1", "c 1.5.0"]
+    );
+    let b = locked_id(&resolved, "b");
+    assert_eq!(
+        resolved.latest(&b).map(|v| v.to_string()).as_deref(),
+        Some("2.0.0")
+    );
+    assert_eq!(resolved.latest(&locked_id(&resolved, "a")), None);
+
+    // Nothing: the lock file holds, and still knows what is behind.
+    world.lock = lock;
+    world.options.unlock = Unlock::Nothing;
+    let resolved = world.ok();
+    assert_eq!(resolved.lock_status(), LockStatus::Unchanged);
+    let a = locked_id(&resolved, "a");
+    assert_eq!(
+        resolved.latest(&a).map(|v| v.to_string()).as_deref(),
+        Some("1.1.0")
+    );
+}

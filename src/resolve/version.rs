@@ -313,7 +313,11 @@ impl<'s, 'a> Pool<'s, 'a> {
             wanted.push((pkg, lid));
         }
         if !self.missing.is_empty() {
-            self.fetch_missing(progress)?;
+            // Offline, what was never listed is simply not known.
+            match self.fetch_missing(progress) {
+                Ok(()) | Err(ResolveError::Offline(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         let mut latest = HashMap::new();
         for (pkg, lid) in wanted {

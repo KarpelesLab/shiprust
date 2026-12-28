@@ -26,6 +26,7 @@ mod run;
 mod select;
 mod spec;
 mod test;
+mod update;
 
 use crate::cli::{self, Cli, Command, Global};
 use crate::config::Config;
@@ -111,7 +112,8 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Command::Run(args) => run::run(&mut session, &args),
         Command::Test(args) => test::test(&mut session, &args),
         Command::Clean(args) => clean::clean(&mut session, &args),
-        Command::Bench(_) | Command::Clippy(_) | Command::Fmt(_) | Command::Update(_) => {
+        Command::Update(args) => update::update(&mut session, &args),
+        Command::Bench(_) | Command::Clippy(_) | Command::Fmt(_) => {
             Err(Failure::new("not supported yet"))
         }
         Command::Gc(args) => gc::main(&session.ctx, &args).map_err(Failure::from),
