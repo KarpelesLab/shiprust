@@ -103,17 +103,20 @@ impl Config {
         if let Some(value) = lookup(&self.cli, path) {
             return Some(value.clone());
         }
-        let name: String = path
-            .chars()
-            .map(|c| match c {
-                '.' | '-' => '_',
-                other => other.to_ascii_uppercase(),
-            })
-            .collect();
-        if let Ok(value) = std::env::var(format!("CARGO_{name}")) {
+        if let Ok(value) = std::env::var(env_name(path)) {
             return Some(Value::String(value));
         }
         self.get(path).cloned()
+    }
+
+    /// What the environment alone says of a cargo key (`CARGO_BUILD_JOBS`
+    /// for `build.jobs`), unless a `--config` argument sets the key and so
+    /// wins over it.
+    pub fn cargo_env(&self, path: &str) -> Option<String> {
+        if lookup(&self.cli, path).is_some() {
+            return None;
+        }
+        std::env::var(env_name(path)).ok()
     }
 
     /// [`Config::cargo`] for a key that holds text.
@@ -190,6 +193,19 @@ impl Config {
     pub fn ship_size(&self, key: &str) -> Option<u64> {
         parse_size(&self.ship_str(key)?)
     }
+}
+
+/// The environment variable cargo reads for the key `path`: `CARGO_`, then
+/// the key in upper case with `.` and `-` as `_`.
+pub fn env_name(path: &str) -> String {
+    let name: String = path
+        .chars()
+        .map(|c| match c {
+            '.' | '-' => '_',
+            other => other.to_ascii_uppercase(),
+        })
+        .collect();
+    format!("CARGO_{name}")
 }
 
 fn lookup<'a>(table: &'a Table, path: &str) -> Option<&'a Value> {

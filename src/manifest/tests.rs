@@ -2516,3 +2516,155 @@ fn path_helpers() {
         Path::new("..").join("..").join("x").join("f")
     );
 }
+
+/// The profiles of `manifest` with the configuration `config` (the
+/// `[profile]` table's contents by profile) layered over for a build with
+/// `requested`.
+fn layered(manifest: &str, config: &str, requested: &str) -> Result<Profiles, String> {
+    let mut profiles = package("profiles-config", manifest)
+        .load()
+        .unwrap()
+        .profiles;
+    let config: toml::Table = config.parse().unwrap();
+    let findings = profiles
+        .apply_config(requested, Path::new("config"), &mut |name| {
+            Ok(config.get(name).and_then(|v| v.as_table()).cloned())
+        })
+        .map_err(|e| e.to_string())?;
+    assert!(findings.warnings.is_empty(), "{:?}", findings.warnings);
+    match findings.unsupported.first() {
+        Some(unsupported) => Err(unsupported.to_string()),
+        None => Ok(profiles),
+    }
+}
+
+#[test]
+fn config_profiles_layer_over_the_manifest() {
+    let manifest = r#"
+[profile.dev]
+opt-level = 1
+codegen-units = 4
+
+[profile.dev.package.special]
+opt-level = 3
+overflow-checks = false
+
+[profile.dev.build-override]
+opt-level = 2
+
+[profile.fast]
+inherits = "release"
+lto = "thin"
+"#;
+    let config = r#"
+[dev]
+debug = "line-tables-only"
+codegen-units = 8
+
+[dev.package."*"]
+debug = false
+
+[dev.package.special]
+opt-level = "s"
+
+[dev.build-override]
+debug = true
+
+[fast]
+inherits = "dev"
+strip = true
+
+[unused]
+opt-level = "bogus"
+"#;
+    let outside = ProfileQuery {
+        is_member: false,
+        is_local: false,
+        ..query("other")
+    };
+    let profiles = layered(manifest, config, "dev").unwrap();
+    // Setting by setting: the configuration wins, the manifest stays.
+    let dev = profiles.resolve("dev", &query("p")).unwrap();
+    assert_eq!(dev.opt_level, "1");
+    assert_eq!(dev.debug, DebugInfo::LineTablesOnly);
+    assert_eq!(dev.codegen_units, Some(8));
+    // `package."*"` from the configuration alone.
+    let dep = profiles.resolve("dev", &outside).unwrap();
+    assert_eq!(dep.debug, DebugInfo::None);
+    // A spec both have: merged.
+    let special = profiles.resolve("dev", &query("special")).unwrap();
+    assert_eq!(special.opt_level, "s");
+    assert!(!special.overflow_checks);
+    // `build-override` merged.
+    let host = ProfileQuery {
+        for_host: true,
+        ..query("p")
+    };
+    let host = profiles.resolve("dev", &host).unwrap();
+    assert_eq!(host.opt_level, "2");
+    assert_eq!((host.debug, host.debug_deferred), (DebugInfo::Full, false));
+    // `test` inherits the layered `dev`.
+    let profiles = layered(manifest, config, "test").unwrap();
+    let test = profiles.resolve("test", &query("p")).unwrap();
+    assert_eq!(test.debug, DebugInfo::LineTablesOnly);
+    // `inherits` of the configuration wins.
+    let profiles = layered(manifest, config, "fast").unwrap();
+    let fast = profiles.resolve("fast", &query("p")).unwrap();
+    assert_eq!(fast.lto, Lto::Thin);
+    assert_eq!(fast.strip, Strip::Symbols);
+    assert_eq!(fast.opt_level, "1");
+    assert_eq!(fast.debug, DebugInfo::LineTablesOnly);
+}
+
+#[test]
+fn config_only_profiles() {
+    let config = r#"
+[dev]
+opt-level = 1
+
+[custom]
+inherits = "mid"
+opt-level = "z"
+
+[mid]
+inherits = "release"
+debug = 1
+
+[orphan]
+opt-level = 2
+
+[bad]
+inherits = "release"
+opt-level = 9
+
+[flags]
+inherits = "dev"
+rustflags = ["-g"]
+"#;
+    // Built-in profiles the manifest does not mention.
+    let profiles = layered("", config, "dev").unwrap();
+    assert_eq!(profiles.resolve("dev", &query("p")).unwrap().opt_level, "1");
+    assert!(!profiles.contains("custom"));
+    // A custom one, through a parent the configuration alone has too.
+    let profiles = layered("", config, "custom").unwrap();
+    let custom = profiles.resolve("custom", &query("p")).unwrap();
+    assert_eq!(custom.opt_level, "z");
+    assert_eq!(custom.debug, DebugInfo::Limited);
+    assert!(!custom.debug_assertions);
+    assert_eq!(profiles.dir_name("custom"), "custom");
+    // cargo's errors.
+    let error = layered("", config, "orphan").unwrap_err();
+    assert!(error.contains("missing an `inherits` directive"), "{error}");
+    let error = layered("", "[release]\ninherits = \"dev\"\n", "release").unwrap_err();
+    assert!(
+        error.contains("must not be specified in root profile"),
+        "{error}"
+    );
+    let error = layered("", config, "bad").unwrap_err();
+    assert!(error.contains("opt-level"), "{error}");
+    let error = layered("", config, "flags").unwrap_err();
+    assert!(error.contains("not supported yet"), "{error}");
+    // What the build does not use is not read.
+    assert!(layered("", "[bad]\nopt-level = 9\n", "dev").is_ok());
+    assert!(!layered("", "", "nope").unwrap().contains("nope"));
+}

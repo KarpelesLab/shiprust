@@ -22,14 +22,13 @@
 //! | linker | `target.<triple>.linker` (`CARGO_TARGET_<TRIPLE>_LINKER`), `target.<cfg>.linker` |
 //! | incremental | `CARGO_INCREMENTAL`, `build.incremental`, the profile |
 //! | compiler wrappers | `RUSTC_WRAPPER`, `build.rustc-wrapper`; `RUSTC_WORKSPACE_WRAPPER`, `build.rustc-workspace-wrapper` |
+//! | profiles | `Cargo.toml`, then the configuration, then `CARGO_PROFILE_<NAME>_<KEY>` ([`super::profile`]) |
 //! | offline | `--offline`, `--frozen`, `net.offline` |
 //!
 //! # What differs from cargo
 //!
 //! - A relative `build.target-dir` is taken from the current directory
 //!   (cargo: from the directory of the file that sets it).
-//! - `[profile]` tables of the configuration files (not of `Cargo.toml`)
-//!   are not applied: a warning says so.
 //! - `--artifact-dir` and `--future-incompat-report` are refused as not
 //!   supported yet, like what the command line parser refuses.
 //! - The line ``Locking N packages to latest compatible versions`` is not
@@ -236,12 +235,6 @@ pub fn prepare(
             "`--future-incompat-report` is not supported yet",
         ));
     }
-    if cfg.get("profile").is_some() {
-        shell.warning(
-            "`[profile]` tables in the cargo configuration are not supported yet and are \
-             ignored; set profiles in `Cargo.toml`",
-        );
-    }
 
     let toolchain = toolchain::select(&session.ctx)?;
     for warning in &toolchain.warnings {
@@ -255,7 +248,7 @@ pub fn prepare(
         unsafe { std::env::set_var(name, value) };
     }
 
-    let ws =
+    let mut ws =
         Workspace::load(&session.ctx.cwd, args.manifest_path.as_deref()).map_err(Failure::new)?;
     for warning in ws.warnings() {
         shell.warning(warning);
@@ -271,9 +264,7 @@ pub fn prepare(
         None if intent == Intent::Test => "test".to_string(),
         None => "dev".to_string(),
     };
-    if !ws.profiles.contains(&profile) {
-        return Err(Failure::new(format!("profile `{profile}` is not defined")));
-    }
+    super::profile::apply(cfg, &mut ws, &profile, shell)?;
 
     let target_dir = match &args.target_dir {
         Some(dir) => session.ctx.cwd.join(dir),

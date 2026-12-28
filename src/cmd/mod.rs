@@ -19,6 +19,7 @@
 //! A build that was interrupted ends with 128 plus the signal's number.
 
 mod compile;
+mod profile;
 mod report;
 mod run;
 mod select;

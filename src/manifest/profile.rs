@@ -1,9 +1,10 @@
 //! The `[profile.*]` tables and what they resolve to for one compilation.
 
-use super::Error;
 use super::table::{Diag, Tbl, expected};
+use super::{Error, Unsupported, Warning};
 use std::collections::BTreeMap;
-use toml::Value;
+use std::path::Path;
+use toml::{Table, Value};
 
 /// How much debug information to produce (`debug`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -128,6 +129,24 @@ impl RawProfile {
                 .merge(partial);
         }
     }
+
+    /// Puts the same profile of a higher layer (the configuration over the
+    /// manifest) on top: as [`RawProfile::merge`], and its `inherits` wins.
+    fn overlay(&mut self, over: &RawProfile) {
+        if over.inherits.is_some() {
+            self.inherits.clone_from(&over.inherits);
+        }
+        self.merge(over);
+    }
+}
+
+/// What the profiles of the configuration said besides their settings.
+#[derive(Debug, Default)]
+pub struct ConfigFindings {
+    /// What cargo warns about.
+    pub warnings: Vec<Warning>,
+    /// What is asked for and not done yet: the command must not go on.
+    pub unsupported: Vec<Unsupported>,
 }
 
 /// The unit a profile is resolved for.
@@ -243,6 +262,77 @@ impl Profiles {
                 .map_err(|message| tbl.err(name, message))?;
         }
         Ok(profiles)
+    }
+
+    /// Layers the profiles of the cargo configuration over the manifest's,
+    /// as cargo does: every profile the manifest declares takes the settings
+    /// the configuration gives for it, and the profile `requested` and those
+    /// it inherits from may be declared by the configuration alone (a custom
+    /// one then needs its `inherits`). A profile only the configuration has
+    /// and that the build does not use is not looked at.
+    ///
+    /// `source` gives the `[profile.<name>]` table of the configuration for
+    /// a name, with the environment's values in it, or `None`; `origin` is
+    /// what messages name as the file.
+    pub fn apply_config(
+        &mut self,
+        requested: &str,
+        origin: &Path,
+        source: &mut dyn FnMut(&str) -> Result<Option<Table>, String>,
+    ) -> Result<ConfigFindings, Error> {
+        let mut diag = Diag::new(origin);
+        let mut read = |name: &str, diag: &mut Diag| -> Result<Option<RawProfile>, Error> {
+            let fail =
+                |message: String| Error::new(origin, Some(format!("profile.{name}")), message);
+            let Some(table) = source(name).map_err(fail)? else {
+                return Ok(None);
+            };
+            check_name(name).map_err(fail)?;
+            let tbl = Tbl::new(origin, format!("profile.{name}"), &table);
+            // Keys cargo does not know are not reported in a configuration.
+            raw_profile(name, &tbl, diag).map(Some)
+        };
+        let declared: Vec<String> = self.raw.keys().cloned().collect();
+        for name in &declared {
+            if let Some(over) = read(name, &mut diag)?
+                && let Some(profile) = self.raw.get_mut(name)
+            {
+                profile.overlay(&over);
+            }
+        }
+        // The chain of the profile in use, through what the configuration
+        // alone declares.
+        let mut seen: Vec<String> = Vec::new();
+        let mut current = requested.to_string();
+        while !seen.contains(&current) && !matches!(current.as_str(), "debug" | "doc") {
+            seen.push(current.clone());
+            if !declared.contains(&current)
+                && let Some(profile) = read(&current, &mut diag)?
+            {
+                self.raw.insert(current.clone(), profile);
+            }
+            let parent = match current.as_str() {
+                "dev" | "release" => None,
+                name => self
+                    .raw
+                    .get(name)
+                    .and_then(|profile| profile.inherits.clone())
+                    .or_else(|| builtin_parent(name).map(str::to_string)),
+            };
+            match parent {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        if self.contains(requested) {
+            self.chain(requested).map_err(|message| {
+                Error::new(origin, Some(format!("profile.{requested}")), message)
+            })?;
+        }
+        Ok(ConfigFindings {
+            warnings: diag.warnings,
+            unsupported: diag.unsupported,
+        })
     }
 
     /// Whether `name` can be asked for: a built-in profile or one the
