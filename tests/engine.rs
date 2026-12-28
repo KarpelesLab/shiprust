@@ -227,6 +227,13 @@ fn rustc_rustdoc_and_timings() {
     assert!(said.stderr.contains("Generated"), "{}", said.stderr);
 }
 
+/// Whether `stderr` says that `src/lib.rs` got `count` (`2 fixes`), with
+/// the separator of the platform, as the compiler names the file.
+fn fixed(stderr: &str, count: &str) -> bool {
+    let sep = std::path::MAIN_SEPARATOR;
+    stderr.contains(&format!("Fixed src{sep}lib.rs ({count})"))
+}
+
 /// `ship fix` writes the compiler's suggestions into the sources, as
 /// `cargo fix` does, and only where version control allows.
 #[test]
@@ -253,11 +260,7 @@ fn fix_applies_suggestions() {
     );
 
     let said = ok(&mut sandbox.ship("p", &["fix", "--allow-no-vcs"]));
-    assert!(
-        said.stderr.contains("Fixed src/lib.rs (4 fixes)"),
-        "{}",
-        said.stderr
-    );
+    assert!(fixed(&said.stderr, "4 fixes"), "{}", said.stderr);
     // What `cargo fix` 1.101 leaves of the same file.
     let rustc_fixed = "use std::collections::HashSet;\n\n\
                        pub fn count(items: &[u32]) -> usize {\n    \
@@ -286,22 +289,14 @@ fn fix_applies_suggestions() {
         said.stderr
     );
     let said = ok(&mut sandbox.ship("q", &["fix", "--allow-dirty"]));
-    assert!(
-        said.stderr.contains("Fixed src/lib.rs (1 fix)"),
-        "{}",
-        said.stderr
-    );
+    assert!(fixed(&said.stderr, "1 fix"), "{}", said.stderr);
 
     if !tool("clippy-driver") {
         eprintln!("skipped: the toolchain has no clippy-driver");
         return;
     }
     let said = ok(&mut sandbox.ship("p", &["clippy", "--fix", "--allow-no-vcs"]));
-    assert!(
-        said.stderr.contains("Fixed src/lib.rs (2 fixes)"),
-        "{}",
-        said.stderr
-    );
+    assert!(fixed(&said.stderr, "2 fixes"), "{}", said.stderr);
     let clippy_fixed = "use std::collections::HashSet;\n\n\
                         pub fn count(items: &[u32]) -> usize {\n    \
                         let mut set = HashSet::new();\n    \
