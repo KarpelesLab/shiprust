@@ -62,6 +62,10 @@ pub fn default_dir(cfg: &Config, workspace_root: &Path) -> Result<PathBuf, Strin
     let Some(root) = ensure_root(cfg)? else {
         return Ok(in_tree);
     };
+    // One project, one directory, however it was reached: through a symbolic
+    // link, a Windows short name (`RUNNER~1`) or a verbatim prefix.
+    let canonical = std::fs::canonicalize(workspace_root);
+    let workspace_root = canonical.as_deref().unwrap_or(workspace_root);
     match project_dir(&root, workspace_root) {
         Ok(dir) => Ok(dir),
         Err(e) => {
