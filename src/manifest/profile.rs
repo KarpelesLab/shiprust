@@ -173,6 +173,9 @@ pub struct ProfileQuery<'a> {
 pub struct ProfileSettings {
     /// The profile these come from.
     pub name: String,
+    /// Whether the root of the profile's `inherits` chain is `release`
+    /// (and not `dev`): what a build script is told as `PROFILE`.
+    pub release: bool,
     /// `-C opt-level=`: `0`, `1`, `2`, `3`, `s` or `z`.
     pub opt_level: String,
     /// `-C debuginfo=`.
@@ -419,6 +422,7 @@ impl Profiles {
 
         let mut settings = ProfileSettings {
             name: name.to_string(),
+            release,
             opt_level: if release { "3" } else { "0" }.to_string(),
             debug: if release {
                 DebugInfo::None
@@ -760,18 +764,19 @@ fn partial(tbl: &Tbl<'_>, diag: &mut Diag) -> Result<Partial, Error> {
         );
     }
     out.rpath = tbl.bool("rpath")?;
-    for (key, what) in [
-        ("rustflags", "profile `rustflags`"),
-        ("trim-paths", "profile `trim-paths` settings"),
-        (
-            "hint-mostly-unused",
-            "profile `hint-mostly-unused` settings",
-        ),
-    ] {
-        if tbl.contains(key) {
-            tbl.ignore(key);
-            diag.unsupported(tbl.key(key), what);
-        }
+    // An unstable feature (`profile-rustflags`) that stable cargo refuses.
+    if tbl.contains("rustflags") {
+        tbl.ignore("rustflags");
+        diag.unsupported(tbl.key("rustflags"), "profile `rustflags`");
+    }
+    // Two more, which stable cargo reads and leaves without effect: the
+    // first in silence, the second with a warning.
+    if tbl.contains("trim-paths") {
+        tbl.ignore("trim-paths");
+    }
+    if tbl.contains("hint-mostly-unused") {
+        tbl.ignore("hint-mostly-unused");
+        diag.warn("ignoring `hint-mostly-unused` profile option");
     }
     Ok(out)
 }

@@ -146,8 +146,7 @@ itself.
 - `[replace]`.
 - `--timings`, `--unit-graph`, `--artifact-dir`, `--future-incompat-report`,
   `-Z` flags and `cargo-features`.
-- Profile `rustflags` and `trim-paths`, and package overrides given in the
-  environment (`CARGO_PROFILE_<NAME>_PACKAGE_...`).
+- Profile `rustflags` (unstable in cargo, which refuses it on stable too).
 - Artifact dependencies, several build scripts in one package, per-package
   targets, `metabuild`, path bases.
 - `ship install --registry` and `--index`, and installing a package of

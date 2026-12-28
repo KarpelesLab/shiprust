@@ -396,6 +396,7 @@ impl<'a> Builder<'a> {
             let base = self.base_profile(key.pkg, key.host_profile)?;
             profile = ProfileSettings {
                 name: base.name,
+                release: base.release,
                 opt_level: base.opt_level,
                 debug: base.debug,
                 debug_deferred: base.debug_deferred,

@@ -7,15 +7,17 @@
 //! `CARGO_PROFILE_<NAME>_<KEY>` variable goes over both (and under
 //! `--config`). A profile may be declared by the configuration alone.
 //!
+//! Nothing here reads `CARGO_PROFILE_<NAME>_PACKAGE_<SPEC>_<KEY>`: cargo has
+//! no package overrides in the environment either, and ignores such
+//! variables.
+//!
 //! # What differs from cargo
 //!
-//! - `CARGO_PROFILE_<NAME>_PACKAGE_<SPEC>_<KEY>` variables (package
-//!   overrides from the environment) are refused as not supported yet.
 //! - A key cargo does not know in a configuration profile is ignored
 //!   without a warning.
 
 use super::Failure;
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::manifest::Workspace;
 use crate::ui::Shell;
 use std::path::Path;
@@ -72,17 +74,6 @@ pub fn config_table(cfg: &Config, name: &str) -> Result<Option<Table>, String> {
         }
         None => Table::new(),
     };
-    let packages = format!("{}_", config::env_name(&format!("{path}.package")));
-    if let Some((variable, _)) = std::env::vars_os().find(|(variable, _)| {
-        variable
-            .to_str()
-            .is_some_and(|variable| variable.starts_with(&packages))
-    }) {
-        return Err(format!(
-            "package overrides from the environment (`{}`) are not supported yet",
-            variable.to_string_lossy()
-        ));
-    }
     for key in KEYS {
         if let Some(text) = cfg.cargo_env(&format!("{path}.{key}")) {
             table.insert(key.to_string(), typed(key, text));

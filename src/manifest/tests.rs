@@ -1887,6 +1887,7 @@ fn builtin_profiles() {
         dev,
         ProfileSettings {
             name: "dev".into(),
+            release: false,
             opt_level: "0".into(),
             debug: DebugInfo::Full,
             debug_deferred: false,
@@ -1917,6 +1918,7 @@ fn builtin_profiles() {
         dev
     );
     let bench = profiles.resolve("bench", &query("p")).unwrap();
+    assert!(bench.release && !test.release);
     assert_eq!(
         ProfileSettings {
             name: "release".into(),
@@ -2278,7 +2280,7 @@ fn profile_errors_and_warnings() {
 
     let ws = package(
         "prof-warn",
-        "[profile.test]\npanic = \"abort\"\n[profile.doc]\nopt-level = 1\n[profile.debug]\nopt-level = 1\n[profile.release]\nrustflags = [\"-C\", \"x\"]\n",
+        "[profile.test]\npanic = \"abort\"\n[profile.doc]\nopt-level = 1\n[profile.debug]\nopt-level = 1\n[profile.release]\nrustflags = [\"-C\", \"x\"]\ntrim-paths = \"all\"\nhint-mostly-unused = true\n",
     )
     .load()
     .unwrap();
@@ -2286,6 +2288,7 @@ fn profile_errors_and_warnings() {
         messages(&ws.root_warnings),
         [
             "profile `doc` is deprecated and has no effect",
+            "ignoring `hint-mostly-unused` profile option",
             "`panic` setting is ignored for `test` profile"
         ]
     );
@@ -2647,6 +2650,8 @@ rustflags = ["-g"]
     let profiles = layered("", config, "custom").unwrap();
     let custom = profiles.resolve("custom", &query("p")).unwrap();
     assert_eq!(custom.opt_level, "z");
+    // What its `inherits` chain starts from, whatever its settings.
+    assert!(custom.release);
     assert_eq!(custom.debug, DebugInfo::Limited);
     assert!(!custom.debug_assertions);
     assert_eq!(profiles.dir_name("custom"), "custom");

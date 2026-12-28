@@ -1101,13 +1101,8 @@ impl<'a> Invoker<'a> {
         set("OPT_LEVEL", of.profile.opt_level.clone().into());
         let debug = of.profile.debug != crate::manifest::DebugInfo::None;
         set("DEBUG", debug.to_string().into());
-        let release = match of.profile.name.as_str() {
-            "dev" | "test" | "doc" => false,
-            "release" | "bench" => true,
-            // A custom profile: whether its root is `release` is not
-            // something the profiles tell; an optimized one most likely is.
-            _ => of.profile.opt_level != "0",
-        };
+        // The root of the profile's `inherits` chain, as in cargo.
+        let release = of.profile.release;
         set("PROFILE", if release { "release" } else { "debug" }.into());
         set("RUSTC", self.rustc.clone().into());
         set("RUSTDOC", self.req.toolchain.rustdoc.clone().into());
