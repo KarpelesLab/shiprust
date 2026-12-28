@@ -1091,6 +1091,55 @@ fn a_library_that_fails_after_its_metadata() {
     assert_eq!(outcome.fresh, 3);
 }
 
+/// The processes of the build raise their `oom_score_adj`; the process
+/// that builds, which is the one `ship run` and `ship test` start the
+/// user's programs from, keeps its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn build_processes_raise_their_oom_score() {
+    const FILE: &str = "/proc/self/oom_score_adj";
+    let own = || fs::read_to_string(FILE).unwrap().trim().to_string();
+    let before = own();
+    if std::env::var_os("SHIP_OOM_SCORE_ADJ").is_some() || before.parse::<i64>().unwrap() >= 700 {
+        return;
+    }
+    let s = Scratch::new("build-oom");
+    s.write("Cargo.toml", WORKSPACE_TOML);
+    s.write(
+        "app/Cargo.toml",
+        &manifest("app", "1.0.0", "build = \"build.rs\"\n"),
+    );
+    s.write(
+        "app/build.rs",
+        "fn main() {\n    \
+         let score = std::fs::read_to_string(\"/proc/self/oom_score_adj\").unwrap();\n    \
+         println!(\"cargo::warning=oom score {}\", score.trim());\n}\n",
+    );
+    s.write("app/src/lib.rs", "pub fn f() {}\n");
+    let roots = vec![s.root("app", &[(TargetKind::Lib, "app", Mode::Build)])];
+    let mut req = s.request(vec![s.member("app", &[], &[])], roots);
+    let cfg = "[ship]\nnice = false\nionice = false\noom-score-adj = 700\n";
+    req.priority =
+        crate::prio::Priority::from_config(&crate::config::Config::from_toml(cfg).unwrap());
+    let (_, events) = ok_build(&req);
+    let text = events.text();
+    assert!(
+        text.contains("warning: app@1.0.0: oom score 700\n"),
+        "{text}"
+    );
+    assert_eq!(own(), before);
+
+    // Turned off, the processes are started as they always were.
+    fs::remove_dir_all(&s.target_dir).unwrap();
+    req.priority = crate::prio::Priority::unchanged();
+    let (_, events) = ok_build(&req);
+    let text = events.text();
+    assert!(
+        text.contains(&format!("warning: app@1.0.0: oom score {before}\n")),
+        "{text}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Plans for a canned compiler
 // ---------------------------------------------------------------------------

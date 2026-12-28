@@ -389,7 +389,7 @@ impl State<'_> {
 
         let mut cmd = invocation.command();
         cmd.stdin(Stdio::null()).stderr(Stdio::piped());
-        self.req.priority.lower_child(&mut cmd);
+        self.req.priority.build_child(&mut cmd);
         if let Some(jobserver) = ctx.jobserver() {
             jobserver.configure(&mut cmd);
         }
@@ -495,7 +495,7 @@ impl State<'_> {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        self.req.priority.lower_child(&mut cmd);
+        self.req.priority.build_child(&mut cmd);
         if let Some(jobserver) = ctx.jobserver() {
             jobserver.configure(&mut cmd);
         }

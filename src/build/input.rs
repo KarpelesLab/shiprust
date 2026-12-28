@@ -317,8 +317,9 @@ pub struct Request {
     /// The value of `CARGO` for the compiler and build scripts. `None` uses
     /// the running executable: `ship` stands in for cargo.
     pub cargo_exe: Option<PathBuf>,
-    /// The priority to start compilers and build scripts with, where a
-    /// process does not inherit it from `ship`
-    /// ([`crate::prio::Priority::lower_child`]).
+    /// What compilers and build scripts are started with
+    /// ([`crate::prio::Priority::build_child`]): the priority, where a
+    /// process does not inherit it from `ship`, and on Linux the
+    /// `oom_score_adj` they raise themselves to.
     pub priority: crate::prio::Priority,
 }

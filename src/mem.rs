@@ -21,11 +21,17 @@
 //!   jobs without halving the parallelism of a typical laptop.
 //!
 //! - `oom-score-adj` (`SHIP_OOM_SCORE_ADJ`): the Linux `oom_score_adj` of the
-//!   build, `0` to `1000`. Default `500`; `false` leaves it alone. When the
-//!   machine does run out of memory this makes the kernel kill a compiler,
-//!   which only has to be started again, before a browser or a desktop
-//!   session. It is only ever raised, and like the niceness it is inherited
-//!   by what `ship run` and `ship test` start. See [`raise_oom_score_adj`].
+//!   processes a build starts, `0` to `1000`. Default `500`; `false` leaves
+//!   it alone. When the machine does run out of memory this makes the
+//!   kernel kill a compiler, which only has to be started again, before a
+//!   browser or a desktop session. It is only ever raised. See
+//!   [`OomScore`].
+//!
+//!   It is given to the compilers and the build scripts, each as it is
+//!   started, and to what they start in turn (a linker, a C compiler). It
+//!   is not given to `ship` itself, nor to the program `ship run` becomes
+//!   or to the tests `ship test` runs: those are the user's programs, and
+//!   an unprivileged process cannot lower the value again.
 //!
 //! # Available memory
 //!
@@ -63,22 +69,68 @@ pub fn mem_per_job(cfg: &Config) -> Option<u64> {
     })
 }
 
-/// Raises the Linux `oom_score_adj` of this process, which every process it
-/// starts inherits, to `[ship] oom-score-adj` (default 500), unless it is
-/// that high already or the setting is `false`. Raising it needs no
-/// privilege; failing to is a warning. Does nothing on other systems.
+/// Does nothing, and is only kept for the callers it has.
+///
+/// It used to raise the `oom_score_adj` of `ship` itself, which everything
+/// `ship` starts inherited: the program of `ship run` and the tests of
+/// `ship test` as well, for good. The value is now given to the processes
+/// of the build alone, as each is started: see [`OomScore`], which
+/// [`crate::prio::Priority::from_config`] reads and
+/// [`crate::prio::Priority::build_child`] applies. A caller that builds
+/// through [`crate::build`] has nothing to do.
 pub fn raise_oom_score_adj(cfg: &Config) {
-    #[cfg(target_os = "linux")]
-    match parse_oom_score_adj(cfg.ship("oom-score-adj")) {
-        Ok(Some(adj)) => linux::raise_oom_score_adj(adj),
-        Ok(None) => {}
-        Err(shown) => {
-            warn(&format!("ignoring invalid [ship] oom-score-adj = {shown}"));
-            linux::raise_oom_score_adj(DEFAULT_OOM_SCORE_ADJ);
+    let _ = cfg;
+}
+
+/// The Linux `oom_score_adj` to give the processes a build starts: what
+/// `[ship] oom-score-adj` asks for. Nothing on other systems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OomScore {
+    /// The value to raise to; `None` leaves the processes alone.
+    adj: Option<u16>,
+}
+
+impl OomScore {
+    /// What the configuration asks for: `[ship] oom-score-adj`, 500 when
+    /// it is not set. A value that makes no sense is a warning (once per
+    /// run of `ship`), and the default is used. On systems other than
+    /// Linux the setting is not looked at.
+    pub fn from_config(cfg: &Config) -> OomScore {
+        #[cfg(target_os = "linux")]
+        {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            let adj = parse_oom_score_adj(cfg.ship("oom-score-adj")).unwrap_or_else(|shown| {
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    warn(&format!("ignoring invalid [ship] oom-score-adj = {shown}"));
+                }
+                Some(DEFAULT_OOM_SCORE_ADJ)
+            });
+            OomScore {
+                adj: adj.and_then(|adj| u16::try_from(adj).ok()),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cfg;
+            OomScore::default()
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = cfg;
+
+    /// Makes the process `cmd` starts raise its own `oom_score_adj` to
+    /// this value before it becomes the program, unless it is that high
+    /// already: the process and what it starts are the first to go when
+    /// memory runs out, and the process that starts it is left as it was.
+    /// Raising the value needs no privilege; if it cannot be done the
+    /// process starts all the same.
+    pub fn apply_to_child(&self, cmd: &mut std::process::Command) {
+        #[cfg(target_os = "linux")]
+        if let Some(adj) = self.adj {
+            linux::raise_in_child(cmd, adj);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (self.adj, cmd);
+    }
 }
 
 /// Where the available memory is read from: the system, or a function given
@@ -320,16 +372,71 @@ mod linux {
         headroom
     }
 
-    /// Raises the `oom_score_adj` of this process, which is inherited, to
-    /// `adj`. Raising it needs no privilege.
-    pub fn raise_oom_score_adj(adj: i64) {
-        const FILE: &str = "/proc/self/oom_score_adj";
-        let current = read(FILE).and_then(|t| t.trim().parse::<i64>().ok());
-        if current.is_some_and(|current| current >= adj) {
-            return;
+    /// Has the process `cmd` starts raise its `oom_score_adj` to `adj`,
+    /// between the fork and the exec.
+    pub fn raise_in_child(cmd: &mut std::process::Command, adj: u16) {
+        use std::os::unix::process::CommandExt;
+        // The text is made here: the child must not allocate.
+        let mut text = [0u8; 5];
+        let mut len = 0;
+        for digit in adj.to_string().bytes().take(text.len()) {
+            text[len] = digit;
+            len += 1;
         }
-        if let Err(e) = fs::write(FILE, adj.to_string()) {
-            super::warn(&format!("cannot set oom_score_adj to {adj}: {e}"));
+        // SAFETY: the closure runs in the forked child, where only
+        // async-signal-safe things may be done: it makes four system
+        // calls on a file it opens itself, with buffers on its stack, and
+        // neither allocates nor takes a lock.
+        unsafe {
+            cmd.pre_exec(move || {
+                raise_own(&text[..len]);
+                Ok(())
+            });
+        }
+    }
+
+    /// Raises the `oom_score_adj` of the calling process to the number
+    /// written in `text`, unless it is that high already. Async-signal-
+    /// safe; what fails is left at that.
+    fn raise_own(text: &[u8]) {
+        use oscall::raw::linux::syscall;
+        const FILE: &[u8] = b"/proc/self/oom_score_adj\0";
+        const AT_FDCWD: usize = -100isize as usize;
+        const O_RDWR: usize = 0o2;
+        const O_CLOEXEC: usize = 0o2000000;
+        let number = |digits: &[u8]| -> Option<i64> {
+            let (negative, digits) = match digits.split_first() {
+                Some((b'-', rest)) => (true, rest),
+                _ => (false, digits),
+            };
+            let mut value: i64 = 0;
+            let mut any = false;
+            for &byte in digits {
+                if !byte.is_ascii_digit() {
+                    break;
+                }
+                value = value * 10 + i64::from(byte - b'0');
+                any = true;
+            }
+            any.then_some(if negative { -value } else { value })
+        };
+        // SAFETY: openat is given a NUL-terminated path; read and write
+        // get buffers of this frame with their lengths; the descriptor is
+        // the one just opened and is closed before returning.
+        unsafe {
+            let Ok(fd) = syscall!(OPENAT, AT_FDCWD, FILE.as_ptr() as usize, O_RDWR | O_CLOEXEC)
+            else {
+                return;
+            };
+            let mut current = [0u8; 16];
+            let read = syscall!(READ, fd, current.as_mut_ptr() as usize, current.len());
+            let current = read.ok().and_then(|n| number(&current[..n.min(16)]));
+            // Only ever raised: a value that is as high already, or that
+            // cannot be read, is left alone.
+            if matches!((current, number(text)), (Some(now), Some(wanted)) if now < wanted) {
+                let _ = syscall!(WRITE, fd, text.as_ptr() as usize, text.len());
+            }
+            let _ = syscall!(CLOSE, fd);
         }
     }
 }
@@ -433,6 +540,67 @@ HugePages_Total:       0
             Err("-100".into())
         );
         assert_eq!(parse_oom_score_adj(s("1001")), Err("1001".into()));
+    }
+
+    #[test]
+    fn oom_score_setting() {
+        if std::env::var_os("SHIP_OOM_SCORE_ADJ").is_some() {
+            return;
+        }
+        let score = |text| OomScore::from_config(&Config::from_toml(text).unwrap());
+        let off = OomScore::default();
+        assert_eq!(off.adj, None);
+        assert_eq!(score("[ship]\noom-score-adj = false\n"), off);
+        if cfg!(target_os = "linux") {
+            assert_eq!(score("").adj, Some(500));
+            assert_eq!(score("[ship]\noom-score-adj = 300\n").adj, Some(300));
+            assert_eq!(score("[ship]\noom-score-adj = 'x'\n").adj, Some(500));
+        } else {
+            assert_eq!(score("[ship]\noom-score-adj = 300\n"), off);
+        }
+    }
+
+    /// The value is raised in the process started and nowhere else: not in
+    /// this one, which is where `ship run` and `ship test` start the
+    /// user's programs from.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn oom_score_is_raised_in_the_child_only() {
+        use std::process::Command;
+        const FILE: &str = "/proc/self/oom_score_adj";
+        let own = || -> i64 {
+            std::fs::read_to_string(FILE)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let child = |score: OomScore| -> i64 {
+            let mut cmd = Command::new("cat");
+            cmd.arg(FILE);
+            score.apply_to_child(&mut cmd);
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+        };
+        let before = own();
+        // Nothing asked: inherited as it is.
+        assert_eq!(child(OomScore::default()), before);
+        // Never lowered.
+        if before > 0 {
+            let lower = u16::try_from(before - 1).unwrap();
+            assert_eq!(child(OomScore { adj: Some(lower) }), before);
+        }
+        // Raised, in the child.
+        if before < 1000 {
+            let higher = u16::try_from((before + 1).max(500)).unwrap();
+            assert_eq!(child(OomScore { adj: Some(higher) }), i64::from(higher));
+            assert_eq!(child(OomScore { adj: Some(1000) }), 1000);
+        }
+        // What the driver still calls changes nothing here.
+        raise_oom_score_adj(&Config::from_toml("[ship]\noom-score-adj = 1000\n").unwrap());
+        assert_eq!(own(), before);
+        assert_eq!(child(OomScore::default()), before);
     }
 
     #[cfg(target_os = "linux")]

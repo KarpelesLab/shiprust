@@ -75,11 +75,14 @@ enum IoPrio {
 const DEFAULT_IONICE: IoPrio = IoPrio::Idle;
 
 /// The priority to give a build: what `[ship] nice` and `[ship] ionice`
-/// ask for.
+/// ask for, and for the processes of the build themselves, which are the
+/// ones to go first when memory runs out, `[ship] oom-score-adj`
+/// ([`crate::mem::OomScore`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Priority {
     nice: Option<i32>,
     ionice: Option<IoPrio>,
+    oom: crate::mem::OomScore,
 }
 
 impl Priority {
@@ -94,6 +97,7 @@ impl Priority {
                 Some(DEFAULT_IONICE),
                 parse_ionice,
             ),
+            oom: crate::mem::OomScore::from_config(cfg),
         }
     }
 
@@ -125,6 +129,17 @@ impl Priority {
         {
             warn(&format!("cannot set I/O priority: {e}"));
         }
+    }
+
+    /// Prepares a process of the build itself, a compiler or a build
+    /// script: [`Priority::lower_child`], and on Linux the process raises
+    /// its `oom_score_adj` before it becomes the program
+    /// ([`crate::mem::OomScore::apply_to_child`]). Not for the programs
+    /// of the user (`ship run`, the tests of `ship test`), which keep the
+    /// score `ship` was started with: `lower_child` is the one for those.
+    pub fn build_child(&self, cmd: &mut Command) {
+        self.lower_child(cmd);
+        self.oom.apply_to_child(cmd);
     }
 
     /// Gives a process about to be started this priority, where it is not
@@ -428,7 +443,7 @@ mod tests {
         let wanted = before + 1;
         let priority = Priority {
             nice: Some(wanted),
-            ionice: None,
+            ..Priority::default()
         };
         let (inside, child) = std::thread::spawn(move || {
             priority.lower_self();
