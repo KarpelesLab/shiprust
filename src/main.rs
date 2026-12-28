@@ -14,9 +14,12 @@
 // The build engine is being written; drop this once the pieces are joined.
 #![allow(dead_code)]
 
+mod build;
 mod cfgexpr;
+mod cli;
 mod config;
 mod gc;
+mod git;
 mod install;
 mod json;
 mod lock;
@@ -24,11 +27,13 @@ mod manifest;
 mod mem;
 mod prio;
 mod registry;
+mod resolve;
 mod rustc;
 mod sched;
 mod semver;
 mod target;
 mod toolchain;
+mod ui;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
