@@ -162,12 +162,18 @@ pub struct ActivePackage {
     pub features: Vec<String>,
     /// Its enabled dependencies that apply to the platform of `context`
     /// (of the host, for the `Build` ones), one entry per declaration, in
-    /// the order of the manifest.
+    /// the order of the package's summary (not the manifest's).
     pub deps: Vec<ActiveDep>,
 }
 
 /// The packages of a build with their features: the result of
 /// [`resolve_features`].
+///
+/// It is a superset of what gets compiled: the build planner walks it
+/// from the roots it builds, following the `Dev` dependencies of the
+/// roots only when it builds their tests. A member that is a procedural
+/// macro has a `Target` entry that a planner building only its library
+/// never reaches.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Activation {
     /// The selected members, in workspace order. A member that is a

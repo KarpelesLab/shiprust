@@ -78,6 +78,14 @@ impl Locks {
     }
 }
 
+/// What the candidates of a dependency depend on: where it looks, the
+/// requirement and the version the lock file has for it.
+type CandidateKey = (Lid, Option<String>, Option<Version>);
+
+/// What the dependencies of a package depend on: the package, the features
+/// asked of it and whether its dev-dependencies count.
+type BuiltKey = (Pkg, Option<Rc<BTreeSet<String>>>, bool);
+
 /// Every summary a resolution has seen, and the candidates of each
 /// dependency.
 pub(super) struct Pool<'s, 'a> {
@@ -98,7 +106,7 @@ pub(super) struct Pool<'s, 'a> {
     cache_tried: HashSet<PackageId>,
     /// The candidates of a requirement: by listing, requirement text
     /// (`None` for "any version") and locked version.
-    candidates: HashMap<(Lid, Option<String>, Option<Version>), Rc<Vec<Pkg>>>,
+    candidates: HashMap<CandidateKey, Rc<Vec<Pkg>>>,
     /// What a search needed and nobody fetched yet, with who asked.
     missing: BTreeMap<(Location, String), String>,
 }
@@ -452,7 +460,7 @@ struct Backtrack {
 struct Search<'p, 's, 'a> {
     pool: &'p mut Pool<'s, 'a>,
     state: State,
-    built: HashMap<(Pkg, Option<Rc<BTreeSet<String>>>, bool), Result<Rc<Built>, BuildError>>,
+    built: HashMap<BuiltKey, Result<Rc<Built>, BuildError>>,
 }
 
 impl<'p, 's, 'a> Search<'p, 's, 'a> {
@@ -921,7 +929,8 @@ impl<'p, 's, 'a> Search<'p, 's, 'a> {
             }
             let mut message = format!(
                 "failed to select a version for the requirement `{} = \"{}\"`{locked}\n",
-                dep.package, dep.req_text
+                dep.package,
+                dep.req_display()
             );
             let yanked: Vec<Pkg> = all
                 .iter()
@@ -955,7 +964,7 @@ impl<'p, 's, 'a> Search<'p, 's, 'a> {
              the requirements `{}`{locked} are: {}",
             dep.package,
             self.describe_path(parent),
-            dep.req_text,
+            dep.req_display(),
             versions(&info.candidates, 20)
         );
         for (&pkg, reason) in conflicts {

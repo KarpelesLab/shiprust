@@ -166,12 +166,21 @@ impl Dep {
         }
     }
 
+    /// The requirement in its canonical form (`^1` for `1`), as cargo's
+    /// messages show it.
+    pub fn req_display(&self) -> String {
+        match &self.req {
+            Some(req) => req.to_string(),
+            None => "*".to_string(),
+        }
+    }
+
     /// `name = "req"`, as error messages show a dependency.
     pub fn display_req(&self) -> String {
         if self.location.is_path() && self.req.is_none() {
             format!("path dependency `{}`", self.package)
         } else {
-            format!("dependency `{} = \"{}\"`", self.package, self.req_text)
+            format!("dependency `{} = \"{}\"`", self.package, self.req_display())
         }
     }
 }
