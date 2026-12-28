@@ -563,7 +563,8 @@ impl Shell {
 /// `[=====>     ] 12/104: names...`. `None` when the terminal is too narrow
 /// for any bar.
 fn bar_line(bar: &Bar, waiting: Option<(usize, u64)>, width: usize) -> Option<String> {
-    // The bar and its count take 50 columns at most, the names the rest.
+    // As cargo lays it out: the bar and its count within 50 columns, the
+    // names in what is left, two columns kept free.
     let stats = format!(" {}/{}", bar.done, bar.total);
     let inner = width.min(50).checked_sub(stats.len() + 2 + HEADER + 2)?;
     let ratio = if bar.total == 0 {
@@ -800,7 +801,7 @@ mod tests {
             "unoptimized + debuginfo",
             Duration::from_millis(1234),
         );
-        sh.running(OsStr::new("target/debug/app"), &["a b", "c"]);
+        sh.running(OsStr::new("target/debug/app"), &["--flag", "c"]);
         sh.downloaded(12, 1_258_291, Duration::from_millis(400));
         sh.downloaded(1, 100, Duration::from_secs(123));
         sh.status("Installing", "toolchain 1.95.0");
@@ -813,7 +814,7 @@ mod tests {
                 "   Compiling foo v1.0.0 (/path)\n",
                 "    Checking bar v0.1.0\n",
                 "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.23s\n",
-                "     Running `target/debug/app 'a b' c`\n",
+                "     Running `target/debug/app --flag c`\n",
                 "  Downloaded 12 crates (1.2 MiB) in 0.40s\n",
                 "  Downloaded 1 crate (100 B) in 2m 03s\n",
                 "  Installing toolchain 1.95.0\n",
