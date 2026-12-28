@@ -7,7 +7,7 @@
 //! # `ship gc`
 //!
 //! ```text
-//! ship gc [--all] [--max-age <duration>] [--max-size <size>]
+//! ship gc [--all | --cache] [--max-age <duration>] [--max-size <size>]
 //!         [--target-dir <dir>] [--dry-run] [-q]
 //! ```
 //!
@@ -16,7 +16,12 @@
 //!   made for the project under the target root, else `target` next to the
 //!   nearest `Cargo.toml` that has one.
 //! - `--all` cleans every project directory under the target root instead,
-//!   and removes those whose project no longer exists.
+//!   and removes those whose project no longer exists; then the caches of
+//!   what `ship` downloaded, as `--cache` does, with the configured limits.
+//! - `--cache` cleans only those caches (`$CARGO_HOME/ship`: registry
+//!   index, crate files and unpacked sources, git repositories and
+//!   checkouts): see the `cache` module. `--max-age` and `--max-size` are
+//!   then limits for the caches.
 //! - `--max-age <duration>` removes what was not used for that long
 //!   (`12h`, `7d`, `2w`; a bare number is days). Default: `[ship] gc-max-age`.
 //! - `--max-size <size>` then removes the least recently used artifacts until
@@ -39,6 +44,9 @@
 //! | `gc-max-age`   | `"7d"`  | remove artifacts not used for this long        |
 //! | `gc-max-size`  | unset   | then remove the oldest until under this size   |
 //! | `target-root`  | `<tmp>/ship` | where the per-project directories live    |
+//! | `gc-cache-src-max-age` | `"30d"` | remove unpacked sources not used for this long |
+//! | `gc-cache-max-age` | `"90d"` | remove downloads not used for this long    |
+//! | `gc-cache-max-size` | unset | then remove the oldest until under this size |
 //!
 //! # Automatic cleanup
 //!
@@ -112,6 +120,8 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, SystemTime};
 use toctou::{Dir, OpenOptions, Resolve, Symlinks};
 
+mod cache;
+
 /// Its modification time is when the last automatic cleanup started.
 const STAMP_FILE: &str = ".ship-gc-stamp";
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(7 * 86400);
@@ -138,7 +148,11 @@ Remove old build artifacts
 Usage: ship gc [OPTIONS]
 
 Options:
-      --all                Clean every project under the target root
+      --all                Clean every project under the target root, and
+                           the caches of what ship downloaded
+      --cache              Clean only the caches of what ship downloaded
+                           (registry and git) [default ages: 30d for unpacked
+                           sources, 90d for downloads]
       --max-age <DURATION> Remove what was not used for this long, such as
                            12h, 7d or 2w [default: 7d, or `[ship] gc-max-age`]
       --max-size <SIZE>    Then remove the least recently used artifacts until
@@ -1024,6 +1038,7 @@ fn current_project(ctx: &Ctx, explicit: Option<&Path>) -> Result<Plan, String> {
 #[derive(Debug, Default, PartialEq)]
 struct Args {
     all: bool,
+    cache: bool,
     max_age: Option<Duration>,
     max_size: Option<u64>,
     target_dir: Option<PathBuf>,
@@ -1056,6 +1071,7 @@ fn parse_args(args: &[OsString]) -> Result<Args, String> {
         };
         match name {
             "--all" => out.all = true,
+            "--cache" => out.cache = true,
             "--dry-run" | "-n" => out.dry_run = true,
             "--quiet" | "-q" => out.quiet = true,
             "--background" => out.background = true,
@@ -1082,6 +1098,9 @@ fn parse_args(args: &[OsString]) -> Result<Args, String> {
     }
     if out.all && out.target_dir.is_some() {
         return Err("`--all` and `--target-dir` cannot be used together".into());
+    }
+    if out.cache && (out.all || out.target_dir.is_some()) {
+        return Err("`--cache` cannot be used with `--all` or `--target-dir`".into());
     }
     Ok(out)
 }
@@ -1172,6 +1191,39 @@ pub fn main(ctx: &Ctx, args: &[OsString]) -> Result<ExitCode, String> {
     let mut opts = Options::new(max_age, max_size);
     opts.dry_run = args.dry_run;
 
+    // The caches: alone with `--cache`, after the projects with `--all`.
+    let cfg = &ctx.cfg;
+    let age = |key: &str| setting(cfg, key, parse_duration);
+    let cache_opts = cache::Options {
+        src_max_age: match args.max_age.filter(|_| args.cache) {
+            Some(age) => age,
+            None => age("gc-cache-src-max-age")?.unwrap_or(cache::DEFAULT_SRC_MAX_AGE),
+        },
+        max_age: match args.max_age.filter(|_| args.cache) {
+            Some(age) => age,
+            None => age("gc-cache-max-age")?.unwrap_or(cache::DEFAULT_MAX_AGE),
+        },
+        max_size: match args.max_size.filter(|_| args.cache) {
+            Some(size) => Some(size),
+            None => setting(cfg, "gc-cache-max-size", parse_size)?,
+        },
+        dry_run: args.dry_run,
+    };
+    let clean_cache = || {
+        let Some(root) = crate::config::cargo_home().map(|home| home.join("ship")) else {
+            return;
+        };
+        if let Some(stats) = cache::clean(&root, &cache_opts)
+            && !quiet
+        {
+            println!("{}", describe(&root, &stats, cache_opts.dry_run));
+        }
+    };
+    if args.cache {
+        clean_cache();
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let found = if args.all {
         all_projects(&ctx.cfg)
     } else {
@@ -1206,6 +1258,9 @@ pub fn main(ctx: &Ctx, args: &[OsString]) -> Result<ExitCode, String> {
         total.freed += stats.freed;
         total.kept += stats.kept;
         total.errors += stats.errors;
+    }
+    if args.all {
+        clean_cache();
     }
     if args.all && !quiet {
         let freed = if opts.dry_run { "would free" } else { "freed" };

@@ -155,6 +155,9 @@ gc-max-size = "200G"
 | `gc-interval` | `"1d"` | At most one automatic cleanup per interval. |
 | `gc-max-age` | `"7d"` | Remove artifacts not used for this long. |
 | `gc-max-size` | unset | Then remove the least recently used artifacts until under this size. |
+| `gc-cache-src-max-age` | `"30d"` | Remove unpacked crate sources and git checkouts not used for this long. |
+| `gc-cache-max-age` | `"90d"` | Remove downloads (crate files, index files, git repositories) not used for this long. |
+| `gc-cache-max-size` | unset | Then remove the least recently used cache entries until under this size. |
 | `rustc` | unset | Path of the compiler to use, instead of selecting a toolchain. |
 | `auto-install` | `true` | Download a toolchain that is asked for and is not installed. |
 | `toolchain-profile` | `"default"` | What to install: `minimal` is rustc, cargo and rust-std; `default` adds clippy and rustfmt. |
@@ -203,7 +206,12 @@ that goes through every project under the root and removes:
 - artifacts not used (read or written) for `gc-max-age`;
 - then, if `gc-max-size` is set, the least recently used artifacts until the
   total is under it (nothing used in the last hour);
-- the whole directory of a project whose source no longer exists.
+- the whole directory of a project whose source no longer exists;
+- from the caches of what `ship` downloaded (`$CARGO_HOME/ship`), unpacked
+  sources not used for `gc-cache-src-max-age` and downloads not used for
+  `gc-cache-max-age`, then the least recently used until under
+  `gc-cache-max-size` if it is set. What another `ship` is downloading or
+  unpacking is left alone. `ship gc --cache` does this alone.
 
 Artifacts that only make sense together, such as a build script's output and
 the record that it ran, are removed together, so a cleanup only ever causes a
