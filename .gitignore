@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+*.pdb
+.*.swp
+
+# Claude Code session/worktree state
+.claude/

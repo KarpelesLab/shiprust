@@ -1,0 +1,18 @@
+[package]
+name = "shiprust"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "ship: a drop-in replacement for cargo, with improvements."
+repository = "https://github.com/KarpelesLab/shiprust"
+license = "MIT"
+readme = "README.md"
+keywords = ["cargo", "build", "cli"]
+categories = ["command-line-utilities", "development-tools::cargo-plugins"]
+exclude = [".github"]
+
+[[bin]]
+name = "ship"
+path = "src/main.rs"
+
+[dependencies]
