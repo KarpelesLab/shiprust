@@ -41,8 +41,8 @@ itself.
 ## What works
 
 - `ship build`, `ship check`, `ship run`, `ship test`, `ship bench`,
-  `ship clippy`, `ship fmt`, `ship clean`, `ship update`, with cargo's
-  output and exit statuses.
+  `ship doc`, `ship clippy`, `ship fmt`, `ship clean`, `ship update`, with
+  cargo's output and exit statuses.
 - Package selection: `-p`, `--workspace`, `--exclude`, default members,
   `--manifest-path`. `-p` takes cargo's package ID specs (`name`,
   `name@1.2`, a URL) and may name a dependency; `*` and `?` match workspace
@@ -57,6 +57,10 @@ itself.
 - `--target <triple>` and `build.target` (one target per build).
 - `-j`, `--keep-going`, `--locked`, `--offline`, `--frozen`, `--target-dir`,
   `-v`, `-q`, `--color`, `--message-format short`, `-C`, `--config`.
+- `--message-format json` (and `json-diagnostic-short`,
+  `json-diagnostic-rendered-ansi`, `json-render-diagnostics`): cargo's
+  messages on standard output, for `build`, `check`, `test`, `bench`,
+  `clippy` and `doc`.
 - Dependencies from crates.io (sparse index, no credentials), from a path,
   and from git (anonymous HTTPS, shallow fetch, submodules; no SSH and no
   credentials). `Cargo.lock` is read, and written when it changes.
@@ -66,13 +70,18 @@ itself.
   `build.target-dir`, `RUSTC_WRAPPER`.
 - `ship run`: cargo's choice of the binary (`--bin`, `--example`,
   `default-run`), arguments after `--`.
-- `ship test`: unit and integration tests, a test name filter, arguments
-  after `--`, `--no-run`, `--no-fail-fast`.
+- `ship test`: unit and integration tests, then the documentation tests
+  (`--doc` for those alone), a test name filter, arguments after `--`,
+  `--no-run`, `--no-fail-fast`. Tests and benchmarks run through
+  `target.<triple>.runner` when there is one.
+- `ship doc`: the selected packages and their dependencies, `--no-deps`,
+  `--document-private-items`, `--open`, `RUSTDOCFLAGS` and
+  `build.rustdocflags`. Documentation that is up to date is not made again.
 - `ship bench`: the `bench` profile, `--bench` passed to the benchmarks, a
   name filter, arguments after `--`, `--no-run`, `--no-fail-fast`.
 - `ship clippy`: `ship check` through the toolchain's `clippy-driver`, lint
-  arguments after `--`, `--no-deps`. Its results are kept in a `clippy`
-  directory of the target directory, apart from those of `ship check`.
+  arguments after `--`, `--no-deps`. What is not a workspace member is
+  checked once for `ship check` and `ship clippy`.
 - `ship fmt`: the toolchain's `rustfmt` on the targets of the workspace
   members, `--check`, `--all`, `-p`, arguments after `--`. Nothing is
   compiled.
@@ -88,9 +97,8 @@ itself.
 
 ## Not supported yet
 
-- Every other cargo command (`doc`, `install`, `publish`, `add`, `tree`,
-  `metadata`, `fix`, ...): ``ship: `doc` is not supported yet``.
-- Documentation tests. `ship test` says so and runs the other tests.
+- Every other cargo command (`install`, `publish`, `add`, `tree`,
+  `metadata`, `fix`, ...): ``ship: `fix` is not supported yet``.
 - `-p` naming a dependency that the selected workspace members do not
   build (an optional one that is off, one for another platform).
 - `ship clippy --fix`, `ship fmt --message-format`, `ship update
@@ -101,13 +109,13 @@ itself.
   authentication.
 - Git dependencies over SSH or with credentials.
 - `[patch]` and `[replace]`.
-- `--message-format json`, `--timings`, `--unit-graph`, `--artifact-dir`,
-  `--future-incompat-report`, `-Z` flags and `cargo-features`.
+- `--timings`, `--unit-graph`, `--artifact-dir`, `--future-incompat-report`,
+  `-Z` flags and `cargo-features`.
 - Profile `rustflags` and `trim-paths`, and package overrides given in the
   environment (`CARGO_PROFILE_<NAME>_PACKAGE_...`).
 - Artifact dependencies, several build scripts in one package, per-package
   targets, `metabuild`, path bases.
-- `target.<triple>.runner` (`ship run` and `ship test` refuse to run), the
+- `target.<triple>.runner` for `ship run` (it refuses to run), the
   `[alias]` table.
 
 ## Configuration
