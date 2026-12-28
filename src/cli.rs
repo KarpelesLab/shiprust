@@ -1347,7 +1347,6 @@ enum Id {
     BuildDep,
     NoVerify,
     NoMetadata,
-    AllowDirty,
     ExcludeLockfile,
     Token,
     Limit,
