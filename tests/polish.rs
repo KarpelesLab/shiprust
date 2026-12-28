@@ -164,3 +164,46 @@ fn aliases_use_the_configuration_of_the_command() {
          command\n"
     );
 }
+
+/// `ship metadata` writes the `metadata` tables as cargo does, keys in
+/// the order of the manifest, and `build_directory` from
+/// `build.build-dir`.
+#[test]
+fn metadata_keeps_the_order_of_the_manifest() {
+    let sandbox = Sandbox::new("polish-metadata");
+    sandbox.write(
+        "ws/Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n\n[workspace.metadata]\nzeta = 1\n\
+         alpha = { y = 1, x = [ { b = 1, a = 2 } ] }\n\n[workspace.metadata.mid]\nk = \"v\"\n",
+    );
+    sandbox.package(
+        "ws/app",
+        "app",
+        "\n[package.metadata]\nzz = true\naa = 1.5\n\n[package.metadata.docs.rs]\n\
+         features = [\"x\"]\nall = true\n\n[package.metadata.b]\nd = 2020-01-01\nc = 0x10\n",
+    );
+    sandbox.write("ws/app/src/lib.rs", "");
+    let args = ["metadata", "--format-version", "1", "--no-deps"];
+    let said = ok(&mut sandbox.ship("ws", &args));
+    for expected in [
+        "\"metadata\":{\"zz\":true,\"aa\":1.5,\"docs\":{\"rs\":{\"features\":[\"x\"],\"all\":true}},\
+         \"b\":{\"d\":{\"$__toml_private_datetime\":\"2020-01-01\"},\"c\":16}}",
+        "\"metadata\":{\"zeta\":1,\"alpha\":{\"y\":1,\"x\":[{\"b\":1,\"a\":2}]},\"mid\":{\"k\":\"v\"}}",
+    ] {
+        assert!(said.stdout.contains(expected), "{}", said.stdout);
+    }
+    let json = |path: std::path::PathBuf| path.display().to_string().replace('\\', "\\\\");
+    sandbox.write("ws/.cargo/config.toml", "[build]\nbuild-dir = \"bd\"\n");
+    let said = ok(&mut sandbox.ship("ws/app", &args));
+    let expected = format!(
+        "\"build_directory\":\"{}\"",
+        json(sandbox.path("ws").join("bd"))
+    );
+    assert!(said.stdout.contains(&expected), "{}", said.stdout);
+    let said = ok(sandbox
+        .ship("ws/app", &args)
+        .env("CARGO_BUILD_BUILD_DIR", "{workspace-root}/out"));
+    let out = format!("{}/out", sandbox.path("ws").display());
+    let expected = format!("\"build_directory\":\"{}\"", json(out.into()));
+    assert!(said.stdout.contains(&expected), "{}", said.stdout);
+}

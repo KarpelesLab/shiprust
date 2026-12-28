@@ -14,12 +14,19 @@
 //! - `target_directory` is where `ship` builds this workspace
 //!   ([`crate::target`]), so not `<workspace>/target` by default.
 //!
+//! - `build_directory` is what `build.build-dir` of the configuration
+//!   (`CARGO_BUILD_BUILD_DIR`) names, with cargo's `{workspace-root}` and
+//!   `{cargo-cache-home}` filled in; the target directory without it.
+//! - The `metadata` tables come out as cargo writes them: their keys in
+//!   the order of the manifest, a date as cargo's
+//!   `{"$__toml_private_datetime": ".."}`.
+//!
 //! # What differs from cargo
 //!
-//! - `build_directory` is always the target directory (`build.build-dir`
-//!   is not read).
-//! - The keys of the `metadata` tables come out sorted; cargo keeps the
-//!   order of the manifest.
+//! - `{workspace-path-hash}` in `build.build-dir` is refused: the hash is
+//!   cargo's own.
+//! - `build_directory` is only reported: `ship` builds everything in the
+//!   target directory, whatever `build.build-dir` says.
 
 use super::deps::{self, Platform};
 use super::{Failure, Outcome, Session};
@@ -33,8 +40,9 @@ use crate::resolve::{
 use crate::semver::VersionReq;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use toml::de::{DeTable, DeValue};
 
 /// A JSON value, with the keys of an object in the order given.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,22 +127,84 @@ impl Json {
     }
 }
 
-/// A TOML value as JSON, the way cargo turns `[package.metadata]` over.
-fn from_toml(value: &toml::Value) -> Json {
+/// A TOML value as JSON, the way cargo turns `[package.metadata]` over:
+/// the keys of a table in the order they are written, which `written`
+/// (the same value, parsed with the place of everything) knows, and a
+/// date as the table cargo's TOML reader makes of it.
+fn from_toml(value: &toml::Value, written: Option<&DeValue<'_>>) -> Json {
     match value {
         toml::Value::String(text) => Json::str(text.as_str()),
         toml::Value::Integer(n) => Json::Int(*n),
         toml::Value::Float(f) => Json::Float(*f),
         toml::Value::Boolean(b) => Json::Bool(*b),
-        toml::Value::Datetime(date) => Json::Str(date.to_string()),
-        toml::Value::Array(items) => Json::Array(items.iter().map(from_toml).collect()),
-        toml::Value::Table(table) => Json::Map(
-            table
-                .iter()
-                .map(|(key, value)| (key.clone(), from_toml(value)))
-                .collect(),
-        ),
+        toml::Value::Datetime(date) => Json::Map(vec![(
+            "$__toml_private_datetime".to_string(),
+            Json::Str(date.to_string()),
+        )]),
+        toml::Value::Array(items) => {
+            let written = match written {
+                Some(DeValue::Array(written)) if written.len() == items.len() => Some(written),
+                _ => None,
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let written = written.and_then(|list| list.get(index));
+                out.push(from_toml(item, written.map(|value| value.get_ref())));
+            }
+            Json::Array(out)
+        }
+        toml::Value::Table(table) => {
+            let mut keys: Vec<(usize, &String, Option<&DeValue<'_>>)> =
+                table.keys().map(|key| (usize::MAX, key, None)).collect();
+            if let Some(DeValue::Table(written)) = written {
+                for (key, value) in written.iter() {
+                    let name: &str = key.get_ref().as_ref();
+                    if let Some(entry) = keys.iter_mut().find(|(_, known, _)| *known == name) {
+                        entry.0 = key.span().start;
+                        entry.2 = Some(value.get_ref());
+                    }
+                }
+            }
+            // Stable: the keys nothing places stay sorted.
+            keys.sort_by_key(|(at, _, _)| *at);
+            Json::Map(
+                keys.into_iter()
+                    .map(|(_, key, written)| (key.clone(), from_toml(&table[key], written)))
+                    .collect(),
+            )
+        }
     }
+}
+
+/// The `metadata` table under `section` (`package`, `workspace`) of a
+/// manifest, as JSON; `Null` without one.
+fn metadata_of(text: &str, sections: &[&str]) -> Json {
+    let Ok(table) = text.parse::<toml::Table>() else {
+        return Json::Null;
+    };
+    let parsed = DeTable::parse(text).ok();
+    let section = sections.iter().find(|name| table.contains_key(**name));
+    let Some(section) = section else {
+        return Json::Null;
+    };
+    let Some(value) = table[*section].get("metadata") else {
+        return Json::Null;
+    };
+    let written = parsed.as_ref().and_then(|parsed| {
+        let section = lookup(parsed.get_ref(), section)?;
+        match section {
+            DeValue::Table(section) => lookup(section, "metadata"),
+            _ => None,
+        }
+    });
+    from_toml(value, written)
+}
+
+/// The value of `name` in `table`.
+fn lookup<'t, 'a>(table: &'t DeTable<'a>, name: &str) -> Option<&'t DeValue<'a>> {
+    let mut entries = table.iter();
+    let found = entries.find(|(key, _)| key.get_ref().as_ref() == name)?;
+    Some(found.1.get_ref())
 }
 
 /// The parts of a manifest [`Package`] does not keep: `keywords`,
@@ -146,7 +216,8 @@ struct Extra {
 }
 
 fn extra(package: &Package, ws: Option<&toml::Table>) -> Extra {
-    let table = manifest::read_table(&package.manifest_path).unwrap_or_default();
+    let text = std::fs::read_to_string(&package.manifest_path).unwrap_or_default();
+    let table: toml::Table = text.parse().unwrap_or_default();
     let section = table.get("package").or_else(|| table.get("project"));
     let list = |key: &str| -> Vec<String> {
         let own = section.and_then(|section| section.get(key));
@@ -169,9 +240,7 @@ fn extra(package: &Package, ws: Option<&toml::Table>) -> Extra {
     Extra {
         keywords: list("keywords"),
         categories: list("categories"),
-        metadata: section
-            .and_then(|section| section.get("metadata"))
-            .map_or(Json::Null, from_toml),
+        metadata: metadata_of(&text, &["package", "project"]),
     }
 }
 
@@ -488,6 +557,38 @@ fn resolve_graph(
     (graph, reached)
 }
 
+/// The directory `build.build-dir` of the configuration names for the
+/// workspace in `root`, as cargo works it out: relative to the directory
+/// that holds the `.cargo` of the file that sets it (to the current
+/// directory for the environment and `--config`), with `{workspace-root}`
+/// and `{cargo-cache-home}` filled in.
+fn build_dir(cfg: &crate::config::Config, root: &Path) -> Result<Option<PathBuf>, Failure> {
+    let Some(text) = cfg
+        .cargo_str("build.build-dir")
+        .filter(|dir| !dir.is_empty())
+    else {
+        return Ok(None);
+    };
+    if text.contains("{workspace-path-hash}") {
+        return Err(Failure::new(
+            "`{workspace-path-hash}` in `build.build-dir` is not supported yet",
+        ));
+    }
+    let home = crate::config::cargo_home().unwrap_or_default();
+    let known = "available template variables are `{workspace-root}`, `{cargo-cache-home}`";
+    let filled = text
+        .replace("{workspace-root}", &root.display().to_string())
+        .replace("{cargo-cache-home}", &home.display().to_string());
+    if let Some(open) = filled.find('{') {
+        let name = filled[open..].split('}').next().unwrap_or_default();
+        return Err(Failure::new(format!(
+            "unexpected variable `{}` in build.build-dir path `{text}`\n\nhelp: {known}",
+            name.trim_start_matches('{')
+        )));
+    }
+    Ok(Some(cfg.base_dir(&["build", "build-dir"]).join(filled)))
+}
+
 /// `ship metadata`.
 pub fn metadata(session: &mut Session, args: &MetadataArgs) -> Outcome {
     match args.format_version.as_deref() {
@@ -599,17 +700,19 @@ pub fn metadata(session: &mut Session, args: &MetadataArgs) -> Outcome {
         Some(dir) => dir,
         None => crate::target::default_dir(cfg, &ws.root_dir)?,
     };
-    let workspace_metadata = manifest::read_table(&ws.root_manifest)
-        .ok()
-        .and_then(|table| table.get("workspace")?.get("metadata").map(from_toml))
-        .unwrap_or(Json::Null);
+    let workspace_metadata = std::fs::read_to_string(&ws.root_manifest)
+        .map_or(Json::Null, |text| metadata_of(&text, &["workspace"]));
+    let build_dir = match build_dir(cfg, &ws.root_dir)? {
+        Some(dir) => dir,
+        None => target_dir.clone(),
+    };
     let document = Json::Object(vec![
         ("packages", Json::Array(packages_json)),
         ("workspace_members", Json::Array(members)),
         ("workspace_default_members", Json::Array(default_members)),
         ("resolve", resolve_json),
         ("target_directory", Json::path(&target_dir)),
-        ("build_directory", Json::path(&target_dir)),
+        ("build_directory", Json::path(&build_dir)),
         ("version", Json::Int(1)),
         ("workspace_root", Json::path(&ws.root_dir)),
         ("metadata", workspace_metadata),
@@ -647,11 +750,17 @@ mod tests {
 
     #[test]
     fn toml_becomes_json() {
-        let table: toml::Table = "a = 1\nb = [true, 'x', 1.5]\n[c]\nd = 1979-05-27\n"
-            .parse()
-            .unwrap();
+        let text = "[package.metadata]\nz = 1\nb = [true, 'x', 1.5, { k = 1, a = 2 }]\n\
+                    [package.metadata.c]\nd = 1979-05-27\n[package.metadata.a]\nx = 1\n";
         let mut out = String::new();
-        from_toml(&toml::Value::Table(table)).write(&mut out);
-        assert_eq!(out, r#"{"a":1,"b":[true,"x",1.5],"c":{"d":"1979-05-27"}}"#);
+        metadata_of(text, &["package", "project"]).write(&mut out);
+        // In the order written; a date as cargo's reader leaves it.
+        assert_eq!(
+            out,
+            r#"{"z":1,"b":[true,"x",1.5,{"k":1,"a":2}],"c":{"d":{"$__toml_private_datetime":"1979-05-27"}},"a":{"x":1}}"#
+        );
+        let mut out = String::new();
+        metadata_of("[project]\nname = 'p'\n", &["package", "project"]).write(&mut out);
+        assert_eq!(out, "null");
     }
 }
