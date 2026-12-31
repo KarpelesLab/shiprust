@@ -339,7 +339,10 @@ impl Options {
     pub fn registry_name(&self, url: &str) -> Option<&str> {
         self.registries
             .iter()
-            .find(|(_, index)| index.strip_prefix("sparse+") == Some(url))
+            .find(|(_, index)| {
+                let index = index.strip_prefix("sparse+");
+                index.map(|index| index.trim_end_matches('/')) == Some(url.trim_end_matches('/'))
+            })
             .map(|(name, _)| name.as_str())
     }
 

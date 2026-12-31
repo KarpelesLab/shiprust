@@ -534,3 +534,56 @@ fn info_and_config_get() {
         fails(&mut ship(&[command]), 101, instead);
     }
 }
+
+/// What stands for crates.io is not taken for it: every command that talks
+/// to a registry's API wants to be told which one, in cargo's words.
+#[test]
+fn crates_io_replaced_must_be_named() {
+    let sandbox = Sandbox::new("publish-replaced");
+    sandbox.write(
+        "p/Cargo.toml",
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    sandbox.write("p/src/lib.rs", "");
+    let dir = sandbox.path("vendor");
+    fs::create_dir_all(dir.join("index")).unwrap();
+    let shown = dir.display();
+    let source = |kind: &str| format!("[source.other]\n{kind} = '{shown}'\n");
+    let index = "\"sparse+http://127.0.0.1:9/\"\n";
+    let not_remote = |source: String| {
+        format!(
+            "crates-io is replaced with non-remote-registry source {source};\n\
+             include `--registry crates-io` to use crates.io"
+        )
+    };
+    for (config, message) in [
+        (source("directory"), not_remote(format!("dir {shown}"))),
+        (
+            source("local-registry"),
+            not_remote(format!("registry `{shown}`")),
+        ),
+        (
+            format!("[source.other]\nregistry = {index}"),
+            not_remote("registry `other`".to_string()),
+        ),
+        (
+            format!("[registries.other]\nindex = {index}"),
+            "crates-io is replaced with remote registry other;\n\
+             include `--registry other` or `--registry crates-io`"
+                .to_string(),
+        ),
+    ] {
+        let config = format!("[source.crates-io]\nreplace-with = \"other\"\n{config}");
+        sandbox.write("p/.cargo/config.toml", &config);
+        for args in [
+            &["publish", "--dry-run", "--no-verify", "--allow-dirty"][..],
+            &["login"],
+            &["logout"],
+            &["owner", "--list", "p"],
+            &["yank", "--version", "0.1.0", "p"],
+            &["search", "p"],
+        ] {
+            fails(&mut sandbox.ship("p", args), 101, &message);
+        }
+    }
+}

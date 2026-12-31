@@ -104,13 +104,31 @@ pub(super) fn not_replaced(
     let replaced = options.local.is_some()
         || options.replacement.is_some()
         || options.index_url.trim_end_matches('/') != registry::CRATES_IO_INDEX;
-    if replaced && target.is_crates_io() && args.registry.is_none() && args.index.is_none() {
-        return Err(Failure::new(
-            "crates-io is replaced with another source; include `--registry crates-io` to use \
-             crates.io, or `--registry <name>` for another registry",
-        ));
+    if !(replaced && target.is_crates_io() && args.registry.is_none() && args.index.is_none()) {
+        return Ok(());
     }
-    Ok(())
+    // A registry with a name in `[registries]` can be given to `--registry`.
+    let named = options
+        .registry_name(&options.index_url)
+        .filter(|_| options.local.is_none() && options.replacement.is_none());
+    if let Some(name) = named {
+        return Err(Failure::new(format!(
+            "crates-io is replaced with remote registry {name};\n\
+             include `--registry {name}` or `--registry crates-io`"
+        )));
+    }
+    let source = if let Some(dir) = &options.replacement {
+        format!("dir {}", dir.display())
+    } else if let Some(dir) = &options.local {
+        format!("registry `{}`", dir.display())
+    } else {
+        let name = options.mirror.as_ref().unwrap_or(&options.index_url);
+        format!("registry `{name}`")
+    };
+    Err(Failure::new(format!(
+        "crates-io is replaced with non-remote-registry source {source};\n\
+         include `--registry crates-io` to use crates.io"
+    )))
 }
 
 /// [`connect`], for a registry that is known already.
