@@ -11,6 +11,74 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+/// In a git repository: what is tracked, and what git does not ignore, by
+/// all of its rules (the user's excludes file, nested `.gitignore` files,
+/// patterns for directories). An `include` list asks git nothing.
+#[test]
+fn package_lists_what_git_does_not_ignore() {
+    let sandbox = Sandbox::new("package-git");
+    let manifest = "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    sandbox.write("repo/p/Cargo.toml", manifest);
+    let files = [
+        "src/lib.rs",
+        ".hidden",
+        "x.log",
+        "x.mine",
+        "a/x.log",
+        "a/b/c/f",
+        "a/local.txt",
+        "local.txt",
+        "dir/tracked",
+        "dir/other",
+        "target/t",
+    ];
+    for file in files {
+        sandbox.write(&format!("repo/p/{file}"), "\n");
+    }
+    sandbox.write("repo/.gitignore", "*.log\ndir/\n");
+    sandbox.write("repo/p/a/.gitignore", "/b/c/\nlocal.txt\n!x.log\n");
+    sandbox.write("my-ignore", "*.mine\n");
+    let excludes = sandbox.path("my-ignore").display().to_string();
+    let excludes = excludes.replace('\\', "/");
+    sandbox.write(
+        "gitconfig",
+        &format!("[core]\n\texcludesFile = \"{excludes}\"\n"),
+    );
+    let repo = puregit::Repository::init(sandbox.path("repo")).unwrap();
+    for file in ["p/Cargo.toml", "p/src/lib.rs", "p/dir/tracked"] {
+        repo.add_path(file).unwrap();
+    }
+    let list = |sandbox: &Sandbox| {
+        ok(&mut sandbox.ship("repo/p", &["package", "--list", "--allow-dirty"])).stdout
+    };
+    let listed = list(&sandbox);
+    let expected = ".hidden\nCargo.lock\nCargo.toml\nCargo.toml.orig\na/.gitignore\na/x.log\n\
+                    dir/tracked\nlocal.txt\nsrc/lib.rs\n";
+    let listed: String = listed
+        .lines()
+        .filter(|line| *line != ".cargo_vcs_info.json")
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(listed, expected);
+
+    let include = "include = [\"/src\", \"*.log\", \".hidden\", \"dir\", \"!dir/tracked\"]\n";
+    sandbox.write("repo/p/Cargo.toml", &format!("{manifest}{include}"));
+    let listed = list(&sandbox);
+    for (file, there) in [
+        (".hidden", true),
+        ("a/x.log", true),
+        ("x.log", true),
+        ("dir/other", true),
+        ("dir/tracked", false),
+        ("a/.gitignore", false),
+    ] {
+        assert_eq!(listed.lines().any(|line| line == file), there, "{file}");
+    }
+    // Which is then not what the last commit has.
+    let said = fails(&mut sandbox.ship("repo/p", &["package"]), 101, "x.log");
+    assert!(said.stderr.contains("not yet committed"), "{}", said.stderr);
+}
+
 /// The archive is unpacked and built: what is unpacked is what cargo
 /// would have packaged.
 #[test]

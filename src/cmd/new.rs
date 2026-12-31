@@ -16,16 +16,17 @@
 //! configuration) makes an empty git repository, through the `puregit`
 //! crate, and a `.gitignore`; `--vcs none` makes neither. The repository
 //! has what `git init` leaves (`description`, `info/exclude`, an empty
-//! `hooks`), and its branch is the `init.defaultBranch` of the user's git
-//! configuration, `master` without one. That configuration is the file
-//! `$GIT_CONFIG_GLOBAL` names, or else `$XDG_CONFIG_HOME/git/config`
-//! (`~/.config/git/config`) and then `~/.gitconfig`.
+//! `hooks`), and its branch is the `init.defaultBranch` of the git
+//! configuration, `master` without one. That configuration is the system's
+//! (`/etc/gitconfig`), then the file `$GIT_CONFIG_GLOBAL` names, or else
+//! `$XDG_CONFIG_HOME/git/config` (`~/.config/git/config`) and
+//! `~/.gitconfig`, with the files they include; the last one to say
+//! something wins.
 //!
 //! # What differs from cargo
 //!
-//! - The system's git configuration (`/etc/gitconfig`), files a
-//!   configuration includes, and `GIT_CONFIG_COUNT` are not read for the
-//!   branch. No sample hooks are written.
+//! - `GIT_CONFIG_COUNT` is not read for the branch. No sample hooks are
+//!   written.
 //! - `--vcs hg`, `pijul` and `fossil`, and `--registry`, are not supported.
 //! - The workspace is not loaded to check that the new member fits it.
 //! - cargo checks a name against Unicode's XID classes, from a table.
@@ -107,76 +108,15 @@ fn continues_name(c: char) -> bool {
         || (c.is_alphanumeric() && !fraction)
 }
 
-/// The branch of a new repository: `init.defaultBranch` of the user's
-/// git configuration, `master` without one or when it cannot name a
-/// branch.
+/// The branch of a new repository: `init.defaultBranch` of the user's and
+/// the system's git configuration, `master` without one or when it cannot
+/// name a branch.
 fn default_branch() -> String {
-    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let files: Vec<PathBuf> = match var("GIT_CONFIG_GLOBAL") {
-        Some(file) => vec![PathBuf::from(file)],
-        None => {
-            let home = std::env::home_dir();
-            let xdg = match var("XDG_CONFIG_HOME") {
-                Some(dir) => Some(PathBuf::from(dir)),
-                None => home.as_ref().map(|home| home.join(".config")),
-            };
-            let xdg = xdg.map(|dir| dir.join("git").join("config"));
-            // The later one wins, as in git.
-            let own = home.map(|home| home.join(".gitconfig"));
-            xdg.into_iter().chain(own).collect()
-        }
-    };
-    let found = files
-        .iter()
-        .filter_map(|file| fs::read_to_string(file).ok())
-        .filter_map(|text| git_config_value(&text, "init", "defaultbranch"))
-        .next_back();
-    found
-        .filter(|branch| is_branch_name(branch))
-        .unwrap_or_else(|| "master".to_string())
-}
-
-/// The last value of `key` in the section `section` (both in lower case)
-/// of a git configuration: `[init]`, then `defaultBranch = name`, with
-/// git's quotes and comments. Sections with a subsection, and included
-/// files, are not looked at.
-fn git_config_value(text: &str, section: &str, key: &str) -> Option<String> {
-    let mut inside = false;
-    let mut found = None;
-    for line in text.lines() {
-        let mut line = line.trim();
-        if let Some(rest) = line.strip_prefix('[') {
-            let Some((name, rest)) = rest.split_once(']') else {
-                inside = false;
-                continue;
-            };
-            inside = name.trim().eq_ignore_ascii_case(section);
-            // A value may follow the header on its line.
-            line = rest.trim();
-        }
-        if !inside || line.is_empty() || line.starts_with(['#', ';']) {
-            continue;
-        }
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        if !name.trim().eq_ignore_ascii_case(key) {
-            continue;
-        }
-        let mut out = String::new();
-        let mut quoted = false;
-        let mut chars = value.trim().chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => quoted = !quoted,
-                '\\' => out.extend(chars.next()),
-                '#' | ';' if !quoted => break,
-                c => out.push(c),
-            }
-        }
-        found = Some(out.trim_end().to_string());
+    let config = puregit::config::Config::of_user().unwrap_or_default();
+    match config.get("init", None, "defaultBranch") {
+        Some(branch) if is_branch_name(branch) => branch.to_string(),
+        _ => "master".to_string(),
     }
-    found
 }
 
 /// Whether git would take `name` for a branch: the rules of
@@ -884,22 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn the_branch_of_gits_configuration() {
-        let value = |text: &str| git_config_value(text, "init", "defaultbranch");
-        assert_eq!(
-            value("[init]\n\tdefaultBranch = trunk\n").as_deref(),
-            Some("trunk")
-        );
-        assert_eq!(
-            value("[user]\nname = x\n[INIT] defaultbranch=\"a b\" # no\n[core]\nx = 1\n")
-                .as_deref(),
-            Some("a b")
-        );
-        // The last one wins; another section's key is not this one.
-        let text = "[init]\ndefaultBranch = one\n[init \"x\"]\ndefaultBranch = no\n\
-                    [init]\n; defaultBranch = no\ndefaultBranch = two ; yes\n";
-        assert_eq!(value(text).as_deref(), Some("two"));
-        assert_eq!(value("[core]\ndefaultBranch = x\n"), None);
+    fn names_of_branches() {
         assert!(is_branch_name("main") && is_branch_name("feature/x-1"));
         for bad in ["", "a b", "-x", "a..b", "x.lock", "a/", "HEAD", "a:b"] {
             assert!(!is_branch_name(bad), "{bad}");

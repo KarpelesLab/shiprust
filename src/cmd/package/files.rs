@@ -2,28 +2,30 @@
 //!
 //! cargo's rules:
 //!
+//! - With `package.include`, the files are those of the directory that it
+//!   names, whatever git tracks or ignores, hidden ones included.
 //! - In a git repository that tracks the package's `Cargo.toml`, the files
 //!   are the tracked ones plus the untracked ones git does not ignore.
 //!   Elsewhere the directory is walked, and what starts with a `.` is
 //!   left out.
 //! - The `target` directory of the package and the directories of other
 //!   packages (those with a `Cargo.toml`) are never included.
-//! - `package.include`, when there is one, names what is kept; otherwise
-//!   `package.exclude` names what is dropped. Both are gitignore patterns.
+//! - Without `package.include`, `package.exclude` names what is dropped.
+//!   Both are gitignore patterns, of which the last one to match counts.
 //!   `Cargo.toml` and `Cargo.lock` are kept whatever they say.
 //!
 //! The repository is read with [`puregit`]: its index for the tracked
-//! files, its status for the modified ones.
+//! files, its status for the modified ones, and the ignore rules git has
+//! for it, the user-wide excludes file (`core.excludesFile`,
+//! `~/.config/git/ignore`) included.
 //!
 //! # What differs from cargo
 //!
-//! - The ignore rules are those of `.git/info/exclude` and of the
-//!   `.gitignore` files of the repository. The user-wide excludes file
-//!   (`core.excludesFile`, `~/.config/git/ignore`) is not read: a file
-//!   only that one ignores is packaged when it is untracked.
+//! - `.git` is never packaged; cargo takes it with `include = ["*"]`.
 //! - A git submodule inside the package is listed as a plain directory.
 
 use puregit::ignore::Ignore;
+use puregit::status::{StatusOptions, UntrackedFiles};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -78,24 +80,87 @@ impl Vcs {
     }
 }
 
-/// The patterns of `include` or `exclude`, as a gitignore set.
-fn patterns(list: &[String]) -> Ignore {
-    let mut set = Ignore::new();
-    set.add_bytes(list.join("\n").as_bytes());
-    set
+/// The patterns of `include` or `exclude`. They are written as in a
+/// `.gitignore`, but asked differently: the last pattern that matches the
+/// path itself decides, and only when there is none its directory is
+/// asked, and so on up. (For git nothing under an ignored directory can be
+/// taken back; here `["dir", "!dir/keep"]` does.)
+struct Patterns {
+    /// The patterns as given.
+    listed: Ignore,
+    /// The same with `!` put before those that have none, and removed from
+    /// the others.
+    negated: Ignore,
+}
+
+impl Patterns {
+    fn new(list: &[String]) -> Patterns {
+        let (mut listed, mut negated) = (Ignore::new(), Ignore::new());
+        for pattern in list {
+            if pattern.trim().is_empty() || pattern.starts_with('#') {
+                continue;
+            }
+            listed.add_bytes(pattern.as_bytes());
+            match pattern.strip_prefix('!') {
+                Some(rest) => negated.add_bytes(rest.as_bytes()),
+                None => negated.add_bytes(format!("!{pattern}").as_bytes()),
+            }
+        }
+        Patterns { listed, negated }
+    }
+
+    /// Whether `rel` is matched by a pattern without `!` (`Some(true)`) or
+    /// with one, if any matches it or a directory it is in.
+    fn verdict(&self, rel: &str, is_dir: bool) -> Option<bool> {
+        if self.listed.is_empty() {
+            return None;
+        }
+        let (mut path, mut is_dir) = (rel, is_dir);
+        loop {
+            // The directories above are taken back by name, so that the
+            // answer is about the path alone.
+            let matches = |set: &Ignore| {
+                let mut set = set.clone();
+                for (at, _) in path.match_indices('/') {
+                    set.add_bytes(format!("!/{}", literal(&path[..at])).as_bytes());
+                }
+                set.is_path_ignored(path.as_bytes(), is_dir)
+            };
+            if matches(&self.listed) {
+                return Some(true);
+            }
+            if matches(&self.negated) {
+                return Some(false);
+            }
+            path = path.rsplit_once('/')?.0;
+            is_dir = true;
+        }
+    }
+}
+
+/// The pattern that matches `path` and nothing else.
+fn literal(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\' | ' ') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// What `package.include` and `package.exclude` say of the file `rel`.
 struct Filter {
-    include: Option<Ignore>,
-    exclude: Ignore,
+    include: Option<Patterns>,
+    exclude: Patterns,
 }
 
 impl Filter {
     fn new(include: &[String], exclude: &[String]) -> Filter {
         Filter {
-            include: (!include.is_empty()).then(|| patterns(include)),
-            exclude: patterns(exclude),
+            include: (!include.is_empty()).then(|| Patterns::new(include)),
+            exclude: Patterns::new(exclude),
         }
     }
 
@@ -104,15 +169,15 @@ impl Filter {
             return true;
         }
         match &self.include {
-            Some(include) => include.is_ignored(rel.as_bytes()),
-            None => !self.exclude.is_ignored(rel.as_bytes()),
+            Some(include) => include.verdict(rel, false) == Some(true),
+            None => self.exclude.verdict(rel, false) != Some(true),
         }
     }
 
     /// Whether the directory `rel` is walked into.
     fn enters(&self, rel: &str) -> bool {
         // An include list names files, not the directories on the way.
-        self.include.is_some() || !self.exclude.is_ignored(rel.as_bytes())
+        self.include.is_some() || self.exclude.verdict(rel, true) != Some(true)
     }
 }
 
@@ -166,7 +231,7 @@ fn walk(
     out: &mut Vec<Listed>,
 ) -> Result<(), String> {
     for (name, path, is_dir) in entries(dir)? {
-        if !hidden && name.starts_with('.') {
+        if name == ".git" || (!hidden && name.starts_with('.')) {
             continue;
         }
         let rel = format!("{prefix}{name}");
@@ -183,63 +248,6 @@ fn walk(
         }
     }
     Ok(())
-}
-
-/// The ignore rules of a repository as one set: `.git/info/exclude`, then
-/// each `.gitignore` on the way down, its patterns made relative to the
-/// root, so that the deeper file has the last word.
-struct Ignores {
-    set: Ignore,
-}
-
-impl Ignores {
-    fn new(git_dir: &Path) -> Ignores {
-        let mut set = Ignore::new();
-        if let Ok(data) = std::fs::read(git_dir.join("info").join("exclude")) {
-            set.add_bytes(&data);
-        }
-        Ignores { set }
-    }
-
-    /// Adds the `.gitignore` of the directory `dir`, which is `prefix`
-    /// (empty, or ending with `/`) from the root of the repository.
-    fn enter(&mut self, dir: &Path, prefix: &str) {
-        let Ok(data) = std::fs::read(dir.join(".gitignore")) else {
-            return;
-        };
-        if prefix.is_empty() {
-            self.set.add_bytes(&data);
-            return;
-        }
-        let text = String::from_utf8_lossy(&data);
-        let mut rewritten = String::new();
-        for line in text.lines() {
-            let line = line.trim_end_matches('\r');
-            let trimmed = line.trim_end();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let (negated, pattern) = match line.strip_prefix('!') {
-                Some(rest) => ("!", rest),
-                None => ("", line),
-            };
-            // A pattern with a `/` other than at its end is anchored to
-            // the directory of its file; any other matches at any depth.
-            let body = pattern.trim_end().trim_end_matches('/');
-            let anchored = body.contains('/');
-            let pattern = pattern.strip_prefix('/').unwrap_or(pattern);
-            if anchored {
-                rewritten.push_str(&format!("{negated}/{prefix}{pattern}\n"));
-            } else {
-                rewritten.push_str(&format!("{negated}/{prefix}**/{pattern}\n"));
-            }
-        }
-        self.set.add_bytes(rewritten.as_bytes());
-    }
-
-    fn ignores(&self, path: &str) -> bool {
-        self.set.is_ignored(path.as_bytes())
-    }
 }
 
 /// The repository whose working tree holds `dir`, if it tracks the
@@ -283,28 +291,19 @@ impl Repo {
         }
     }
 
-    /// The rules that apply inside the package directory: those of every
-    /// directory from the root of the repository down to it.
-    fn ignores(&self) -> Ignores {
-        let mut ignores = Ignores::new(self.repo.git_dir());
-        let mut dir = self.work_tree.clone();
-        let mut prefix = String::new();
-        ignores.enter(&dir, &prefix);
-        for part in self.prefix.split('/').filter(|part| !part.is_empty()) {
-            dir.push(part);
-            prefix.push_str(part);
-            prefix.push('/');
-            ignores.enter(&dir, &prefix);
-        }
-        ignores
+    /// The ignore rules of the repository, all of them: the user's
+    /// (`core.excludesFile`), `.git/info/exclude`, and the `.gitignore` of
+    /// every directory that is not ignored itself.
+    fn ignores(&self) -> Result<Ignore, String> {
+        puregit::status::load_ignore(&self.repo)
+            .map_err(|e| format!("failed to read the ignore rules of git: {e}"))
     }
 
     /// The files of the package directory `dir` that are tracked, or
     /// untracked and not ignored.
-    fn list(&self, dir: &Path, filter: &Filter) -> Result<Vec<Listed>, String> {
+    fn list(&self, dir: &Path, ignores: &Ignore, filter: &Filter) -> Result<Vec<Listed>, String> {
         let mut out = Vec::new();
-        let mut ignores = self.ignores();
-        self.walk(dir, dir, "", &mut ignores, filter, &mut out)?;
+        self.walk(dir, dir, "", ignores, filter, &mut out)?;
         Ok(out)
     }
 
@@ -313,7 +312,7 @@ impl Repo {
         root: &Path,
         dir: &Path,
         prefix: &str,
-        ignores: &mut Ignores,
+        ignores: &Ignore,
         filter: &Filter,
         out: &mut Vec<Listed>,
     ) -> Result<(), String> {
@@ -335,15 +334,11 @@ impl Repo {
                     continue;
                 }
                 // An ignored directory is walked too: it may hold what
-                // was added to the index by force, and the rules are asked
-                // about files only (a pattern for a directory matches the
-                // files under it).
-                let below = format!("{in_repo}/");
-                let saved = ignores.set.clone();
-                ignores.enter(&path, &below);
+                // was added to the index by force (a file under an ignored
+                // directory is ignored).
                 self.walk(root, &path, &format!("{rel}/"), ignores, filter, out)?;
-                ignores.set = saved;
-            } else if (self.tracked.contains_key(&in_repo) || !ignores.ignores(&in_repo))
+            } else if (self.tracked.contains_key(&in_repo)
+                || !ignores.is_ignored(in_repo.as_bytes()))
                 && filter.keeps(&rel)
             {
                 out.push(Listed { rel, path });
@@ -383,22 +378,35 @@ pub fn list(
     let manifest_tracked = repo
         .as_ref()
         .is_some_and(|repo| repo.tracked.contains_key(&repo.in_repo("Cargo.toml")));
+    // An `include` list has the last word: what git tracks or ignores does
+    // not matter then, nor do hidden files.
+    let named = filter.include.is_some();
+    let ignores = match &repo {
+        Some(repo) => repo.ignores()?,
+        None => Ignore::new(),
+    };
     let mut files = Vec::new();
     match &repo {
-        Some(repo) if manifest_tracked => files = repo.list(&dir, &filter)?,
-        _ => walk(&dir, &dir, "", false, &filter, &mut files)?,
+        Some(repo) if manifest_tracked && !named => files = repo.list(&dir, &ignores, &filter)?,
+        _ => walk(&dir, &dir, "", named, &filter, &mut files)?,
     }
     files.sort_by(|a, b| by_components(&a.rel, &b.rel));
 
     let vcs = match repo {
-        Some(repo) if manifest_tracked || !repo.ignores().ignores(&repo.in_repo("Cargo.toml")) => {
-            let status = puregit::status::status(&repo.repo)
+        Some(repo)
+            if manifest_tracked || !ignores.is_ignored(repo.in_repo("Cargo.toml").as_bytes()) =>
+        {
+            // The untracked files are known already, from the index.
+            let options = StatusOptions::new()
+                .with_untracked(UntrackedFiles::No)
+                .with_renames(None);
+            let status = puregit::status::status_with(&repo.repo, &options)
                 .map_err(|e| format!("failed to read the git status: {e}"))?;
-            let changed = status
-                .staged
-                .iter()
-                .chain(&status.unstaged)
-                .filter_map(|(path, _)| String::from_utf8(path.clone()).ok())
+            let staged = status.staged.iter().chain(&status.unstaged);
+            let changed = staged
+                .map(|change| &change.path)
+                .chain(status.unmerged.iter().map(|unmerged| &unmerged.path))
+                .filter_map(|path| String::from_utf8(path.clone()).ok())
                 .collect();
             Some(Vcs {
                 sha1: repo.repo.head_id().ok().map(|id| id.to_hex()),
@@ -443,43 +451,16 @@ mod tests {
         assert!(!filter.keeps("build.rs"));
         assert!(filter.keeps("Cargo.lock"));
         assert!(filter.enters("src"));
-    }
-
-    #[test]
-    fn nested_gitignore_files_are_scoped_to_their_directory() {
-        let dir = std::env::temp_dir().join(format!("ship-files-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub/keep")).unwrap();
-        std::fs::write(dir.join(".gitignore"), "*.log\n/only-top\ndir/\n").unwrap();
-        std::fs::write(
-            dir.join("sub/.gitignore"),
-            "/ign/\nlocal.txt\n!keep.log\na/b\n",
-        )
-        .unwrap();
-        let mut ignores = Ignores { set: Ignore::new() };
-        ignores.enter(&dir, "");
-        ignores.enter(&dir.join("sub"), "sub/");
-        std::fs::remove_dir_all(&dir).unwrap();
-        for (path, ignored) in [
-            ("x.log", true),
-            ("sub/x.log", true),
-            ("sub/keep.log", false),
-            ("only-top", true),
-            ("sub/only-top", false),
-            ("dir/f", true),
-            ("dir", false),
-            ("sub/dir/f", true),
-            ("sub/ign/f", true),
-            ("ign/f", false),
-            ("sub/deep/ign/f", false),
-            ("sub/local.txt", true),
-            ("sub/deep/local.txt", true),
-            ("local.txt", false),
-            ("sub/a/b", true),
-            ("sub/x/a/b", false),
-            ("src/lib.rs", false),
-        ] {
-            assert_eq!(ignores.ignores(path), ignored, "{path}");
-        }
+        // The last pattern to match counts, the nearest directory first.
+        let filter = Filter::new(&s(&["src", "dir", "!dir/deep", "dir/deep/er/"]), &[]);
+        assert!(filter.keeps("dir/f") && filter.keeps("dir/deep/er/g"));
+        assert!(!filter.keeps("dir/deep/f"));
+        let filter = Filter::new(&[], &s(&["dir", "!dir/keep", "a b*", "# x", "\\#y"]));
+        assert!(filter.keeps("dir/keep") && !filter.keeps("dir/f"));
+        assert!(!filter.enters("dir") && !filter.keeps("a b/c") && !filter.keeps("#y"));
+        assert!(filter.keeps("# x"));
+        let filter = Filter::new(&[], &s(&["dir/*", "!dir/deep/"]));
+        assert!(filter.enters("dir") && filter.enters("dir/deep"));
+        assert!(filter.keeps("dir/deep/f") && !filter.keeps("dir/f"));
     }
 }

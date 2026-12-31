@@ -248,6 +248,24 @@ fn new_takes_the_branch_of_the_git_configuration() {
     };
     ok(&mut sandbox.ship("", &["new", "one", "--vcs", "git"]));
     assert_eq!(head("one"), "ref: refs/heads/trunk\n");
+    // A file it includes, and one of the system, which comes first.
+    sandbox.write("included", "[init]\ndefaultBranch = inner # yes\n");
+    let include = "[init]\ndefaultBranch = outer\n[include]\npath = included\n";
+    sandbox.write("including", include);
+    let mut cmd = sandbox.ship("", &["new", "five", "--vcs", "git"]);
+    ok(cmd.env("GIT_CONFIG_GLOBAL", sandbox.path("including")));
+    assert_eq!(head("five"), "ref: refs/heads/inner\n");
+    let system = |name: &str, global: &str| {
+        let mut cmd = sandbox.ship("", &["new", name, "--vcs", "git"]);
+        cmd.env_remove("GIT_CONFIG_NOSYSTEM")
+            .env("GIT_CONFIG_SYSTEM", sandbox.path("included"))
+            .env("GIT_CONFIG_GLOBAL", sandbox.path(global));
+        ok(&mut cmd);
+    };
+    system("six", "missing");
+    assert_eq!(head("six"), "ref: refs/heads/inner\n");
+    system("seven", "gitconfig");
+    assert_eq!(head("seven"), "ref: refs/heads/trunk\n");
     let at_home = |name: &str, home: &str, xdg: bool| {
         let mut cmd = sandbox.ship("", &["new", name, "--vcs", "git"]);
         cmd.env_remove("GIT_CONFIG_GLOBAL")
