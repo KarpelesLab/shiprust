@@ -1111,122 +1111,121 @@ mod unix {
             ]
         );
     }
-
-    #[test]
-    fn heavy_jobs_hold_jobserver_tokens() {
-        let pool = Jobserver::new(3).unwrap();
-        let drain =
-            || -> Vec<jobserver::Token> { std::iter::from_fn(|| pool.try_acquire()).collect() };
-        // Both tokens are out, as if a compiler's threads had them.
-        let mut taken = drain();
-        assert_eq!(taken.len(), 2);
-        let lab = Lab::new();
-        let mut graph = Graph::new();
-        for name in names("job", 5) {
-            let lab = Arc::clone(&lab);
-            graph.add(name.clone(), Weight::Heavy, &[], move |ctx| {
-                assert!(ctx.jobserver().is_some());
-                lab.blocking(&name, Ok(()))(ctx)
-            });
-        }
-        graph.add("light", Weight::Light, &[], lab.quick("light", Ok(())));
-        let scheduler = scheduler(options(3)).jobserver(Some(pool.clone()));
-        let handle = spawn(scheduler, graph);
-        // One job runs on the token of the process itself.
-        lab.wait_ended("light");
-        lab.wait_running(1);
-        settle();
-        assert_eq!(lab.running(), 1);
-        taken.pop();
-        lab.wait_running(2);
-        settle();
-        assert_eq!(lab.running(), 2);
-        taken.pop();
-        lab.wait_running(3);
-        // The jobs hold what there is.
-        assert!(pool.try_acquire().is_none());
-        lab.open();
-        let ran = join(handle);
-        assert_eq!(ran.report.outcome, Outcome::Success);
-        assert_eq!(lab.max(), 3);
-        assert!(ran.log.contains(&"waiting 2 jobserver".to_string()));
-        assert!(ran.log.contains(&"waiting 1 jobserver".to_string()));
-        assert!(ran.log.contains(&"resumed".to_string()));
-        // And every token is back.
-        assert_eq!(drain().len(), 2);
-    }
-
-    /// By hand (`cargo test --bin ship rustc_accepts -- --ignored`): a real
-    /// rustc, compiling a crate of several codegen units as a job of the
-    /// scheduler, takes the jobserver it is given without complaint, and
-    /// leaves every token where it found it.
-    #[test]
-    #[ignore = "runs rustc"]
-    fn rustc_accepts_the_jobserver() {
-        let dir = std::env::temp_dir().join(format!("ship-test-rustc-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut source = String::new();
-        for module in 0..16 {
-            source.push_str(&format!(
-                "pub mod m{module} {{ pub fn f(x: u64) -> u64 {{ x.wrapping_mul({module} + 3) }} }}\n"
-            ));
-        }
-        std::fs::write(dir.join("lib.rs"), source).unwrap();
-        let rustc = |configure: &dyn Fn(&mut Command)| {
-            let mut cmd = Command::new("rustc");
-            cmd.args([
-                "--crate-type=lib",
-                "--crate-name=units",
-                "-Ccodegen-units=16",
-            ])
-            .arg("--out-dir")
-            .arg(&dir)
-            .arg(dir.join("lib.rs"))
-            .env_remove("MAKEFLAGS")
-            .env_remove("MFLAGS")
-            .env_remove("CARGO_MAKEFLAGS");
-            configure(&mut cmd);
-            cmd
-        };
-        let pool = Jobserver::new(4).unwrap();
-        let stderr = Mutex::new(String::new());
-        let mut graph = Graph::new();
-        graph.add("units", Weight::Heavy, &[], |ctx| {
-            let jobserver = ctx.jobserver().unwrap();
-            let mut cmd = rustc(&|cmd| jobserver.configure(cmd));
-            let child = cmd
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let _watch = ctx.watch(&child);
-            let out = child.wait_with_output().map_err(|e| e.to_string())?;
-            *stderr.lock().unwrap() = String::from_utf8_lossy(&out.stderr).into_owned();
-            if out.status.success() {
-                Ok(())
-            } else {
-                Err(out.status.to_string())
-            }
-        });
-        let ran = run(scheduler(options(4)).jobserver(Some(pool.clone())), graph);
-        let stderr = stderr.into_inner().unwrap();
-        assert_eq!(ran.report.outcome, Outcome::Success, "{stderr}");
-        assert_eq!(stderr, "");
-        let tokens: Vec<_> = std::iter::from_fn(|| pool.try_acquire()).collect();
-        assert_eq!(tokens.len(), 3);
-        // The check does see a jobserver that is not there: the same
-        // flags, without the descriptors.
-        let out = rustc(&|cmd| {
-            cmd.env("CARGO_MAKEFLAGS", "-j --jobserver-auth=998,999");
-        })
-        .output()
-        .unwrap();
-        let complaint = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(complaint.contains("jobserver"), "{complaint}");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }
 
+#[test]
+fn heavy_jobs_hold_jobserver_tokens() {
+    let pool = Jobserver::new(3).unwrap();
+    let drain = || -> Vec<jobserver::Token> { std::iter::from_fn(|| pool.try_acquire()).collect() };
+    // Both tokens are out, as if a compiler's threads had them.
+    let mut taken = drain();
+    assert_eq!(taken.len(), 2);
+    let lab = Lab::new();
+    let mut graph = Graph::new();
+    for name in names("job", 5) {
+        let lab = Arc::clone(&lab);
+        graph.add(name.clone(), Weight::Heavy, &[], move |ctx| {
+            assert!(ctx.jobserver().is_some());
+            lab.blocking(&name, Ok(()))(ctx)
+        });
+    }
+    graph.add("light", Weight::Light, &[], lab.quick("light", Ok(())));
+    let scheduler = scheduler(options(3)).jobserver(Some(pool.clone()));
+    let handle = spawn(scheduler, graph);
+    // One job runs on the token of the process itself.
+    lab.wait_ended("light");
+    lab.wait_running(1);
+    settle();
+    assert_eq!(lab.running(), 1);
+    taken.pop();
+    lab.wait_running(2);
+    settle();
+    assert_eq!(lab.running(), 2);
+    taken.pop();
+    lab.wait_running(3);
+    // The jobs hold what there is.
+    assert!(pool.try_acquire().is_none());
+    lab.open();
+    let ran = join(handle);
+    assert_eq!(ran.report.outcome, Outcome::Success);
+    assert_eq!(lab.max(), 3);
+    assert!(ran.log.contains(&"waiting 2 jobserver".to_string()));
+    assert!(ran.log.contains(&"waiting 1 jobserver".to_string()));
+    assert!(ran.log.contains(&"resumed".to_string()));
+    // And every token is back.
+    assert_eq!(drain().len(), 2);
+}
+
+/// On Windows, and elsewhere by hand (`cargo test --bin ship rustc_accepts
+/// -- --ignored`): a real rustc, compiling a crate of several codegen units as a job of the
+/// scheduler, takes the jobserver it is given without complaint, and
+/// leaves every token where it found it.
+#[test]
+#[cfg_attr(not(windows), ignore = "runs rustc")]
+fn rustc_accepts_the_jobserver() {
+    use std::process::{Command, Stdio};
+    let dir = std::env::temp_dir().join(format!("ship-test-rustc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut source = String::new();
+    for module in 0..16 {
+        source.push_str(&format!(
+            "pub mod m{module} {{ pub fn f(x: u64) -> u64 {{ x.wrapping_mul({module} + 3) }} }}\n"
+        ));
+    }
+    std::fs::write(dir.join("lib.rs"), source).unwrap();
+    let rustc = |configure: &dyn Fn(&mut Command)| {
+        let mut cmd = Command::new("rustc");
+        cmd.args([
+            "--crate-type=lib",
+            "--crate-name=units",
+            "-Ccodegen-units=16",
+        ])
+        .arg("--out-dir")
+        .arg(&dir)
+        .arg(dir.join("lib.rs"))
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env_remove("CARGO_MAKEFLAGS");
+        configure(&mut cmd);
+        cmd
+    };
+    let pool = Jobserver::new(4).unwrap();
+    let stderr = Mutex::new(String::new());
+    let mut graph = Graph::new();
+    graph.add("units", Weight::Heavy, &[], |ctx| {
+        let jobserver = ctx.jobserver().unwrap();
+        let mut cmd = rustc(&|cmd| jobserver.configure(cmd));
+        let child = cmd
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let _watch = ctx.watch(&child);
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        *stderr.lock().unwrap() = String::from_utf8_lossy(&out.stderr).into_owned();
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(out.status.to_string())
+        }
+    });
+    let ran = run(scheduler(options(4)).jobserver(Some(pool.clone())), graph);
+    let stderr = stderr.into_inner().unwrap();
+    assert_eq!(ran.report.outcome, Outcome::Success, "{stderr}");
+    assert_eq!(stderr, "");
+    let tokens: Vec<_> = std::iter::from_fn(|| pool.try_acquire()).collect();
+    assert_eq!(tokens.len(), 3);
+    // The check does see a jobserver that is not there: the same
+    // flags, naming nothing that exists.
+    let out = rustc(&|cmd| {
+        cmd.env("CARGO_MAKEFLAGS", "-j --jobserver-auth=998,999");
+    })
+    .output()
+    .unwrap();
+    let complaint = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(complaint.contains("jobserver"), "{complaint}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
 // ---------------------------------------------------------------------------
 // Milestones
 // ---------------------------------------------------------------------------
@@ -1318,7 +1317,6 @@ fn a_job_past_its_milestone_keeps_its_slot() {
     assert_eq!(ran.progress.ok, 4);
 }
 
-#[cfg(unix)]
 #[test]
 fn a_job_past_its_milestone_holds_its_token() {
     let jobserver = Jobserver::new(3).unwrap();
