@@ -46,7 +46,7 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Test (all features)
-        run: cargo test --all-features
+        run: cargo test --no-fail-fast --all-features
 
   msrv:
     name: MSRV (1.95)

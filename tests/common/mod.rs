@@ -228,3 +228,14 @@ pub fn fails(cmd: &mut Command, code: i32, needle: &str) -> Said {
     );
     said
 }
+
+/// A path as `ship` prints it: the sandbox is a canonical path, which on
+/// Windows carries the verbatim prefix (`\\?\`) that `ship`, like cargo,
+/// leaves out of what it shows.
+pub fn shown(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
+}

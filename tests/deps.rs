@@ -175,7 +175,7 @@ fn the_graph_commands() {
     ));
     assert_eq!(
         said.stdout.trim_end(),
-        shown(&sandbox.path("ws").join("Cargo.toml"))
+        common::shown(&sandbox.path("ws").join("Cargo.toml"))
     );
     let said = ok(&mut sandbox.ship("ws/app", &["locate-project"]));
     assert!(said.stdout.starts_with("{\"root\":\""), "{}", said.stdout);
@@ -264,7 +264,7 @@ fn aliases_of_the_configuration() {
          ids = [\"pkgid\", \"--offline\"]\nmine = \"where --workspace\"\n\
          build = \"nonsense\"\nround = \"about\"\nabout = \"round\"\n",
     );
-    let manifest = shown(&sandbox.path("app").join("Cargo.toml"));
+    let manifest = common::shown(&sandbox.path("app").join("Cargo.toml"));
     let said = ok(&mut sandbox.ship("app", &["where"]));
     assert_eq!(said.stdout.trim_end(), manifest);
     // An alias of an alias, with the arguments that follow.
@@ -284,17 +284,6 @@ fn aliases_of_the_configuration() {
         101,
         "no such command: `nope`",
     );
-}
-
-/// A path as `ship` prints it: the sandbox is a canonical path, which on
-/// Windows carries the verbatim prefix (`\\?\`) that `ship`, like cargo,
-/// leaves out of what it shows.
-fn shown(path: &std::path::Path) -> String {
-    let text = path.display().to_string();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => rest.to_string(),
-        None => text,
-    }
 }
 
 /// The credential helpers of the user's git configuration are asked when a

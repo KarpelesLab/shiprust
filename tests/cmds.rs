@@ -316,7 +316,7 @@ fn manifest_warnings() {
     sandbox.write("ws/a/src/lib.rs", "");
     sandbox.write("ws/b/src/lib.rs", "");
     let slashes = |text: &str| text.replace('\\', "/");
-    let path = |rel: &str| slashes(&sandbox.path(rel).display().to_string());
+    let path = |rel: &str| slashes(&common::shown(&sandbox.path(rel)));
     let notice = format!(
         "warning: profiles for the non root package will be ignored, specify profiles at the \
          workspace root:\npackage:   {}\nworkspace: {}\n",
