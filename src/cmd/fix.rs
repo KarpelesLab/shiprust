@@ -43,8 +43,10 @@
 //! - Cargo fixes while it compiles, crate by crate, through a compiler
 //!   proxy; here the whole check is run again after each round of fixes,
 //!   which only compiles what the fixes changed. The files end up the
-//!   same. The `Fixed` lines come sorted by file, one per file, where
-//!   cargo may print two for a file that two targets share.
+//!   same. The `Fixed` lines come together, before the diagnostics that
+//!   are left, sorted by file and one per file; cargo prints a crate's as
+//!   it is done with it, so two for a file that two targets share (which
+//!   of them gets which count depends on what was compiled first).
 //! - The `Migrating` lines of the source files come before the check, in
 //!   the order of the targets; cargo says each as it compiles it.
 //! - With `--broken-code`, fixes that break a crate are kept and the last

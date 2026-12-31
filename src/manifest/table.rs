@@ -181,7 +181,7 @@ impl<'a> Tbl<'a> {
 
     /// This table, with its unknown keys named as if it was at `path`:
     /// cargo knows a deprecated section by its new name.
-    pub fn as_if_at(mut self, path: String) -> Tbl<'a> {
+    pub fn named_at(mut self, path: String) -> Tbl<'a> {
         self.plain = path;
         self
     }

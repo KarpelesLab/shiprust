@@ -184,8 +184,8 @@ fn sections(
         // Unknown keys are named with the section's new name and the
         // platform as cargo writes it.
         let section = match target.and_then(|spec| Platform::parse(spec).ok()) {
-            Some(platform) => section.as_if_at(format!("target.{platform}.{new}")),
-            None => section.as_if_at(tbl.plain_key(new)),
+            Some(platform) => section.named_at(format!("target.{platform}.{new}")),
+            None => section.named_at(tbl.plain_key(new)),
         };
         for (name, value) in section.entries() {
             let mut parsed = match value {

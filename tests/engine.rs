@@ -482,6 +482,33 @@ fn fix_applies_suggestions() {
         std::fs::read_to_string(sandbox.path("p/src/lib.rs")).unwrap(),
         clippy_fixed
     );
+
+    // Clippy does not lint the members that are not selected: `--fix`
+    // would leave them alone. The compiler's own warnings are shown.
+    sandbox.write(
+        "ws/Cargo.toml",
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dependencies]\nm = { path = \"m\" }\n\n[workspace]\n",
+    );
+    sandbox.write("ws/src/lib.rs", "pub fn a() -> u8 {\n    return 1;\n}\n");
+    sandbox.write(
+        "ws/m/Cargo.toml",
+        "[package]\nname = \"m\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    let member = "use std::fmt;\npub fn b() -> u8 {\n    return 1;\n}\n";
+    sandbox.write("ws/m/src/lib.rs", member);
+    let said = ok(&mut sandbox.ship("ws", &["clippy", "--fix", "--allow-no-vcs"]));
+    assert!(fixed(&said.stderr, "1 fix"), "{}", said.stderr);
+    assert!(said.stderr.contains("unused import"), "{}", said.stderr);
+    assert!(
+        !said.stderr.contains("unneeded `return`"),
+        "{}",
+        said.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandbox.path("ws/m/src/lib.rs")).unwrap(),
+        member
+    );
 }
 
 /// `ship fix --edition`: the manifests and the sources, each package from

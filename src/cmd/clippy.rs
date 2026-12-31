@@ -5,7 +5,8 @@
 //! compiles the workspace members and plain `rustc` everything else, and
 //! the lint arguments after `--` reach it through `CLIPPY_ARGS`, each
 //! followed by `__CLIPPY_HACKERY__`. `--no-deps` goes the same way: the
-//! driver then lints only the packages the command selects.
+//! driver then lints only the packages the command selects. `--fix` implies
+//! it, as in cargo.
 //!
 //! As in cargo, what the driver makes of a workspace member is kept under
 //! another name than what `ship check` makes of it (the wrapper is part
@@ -47,10 +48,12 @@ pub fn clippy(session: &mut Session, args: &ClippyArgs) -> Outcome {
         Some(options) => super::fix::before(session, &args.build, options)?,
         None => args.build.clone(),
     };
+    // What is not going to be fixed is not linted, as in cargo.
+    let no_deps = args.no_deps || args.fix.is_some();
     // Before anything starts a thread: the compilers inherit it, and the
     // driver names it as something its results depend on.
     // SAFETY: `ship` has started no thread yet.
-    unsafe { std::env::set_var("CLIPPY_ARGS", clippy_args(args.no_deps, &args.args)) };
+    unsafe { std::env::set_var("CLIPPY_ARGS", clippy_args(no_deps, &args.args)) };
     let mut prepared = compile::prepare(session, &build_args, Intent::Check)?;
     let name = format!("clippy-driver{}", std::env::consts::EXE_SUFFIX);
     let driver = prepared.toolchain.rustc.with_file_name(name);
