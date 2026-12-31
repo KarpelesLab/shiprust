@@ -267,10 +267,9 @@ fn new_takes_the_branch_of_the_git_configuration() {
     assert_eq!(head("four"), "ref: refs/heads/master\n");
 }
 
-/// With `ship gc --all`, `--max-age` is for the projects: the caches keep
-/// their own limits, which `--cache-max-age` sets.
+/// `ship gc --all --max-age` is for the projects and the caches alike.
 #[test]
-fn gc_all_has_limits_of_its_own_for_the_caches() {
+fn gc_all_shares_its_limits_with_the_caches() {
     use std::time::{Duration, SystemTime};
     let sandbox = Sandbox::new("polish-gc");
     let download = "cargo-home/ship/registry/crates.io/crates/old-1.0.0.crate";
@@ -284,19 +283,30 @@ fn gc_all_has_limits_of_its_own_for_the_caches() {
     open.set_times(times).unwrap();
     drop(open);
 
-    ok(&mut sandbox.ship("", &["gc", "--all", "-q", "--max-age", "1d"]));
+    // Ten days are nothing to the default limit of the caches.
+    ok(&mut sandbox.ship("", &["gc", "--all", "-q"]));
     assert!(file.exists());
-    common::fails(
-        &mut sandbox.ship("", &["gc", "--cache-max-age", "1d"]),
-        101,
-        "`--cache-max-age` and `--cache-max-size` need `--all` or `--cache`",
-    );
-    ok(&mut sandbox.ship("", &["gc", "--all", "-q", "--cache-max-age", "1d"]));
+    ok(&mut sandbox.ship("", &["gc", "--all", "-q", "--max-age", "1d"]));
     assert!(!file.exists());
-    let said = ok(&mut sandbox.ship("", &["gc", "--help"]));
-    assert!(
-        said.stdout.contains("--cache-max-size <SIZE>"),
-        "{}",
-        said.stdout
+}
+
+/// `ship gc` in a project cleans its `build.build-dir` as well.
+#[test]
+fn gc_cleans_the_build_directory() {
+    let sandbox = Sandbox::new("polish-gc-build-dir");
+    sandbox.write(
+        "p/Cargo.toml",
+        "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
+    sandbox.write("p/src/lib.rs", "");
+    sandbox.write("p/.cargo/config.toml", "[build]\nbuild-dir = \"../bd\"\n");
+    ok(&mut sandbox.ship("p", &["check"]));
+    let units = sandbox.path("bd/debug/build");
+    assert!(units.is_dir());
+    ok(&mut sandbox.ship("p", &["gc"]));
+    assert!(units.is_dir());
+    ok(&mut sandbox.ship("p", &["gc", "--max-age", "0s"]));
+    assert!(!units.exists());
+    // Still a project that builds.
+    ok(&mut sandbox.ship("p", &["check"]));
 }

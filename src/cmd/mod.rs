@@ -31,7 +31,7 @@
 mod add;
 mod clean;
 mod clippy;
-mod compile;
+pub(crate) mod compile;
 mod config;
 mod deps;
 mod doc;

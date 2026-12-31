@@ -93,7 +93,12 @@ enum Mark {
 }
 
 /// The caches, opened and listed.
-struct Cache {
+pub(super) struct Cache {
+    root: PathBuf,
+    opts: Options,
+    /// Nothing used since this is removed.
+    floor: Timestamp,
+    stats: Stats,
     dev: u64,
     entries: Vec<Entry>,
     /// What is neither an entry nor in one (lock files, configuration).
@@ -240,14 +245,8 @@ impl Cache {
 
     /// Removes the entry `index` when it was not used since `cutoff` (and
     /// still is not), and says whether it went.
-    fn remove(
-        &mut self,
-        index: usize,
-        cutoff: Timestamp,
-        dry_run: bool,
-        stats: &mut Stats,
-    ) -> bool {
-        let dev = self.dev;
+    fn remove(&mut self, index: usize, cutoff: Timestamp) -> bool {
+        let (dev, dry_run, stats) = (self.dev, self.opts.dry_run, &mut self.stats);
         let entry = &mut self.entries[index];
         if entry.removed || entry.pinned || entry.newest.is_some_and(|newest| newest >= cutoff) {
             return false;
@@ -313,78 +312,113 @@ impl Cache {
     }
 }
 
-/// Cleans the caches under `root` (`$CARGO_HOME/ship`). `None` when there
-/// is nothing there that can be cleaned.
-pub(super) fn clean(root: &Path, opts: &Options) -> Option<Stats> {
-    if !root.is_absolute() || too_important(root) {
-        return None;
-    }
-    let dir = Dir::open(root).ok()?;
-    let named = oscall::fs::symlink_metadata(root).ok()?;
-    let opened = dir.metadata().ok()?;
-    if !(named.is_dir() && named.device() == opened.device() && named.inode() == opened.inode()) {
-        return None;
-    }
-    let dir = dir.with_resolve(STRICT);
-    let mut cache = Cache {
-        dev: opened.device(),
-        entries: Vec::new(),
-        other: 0,
-        errors: 0,
-    };
-    if let Some(registries) = cache.sub(&dir, "registry") {
-        for (name, meta) in cache.entries_of(&registries) {
-            if meta.is_dir()
-                && let Ok(registry) = registries.open_dir(&name[..])
-            {
-                let path = root.join("registry").join(super::os_name(&name));
-                cache.scan_registry(&registry, &path);
+fn before(age: Duration) -> Timestamp {
+    let time = SystemTime::now().checked_sub(age);
+    timestamp(time.unwrap_or(SystemTime::UNIX_EPOCH))
+}
+
+impl Cache {
+    /// Opens and lists the caches under `root` (`$CARGO_HOME/ship`). `None`
+    /// when there is nothing there that can be cleaned.
+    pub(super) fn open(root: &Path, opts: Options) -> Option<Cache> {
+        if !root.is_absolute() || too_important(root) {
+            return None;
+        }
+        let dir = Dir::open(root).ok()?;
+        let named = oscall::fs::symlink_metadata(root).ok()?;
+        let opened = dir.metadata().ok()?;
+        if !(named.is_dir() && named.device() == opened.device() && named.inode() == opened.inode())
+        {
+            return None;
+        }
+        let dir = dir.with_resolve(STRICT);
+        let mut cache = Cache {
+            root: root.to_path_buf(),
+            opts,
+            floor: before(MIN_AGE),
+            stats: Stats::default(),
+            dev: opened.device(),
+            entries: Vec::new(),
+            other: 0,
+            errors: 0,
+        };
+        if let Some(registries) = cache.sub(&dir, "registry") {
+            for (name, meta) in cache.entries_of(&registries) {
+                if meta.is_dir()
+                    && let Ok(registry) = registries.open_dir(&name[..])
+                {
+                    let path = root.join("registry").join(super::os_name(&name));
+                    cache.scan_registry(&registry, &path);
+                }
             }
         }
-    }
-    if let Some(git) = cache.sub(&dir, "git") {
-        cache.scan_git(&git, &root.join("git"));
+        if let Some(git) = cache.sub(&dir, "git") {
+            cache.scan_git(&git, &root.join("git"));
+        }
+        Some(cache)
     }
 
-    let now = SystemTime::now();
-    let before = |age: Duration| timestamp(now.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH));
-    let floor = before(MIN_AGE);
-    let mut stats = Stats::default();
-    // By age: each kind with its own.
-    let src_cutoff = before(opts.src_max_age).min(floor);
-    let cutoff = before(opts.max_age).min(floor);
-    for index in 0..cache.entries.len() {
-        let limit = match cache.entries[index].unpacked {
-            true => src_cutoff,
-            false => cutoff,
+    /// Removes what the limits of the options say.
+    pub(super) fn clean(&mut self) {
+        // By age: each kind with its own.
+        let src_cutoff = before(self.opts.src_max_age).min(self.floor);
+        let cutoff = before(self.opts.max_age).min(self.floor);
+        for index in 0..self.entries.len() {
+            let limit = match self.entries[index].unpacked {
+                true => src_cutoff,
+                false => cutoff,
+            };
+            self.remove(index, limit);
+        }
+        // By size: the least recently used first, what can be unpacked again
+        // before what must be downloaded again.
+        let Some(max) = self.opts.max_size else {
+            return;
         };
-        cache.remove(index, limit, opts.dry_run, &mut stats);
-    }
-    // By size: the least recently used first, what can be unpacked again
-    // before what must be downloaded again.
-    let total = |cache: &Cache| -> u64 {
-        let kept = cache.entries.iter().filter(|entry| !entry.removed);
-        cache.other + kept.map(|entry| entry.size).sum::<u64>()
-    };
-    if let Some(max) = opts.max_size {
-        let mut order: Vec<usize> = (0..cache.entries.len()).collect();
+        let mut order: Vec<usize> = (0..self.entries.len()).collect();
         order.sort_by_key(|&index| {
-            let entry = &cache.entries[index];
+            let entry = &self.entries[index];
             (!entry.unpacked, entry.newest)
         });
-        let mut size = total(&cache);
+        let mut size = self.size();
         for index in order {
             if size <= max {
                 break;
             }
-            if cache.remove(index, floor, opts.dry_run, &mut stats) {
-                size -= cache.entries[index].size;
-            }
+            size -= self.remove_unused(index);
         }
     }
-    stats.kept = total(&cache);
-    stats.errors += cache.errors;
-    Some(stats)
+
+    /// The size of what is left.
+    pub(super) fn size(&self) -> u64 {
+        let kept = self.entries.iter().filter(|entry| !entry.removed);
+        self.other + kept.map(|entry| entry.size).sum::<u64>()
+    }
+
+    /// What is left and may be removed for size, with when it was last
+    /// used: what [`Cache::remove_unused`] takes.
+    pub(super) fn candidates(&self) -> impl Iterator<Item = (usize, Option<Timestamp>)> {
+        let entries = self.entries.iter().enumerate();
+        entries
+            .filter(|(_, e)| !e.removed && !e.pinned && e.newest < Some(self.floor))
+            .map(|(index, entry)| (index, entry.newest))
+    }
+
+    /// Removes the entry `index` unless it was used within the last hour;
+    /// the size this frees.
+    pub(super) fn remove_unused(&mut self, index: usize) -> u64 {
+        match self.remove(index, self.floor) {
+            true => self.entries[index].size,
+            false => 0,
+        }
+    }
+
+    /// The directory that was cleaned, and what came of it.
+    pub(super) fn finish(mut self) -> (PathBuf, Stats) {
+        self.stats.kept = self.size();
+        self.stats.errors += self.errors;
+        (self.root, self.stats)
+    }
 }
 
 #[cfg(test)]
@@ -393,6 +427,12 @@ mod tests {
     use std::fs::{self, FileTimes};
 
     const DAY: Duration = Duration::from_secs(86400);
+
+    fn clean(root: &Path, opts: &Options) -> Option<Stats> {
+        let mut cache = Cache::open(root, opts.clone())?;
+        cache.clean();
+        Some(cache.finish().1)
+    }
 
     /// A file of the cache last used `days` ago.
     fn file(root: &Path, path: &str, days: u32) {

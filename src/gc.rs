@@ -8,35 +8,30 @@
 //!
 //! ```text
 //! ship gc [--all | --cache] [--max-age <duration>] [--max-size <size>]
-//!         [--cache-max-age <duration>] [--cache-max-size <size>]
 //!         [--target-dir <dir>] [--dry-run] [-q]
 //! ```
 //!
 //! - With no option, cleans the target directory of the current project:
 //!   `--target-dir` or `CARGO_TARGET_DIR` if given, else the directory `ship`
 //!   made for the project under the target root, else `target` next to the
-//!   nearest `Cargo.toml` that has one.
+//!   nearest `Cargo.toml` that has one. Without `--target-dir`, also the
+//!   `build.build-dir` of the project when the configuration names one.
 //! - `--all` cleans every project directory under the target root instead,
 //!   and removes those whose project no longer exists; then the caches of
-//!   what `ship` downloaded, as `--cache` does. There `--max-age` and
-//!   `--max-size` are for the projects only: the caches keep the
-//!   configured limits unless `--cache-max-age` or `--cache-max-size`
-//!   says otherwise.
+//!   what `ship` downloaded, as `--cache` does.
 //! - `--cache` cleans only those caches (`$CARGO_HOME/ship`: registry
 //!   index, crate files and unpacked sources, git repositories and
-//!   checkouts): see the `cache` module. `--max-age` and `--max-size` are
-//!   then limits for the caches.
-//! - `--cache-max-age <duration>` and `--cache-max-size <size>`, with
-//!   `--all` or `--cache`, are the limits for the caches: the age for
-//!   unpacked sources and downloads alike. Defaults:
-//!   `[ship] gc-cache-src-max-age`, `gc-cache-max-age`, `gc-cache-max-size`.
+//!   checkouts): see the `cache` module.
 //! - `--max-age <duration>` removes what was not used for that long
-//!   (`12h`, `7d`, `2w`; a bare number is days). Default: `[ship] gc-max-age`.
+//!   (`12h`, `7d`, `2w`; a bare number is days), from everything the
+//!   command cleans. Default: `[ship] gc-max-age` for the projects,
+//!   `gc-cache-src-max-age` and `gc-cache-max-age` for the caches.
 //! - `--max-size <size>` then removes the least recently used artifacts until
 //!   the total is under that size (`500M`, `20G`). With `--all` the limit is
-//!   for all projects together. Artifacts used within the last hour are never
-//!   removed for size: a build may be using them. Default:
-//!   `[ship] gc-max-size`.
+//!   for all projects and the caches together. What was used within the last
+//!   hour is never removed for size: a build may be using it. Default:
+//!   `[ship] gc-max-size` for all projects together, `gc-cache-max-size`
+//!   for the caches.
 //! - `--dry-run` (`-n`) only reports what would be removed.
 //! - `--quiet` (`-q`) prints nothing but errors.
 //!
@@ -157,27 +152,19 @@ Usage: ship gc [OPTIONS]
 
 Options:
       --all                Clean every project under the target root, and
-                           the caches of what ship downloaded. --max-age and
-                           --max-size are then for the projects only: the
-                           caches keep their own limits (--cache-max-age,
-                           --cache-max-size)
+                           the caches of what ship downloaded
       --cache              Clean only the caches of what ship downloaded
-                           (registry and git). --max-age and --max-size are
-                           then for the caches
+                           (registry and git)
       --max-age <DURATION> Remove what was not used for this long, such as
-                           12h, 7d or 2w [default: 7d, or `[ship] gc-max-age`]
+                           12h, 7d or 2w [default: `[ship] gc-max-age` or 7d;
+                           for the caches `gc-cache-src-max-age` or 30d for
+                           unpacked sources, `gc-cache-max-age` or 90d for
+                           downloads]
       --max-size <SIZE>    Then remove the least recently used artifacts until
-                           under this size, such as 500M or 20G
-                           [default: none, or `[ship] gc-max-size`]
-      --cache-max-age <DURATION>
-                           With --all or --cache: remove from the caches what
-                           was not used for this long [default: 30d for
-                           unpacked sources, 90d for downloads, or `[ship]
-                           gc-cache-src-max-age` and `gc-cache-max-age`]
-      --cache-max-size <SIZE>
-                           With --all or --cache: then remove the least
-                           recently used of the caches until under this size
-                           [default: none, or `[ship] gc-cache-max-size`]
+                           under this size, such as 500M or 20G; with --all,
+                           one limit for the projects and the caches together
+                           [default: `[ship] gc-max-size` for the projects and
+                           `gc-cache-max-size` for the caches, or none]
       --target-dir <DIR>   Clean this target directory
   -n, --dry-run            Only report what would be removed
   -q, --quiet              Print nothing but errors
@@ -252,7 +239,7 @@ pub fn clean(dir: &Path, opts: &Options) -> Stats {
     plan.scan();
     plan.age_pass(opts);
     let mut plans = [plan];
-    size_pass(&mut plans, opts);
+    size_pass(&mut plans, None, opts);
     let [plan] = plans;
     plan.finish(opts)
 }
@@ -809,28 +796,45 @@ impl Plan {
 
 /// Removes the least recently used units of all `plans` until their total
 /// size is under the limit.
-fn size_pass(plans: &mut [Plan], opts: &Options) {
+///
+/// With `caches`, the limit is for them too.
+fn size_pass(plans: &mut [Plan], mut caches: Option<&mut cache::Cache>, opts: &Options) {
     let Some(max) = opts.max_size else {
         return;
     };
     let mut total: u64 = plans.iter().map(Plan::size).sum();
+    total += caches.as_ref().map_or(0, |caches| caches.size());
     if total <= max {
         return;
     }
     let limit = timestamp(opts.size_cutoff);
+    let key = |used: Option<Timestamp>| used.map_or((i64::MIN, 0), |t| (t.secs, t.nanos));
+    // The projects in their order, then the caches.
+    let in_caches = plans.len();
     let mut order = Vec::new();
+    if let Some(caches) = &caches {
+        order.extend(
+            caches
+                .candidates()
+                .map(|(i, used)| (key(used), in_caches, i)),
+        );
+    }
     for (p, plan) in plans.iter().enumerate() {
         for (u, unit) in plan.units.iter().enumerate() {
             if !unit.removed && !unit.pinned && unit.newest < Some(limit) {
-                let (secs, nanos) = unit.newest.map_or((i64::MIN, 0), |t| (t.secs, t.nanos));
-                order.push((secs, nanos, p, u));
+                order.push((key(unit.newest), p, u));
             }
         }
     }
     order.sort_unstable();
-    for (_, _, p, u) in order {
+    for (_, p, u) in order {
         if total <= max {
             break;
+        }
+        if p == in_caches {
+            let freed = caches.as_mut().map_or(0, |caches| caches.remove_unused(u));
+            total = total.saturating_sub(freed);
+            continue;
         }
         if plans[p].remove_unit(u, limit, opts.dry_run) {
             total = total.saturating_sub(plans[p].units[u].size);
@@ -1015,6 +1019,34 @@ fn all_projects(cfg: &Config) -> Vec<Plan> {
     plans
 }
 
+/// What `ship gc` cleans in a project: its target directory, and its
+/// `build.build-dir` when that is another directory.
+fn current_dirs(ctx: &Ctx, explicit: Option<&Path>) -> Result<Vec<Plan>, String> {
+    let target = current_project(ctx, explicit);
+    let build = match explicit {
+        Some(_) => None,
+        None => build_dir(ctx),
+    };
+    let Some(build) = build else {
+        return Ok(vec![target?]);
+    };
+    // Only the build directory may be there: `ship check` leaves nothing
+    // in the other.
+    let mut plans: Vec<Plan> = target.into_iter().collect();
+    if !plans.iter().any(|plan| plan.path == build.path) {
+        plans.push(build);
+    }
+    Ok(plans)
+}
+
+/// The `build.build-dir` of the project `ship gc` was run in, when the
+/// configuration names one that exists.
+fn build_dir(ctx: &Ctx) -> Option<Plan> {
+    let ws = crate::manifest::Workspace::load(&ctx.cwd, None).ok()?;
+    let dir = crate::cmd::compile::configured_build_dir(&ctx.cfg, &ws.root_dir).ok()??;
+    Plan::attach(&std::fs::canonicalize(dir).ok()?).ok()
+}
+
 /// The target directory of the project `ship gc` was run in.
 fn current_project(ctx: &Ctx, explicit: Option<&Path>) -> Result<Plan, String> {
     let attach = |dir: &Path| {
@@ -1061,8 +1093,6 @@ struct Args {
     cache: bool,
     max_age: Option<Duration>,
     max_size: Option<u64>,
-    cache_max_age: Option<Duration>,
-    cache_max_size: Option<u64>,
     target_dir: Option<PathBuf>,
     dry_run: bool,
     quiet: bool,
@@ -1080,10 +1110,7 @@ fn parse_args(args: &[OsString]) -> Result<Args, String> {
             Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
             _ => (&*text, None),
         };
-        let takes_value = matches!(
-            name,
-            "--max-age" | "--max-size" | "--cache-max-age" | "--cache-max-size" | "--target-dir"
-        );
+        let takes_value = matches!(name, "--max-age" | "--max-size" | "--target-dir");
         if inline.is_some() && !takes_value {
             return Err(format!("unexpected value for `{name}`"));
         }
@@ -1101,23 +1128,17 @@ fn parse_args(args: &[OsString]) -> Result<Args, String> {
             "--quiet" | "-q" => out.quiet = true,
             "--background" => out.background = true,
             "--help" | "-h" => out.help = true,
-            "--max-age" | "--cache-max-age" => {
+            "--max-age" => {
                 let value = value()?;
                 let age = parse_duration(&value.to_string_lossy())
                     .ok_or_else(|| format!("invalid duration `{}`", value.display()))?;
-                match name {
-                    "--max-age" => out.max_age = Some(age),
-                    _ => out.cache_max_age = Some(age),
-                }
+                out.max_age = Some(age);
             }
-            "--max-size" | "--cache-max-size" => {
+            "--max-size" => {
                 let value = value()?;
                 let size = parse_size(&value.to_string_lossy())
                     .ok_or_else(|| format!("invalid size `{}`", value.display()))?;
-                match name {
-                    "--max-size" => out.max_size = Some(size),
-                    _ => out.cache_max_size = Some(size),
-                }
+                out.max_size = Some(size);
             }
             "--target-dir" => out.target_dir = Some(value()?.into()),
             _ => {
@@ -1132,9 +1153,6 @@ fn parse_args(args: &[OsString]) -> Result<Args, String> {
     }
     if out.cache && (out.all || out.target_dir.is_some()) {
         return Err("`--cache` cannot be used with `--all` or `--target-dir`".into());
-    }
-    if !(out.all || out.cache) && (out.cache_max_age.is_some() || out.cache_max_size.is_some()) {
-        return Err("`--cache-max-age` and `--cache-max-size` need `--all` or `--cache`".into());
     }
     Ok(out)
 }
@@ -1229,39 +1247,46 @@ pub fn main(ctx: &Ctx, args: &[OsString]) -> Result<ExitCode, String> {
     let cfg = &ctx.cfg;
     let age = |key: &str| setting(cfg, key, parse_duration);
     let cache_opts = cache::Options {
-        src_max_age: match args.cache_max_age.or(args.max_age.filter(|_| args.cache)) {
+        src_max_age: match args.max_age {
             Some(age) => age,
             None => age("gc-cache-src-max-age")?.unwrap_or(cache::DEFAULT_SRC_MAX_AGE),
         },
-        max_age: match args.cache_max_age.or(args.max_age.filter(|_| args.cache)) {
+        max_age: match args.max_age {
             Some(age) => age,
             None => age("gc-cache-max-age")?.unwrap_or(cache::DEFAULT_MAX_AGE),
         },
-        max_size: match args.cache_max_size.or(args.max_size.filter(|_| args.cache)) {
+        max_size: match args.max_size {
+            // One limit with the projects: see `size_pass`.
+            Some(_) if args.all => None,
             Some(size) => Some(size),
             None => setting(cfg, "gc-cache-max-size", parse_size)?,
         },
         dry_run: args.dry_run,
     };
-    let clean_cache = || {
-        let Some(root) = crate::config::cargo_home().map(|home| home.join("ship")) else {
-            return;
-        };
-        if let Some(stats) = cache::clean(&root, &cache_opts)
+    let cache_root = crate::config::cargo_home().map(|home| home.join("ship"));
+    let mut caches = cache_root
+        .filter(|_| args.all || args.cache)
+        .and_then(|root| cache::Cache::open(&root, cache_opts));
+    if let Some(caches) = &mut caches {
+        caches.clean();
+    }
+    let report_caches = |caches: Option<cache::Cache>| {
+        if let Some(caches) = caches
             && !quiet
         {
-            println!("{}", describe(&root, &stats, cache_opts.dry_run));
+            let (root, stats) = caches.finish();
+            println!("{}", describe(&root, &stats, args.dry_run));
         }
     };
     if args.cache {
-        clean_cache();
+        report_caches(caches);
         return Ok(ExitCode::SUCCESS);
     }
 
     let found = if args.all {
         all_projects(&ctx.cfg)
     } else {
-        vec![current_project(ctx, args.target_dir.as_deref())?]
+        current_dirs(ctx, args.target_dir.as_deref())?
     };
     let mut plans = Vec::new();
     for mut plan in found {
@@ -1279,7 +1304,13 @@ pub fn main(ctx: &Ctx, args: &[OsString]) -> Result<ExitCode, String> {
             Err(msg) => return Err(msg),
         }
     }
-    size_pass(&mut plans, &opts);
+    let shared = caches.as_mut().filter(|_| args.max_size.is_some());
+    let mut in_use = shared.as_ref().map_or(0, |caches| caches.size());
+    let is_shared = shared.is_some();
+    size_pass(&mut plans, shared, &opts);
+    if is_shared {
+        in_use = caches.as_ref().map_or(in_use, |caches| caches.size());
+    }
 
     let mut total = Stats::default();
     let count = plans.len();
@@ -1294,7 +1325,7 @@ pub fn main(ctx: &Ctx, args: &[OsString]) -> Result<ExitCode, String> {
         total.errors += stats.errors;
     }
     if args.all {
-        clean_cache();
+        report_caches(caches);
     }
     if args.all && !quiet {
         let freed = if opts.dry_run { "would free" } else { "freed" };
@@ -1306,7 +1337,7 @@ pub fn main(ctx: &Ctx, args: &[OsString]) -> Result<ExitCode, String> {
         );
     }
     if let Some(max) = opts.max_size
-        && total.kept > max
+        && total.kept + in_use > max
         && !quiet
     {
         println!(
@@ -1924,9 +1955,42 @@ mod tests {
         }
         let total: u64 = plans.iter().map(Plan::size).sum();
         let opts = Options::new(7 * DAY, Some(total - 1));
-        size_pass(&mut plans, &opts);
+        size_pass(&mut plans, None, &opts);
         assert!(!tmp.0.join("p1/debug").exists());
         assert!(tmp.0.join("p2/debug/artifact").exists());
+    }
+
+    #[test]
+    fn size_limit_is_shared_with_the_caches() {
+        let tmp = Tmp::new("shared-caches");
+        let project = tmp.0.join("p");
+        file(&project.join("debug/old"), 5);
+        file(&project.join("debug/new"), 1);
+        let root = tmp.0.join("ship");
+        let crates = root.join("registry/crates.io/crates");
+        file(&crates.join("old-1.0.0.crate"), 6);
+        file(&crates.join("new-1.0.0.crate"), 2);
+        let limits = cache::Options {
+            src_max_age: 30 * DAY,
+            max_age: 90 * DAY,
+            max_size: None,
+            dry_run: false,
+        };
+        let mut caches = cache::Cache::open(&root, limits).unwrap();
+        caches.clean();
+        let mut plan = Plan::attach(&project).unwrap();
+        plan.scan();
+        let mut plans = vec![plan];
+        // Two of the four must go: the oldest of each.
+        let total = plans[0].size() + caches.size();
+        let opts = Options::new(7 * DAY, Some(total / 2));
+        size_pass(&mut plans, Some(&mut caches), &opts);
+        assert!(!crates.join("old-1.0.0.crate").exists());
+        assert!(!project.join("debug/old").exists());
+        assert!(crates.join("new-1.0.0.crate").exists());
+        assert!(project.join("debug/new").exists());
+        let (_, stats) = caches.finish();
+        assert_eq!((stats.removed, stats.errors), (1, 0));
     }
 
     #[cfg(unix)]
@@ -2186,24 +2250,6 @@ mod tests {
         assert!(parse_args(&os(&["--max-age"])).is_err());
         assert!(parse_args(&os(&["--max-age", "soon"])).is_err());
         assert!(parse_args(&os(&["--max-size", "big"])).is_err());
-        assert_eq!(
-            parse_args(&os(&[
-                "--all",
-                "--cache-max-age=1d",
-                "--cache-max-size",
-                "1G"
-            ])),
-            Ok(Args {
-                all: true,
-                cache_max_age: Some(Duration::from_secs(86400)),
-                cache_max_size: Some(1 << 30),
-                ..Args::default()
-            })
-        );
-        assert!(parse_args(&os(&["--cache", "--cache-max-age", "1d"])).is_ok());
-        // They are for the caches, which the plain command leaves alone.
-        assert!(parse_args(&os(&["--cache-max-age", "1d"])).is_err());
-        assert!(parse_args(&os(&["--cache-max-size", "big", "--all"])).is_err());
         assert!(parse_args(&os(&["--all=yes"])).is_err());
         assert!(parse_args(&os(&["--all", "--target-dir", "x"])).is_err());
         assert!(parse_args(&os(&["extra"])).is_err());
