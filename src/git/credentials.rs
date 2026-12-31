@@ -166,6 +166,11 @@ pub(super) fn find(url: &str, user: Option<&str>) -> Option<Login> {
 
 /// [`find`], with the configuration given.
 pub(super) fn from_config(config: &Config, url: &str, user: Option<&str>) -> Option<Login> {
+    // The question to a helper is made of lines: a URL with a line break in
+    // it (from a manifest, say) could ask for the password of another host.
+    if url.contains(|c: char| c.is_control()) {
+        return None;
+    }
     let place = Place::of(url)?;
     let last = |name: &str| place.settings(config, user, name).pop();
     let mut user = user.map(str::to_string).or_else(|| last("username"));
@@ -342,6 +347,14 @@ mod tests {
             ask(text, "https://host/", None),
             Some(("me".into(), "x=y".into()))
         );
+        // A line break in the URL is not one more line of the question.
+        for url in [
+            "https://evil/x\nhost=host",
+            "https://evil\nhost=host/x",
+            "https://evil/x\rhost=host",
+        ] {
+            assert_eq!(ask(text, url, None), None);
+        }
         // One that says to stop, and none at all.
         let text = "[credential]\nhelper = \"!echo quit=1;:\"\n\
                     helper = \"!printf 'username=a\\\\npassword=b\\\\n';:\"\n";

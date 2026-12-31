@@ -1606,7 +1606,7 @@ fn downloads_many_crates_at_once() {
         .collect();
     // One that fails does not stop the others.
     crates[5].checksum = "00".repeat(32);
-    server.state().delay = Duration::from_millis(40);
+    server.state().delay = Duration::from_millis(150);
 
     let registry = server.registry(&temp);
     let mut finished = Vec::new();
@@ -1633,8 +1633,8 @@ fn downloads_many_crates_at_once() {
     assert_eq!(registry.stats().crate_downloads, 23);
     // config.json was asked for once, whatever the number of threads.
     assert_eq!(server.requests("/config.json").len(), 1);
-    // One at a time, 25 requests of 40 ms take a second.
-    assert!(elapsed < Duration::from_millis(800), "took {elapsed:?}");
+    // One at a time, 25 requests of 150 ms take almost four seconds.
+    assert!(elapsed < Duration::from_secs(3), "took {elapsed:?}");
 }
 
 #[test]

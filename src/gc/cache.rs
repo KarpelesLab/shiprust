@@ -84,6 +84,17 @@ struct Entry {
     removed: bool,
 }
 
+/// The lock of an entry, held. Released by unlocking it: a process that is
+/// being started may have a copy of the open file until its `exec`, and
+/// closing ours would then leave the lock taken.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Where the marker of an entry is.
 enum Mark {
     /// A file of the entry's directory.
@@ -262,7 +273,7 @@ impl Cache {
         let held = match &entry.lock {
             Some(path) if path.is_file() => match File::open(path) {
                 Ok(file) => match file.try_lock() {
-                    Ok(()) => Some(file),
+                    Ok(()) => Some(Held(file)),
                     Err(TryLockError::WouldBlock) => return false,
                     Err(TryLockError::Error(_)) => None,
                 },
@@ -521,16 +532,7 @@ mod tests {
         }
 
         // By size: everything but what was just used, and the locks.
-        drop(lock);
-        // A process another test is starting may still hold a copy of the
-        // lock, from its fork to its exec: wait until it is really free.
-        let held = root.join(registry).join("locks/held-1.0.0.lock");
-        for _ in 0..500 {
-            if File::open(&held).is_ok_and(|file| file.try_lock().is_ok()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        drop(Held(lock));
         opts.max_size = Some(0);
         let stats = clean(&root, &opts).unwrap();
         assert_eq!(stats.errors, 0, "{stats:?}");
