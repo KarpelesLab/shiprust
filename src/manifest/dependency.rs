@@ -5,6 +5,7 @@
 use super::package::{Edition, InheritCtx};
 use super::table::{Diag, Tbl, expected};
 use super::{Error, Stage, normalize};
+use crate::cfgexpr::Platform;
 use std::path::{Path, PathBuf};
 use toml::Value;
 
@@ -142,6 +143,12 @@ pub(super) fn collect(
                 );
             }
             let tbl = targets.sub(spec, table);
+            // One that does not parse is an error of the resolution.
+            if let Ok(platform) = Platform::parse(spec) {
+                for warning in platform.warnings() {
+                    diag.warn(Stage::DependencyKeys, warning);
+                }
+            }
             sections(&tbl, Some(spec), of, ctx, diag, &mut out)?;
             tbl.finish(Stage::Keys, diag);
         }
@@ -171,9 +178,14 @@ fn sections(
             };
             diag.underscore(Stage::Dependencies, of.edition, tbl, (old, new), &place)?;
         }
-        let legacy = legacy.map(|section| section.as_if_at(tbl, new));
         let Some(section) = current.or(legacy) else {
             continue;
+        };
+        // Unknown keys are named with the section's new name and the
+        // platform as cargo writes it.
+        let section = match target.and_then(|spec| Platform::parse(spec).ok()) {
+            Some(platform) => section.as_if_at(format!("target.{platform}.{new}")),
+            None => section.as_if_at(tbl.plain_key(new)),
         };
         for (name, value) in section.entries() {
             let mut parsed = match value {
@@ -192,6 +204,7 @@ fn sections(
                     parse(name, value, &section, of.dir, Stage::DependencyKeys, diag)?
                 }
             };
+            requirement(&parsed.dep, diag);
             parsed.dep.kind = kind;
             parsed.dep.target = target.map(str::to_string);
             parsed.dep.default_features = parsed.default_features.unwrap_or(true);
@@ -205,6 +218,22 @@ fn sections(
         }
     }
     Ok(())
+}
+
+/// Warns about the build metadata of a version requirement.
+fn requirement(dep: &Dependency, diag: &mut Diag) {
+    if let Some(req) = &dep.version_req
+        && req.contains('+')
+    {
+        diag.warn(
+            Stage::Requirements,
+            format!(
+                "version requirement `{req}` for dependency `{}` includes semver metadata which \
+                 will be ignored, removing the metadata is recommended to avoid confusion",
+                dep.name
+            ),
+        );
+    }
 }
 
 /// One entry of a `[patch.<source>]` table: a dependency as anywhere else,
@@ -244,6 +273,7 @@ pub(super) fn patch_entry(
     }
     let parsed = parse(name, value, section, base, Stage::Keys, diag)?;
     let mut dep = parsed.dep;
+    requirement(&dep, diag);
     dep.default_features = parsed.default_features.unwrap_or(true);
     Ok(dep)
 }

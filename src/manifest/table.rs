@@ -173,22 +173,25 @@ impl<'a> Tbl<'a> {
     where
         'a: 'b,
     {
-        let plain = if self.plain.is_empty() {
-            key.to_string()
-        } else {
-            format!("{}.{key}", self.plain)
-        };
         Tbl {
-            plain,
+            plain: self.plain_key(key),
             ..Tbl::new(self.file, self.key(key), table)
         }
     }
 
-    /// This table, with its unknown keys named as if it was at `key` in
-    /// `parent`: cargo knows a deprecated section by its new name.
-    pub fn as_if_at(mut self, parent: &Tbl<'_>, key: &str) -> Tbl<'a> {
-        self.plain = parent.sub(key, self.table).plain;
+    /// This table, with its unknown keys named as if it was at `path`:
+    /// cargo knows a deprecated section by its new name.
+    pub fn as_if_at(mut self, path: String) -> Tbl<'a> {
+        self.plain = path;
         self
+    }
+
+    /// The dotted path of `key` in this table, without any quotes.
+    pub fn plain_key(&self, key: &str) -> String {
+        match self.plain.as_str() {
+            "" => key.to_string(),
+            plain => format!("{plain}.{key}"),
+        }
     }
 
     /// The dotted path of `key` in this table.
@@ -315,7 +318,7 @@ impl<'a> Tbl<'a> {
         let used = self.used.borrow();
         for key in self.table.keys() {
             if !used.contains(&key.as_str()) {
-                diag.unused(stage, &self.sub(key, self.table).plain);
+                diag.unused(stage, &self.plain_key(key));
             }
         }
     }

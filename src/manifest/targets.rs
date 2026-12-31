@@ -279,7 +279,7 @@ fn crate_types(
 }
 
 /// The keys every target table has, over the defaults of `target`.
-fn common_keys(tbl: &Tbl<'_>, target: &mut Target) -> Result<(), Error> {
+fn common_keys(tbl: &Tbl<'_>, target: &mut Target, diag: &mut Diag) -> Result<(), Error> {
     if let Some(value) = tbl.bool("test")? {
         target.test = value;
     }
@@ -296,6 +296,14 @@ fn common_keys(tbl: &Tbl<'_>, target: &mut Target) -> Result<(), Error> {
         target.harness = value;
     }
     if let Some(value) = tbl.str("edition")? {
+        diag.warn(
+            Stage::Sources,
+            format!(
+                "`edition` is set on {} `{}` which is deprecated",
+                target.kind.human(),
+                target.name
+            ),
+        );
         target.edition = Edition::parse(value).ok_or_else(|| {
             tbl.err(
                 "edition",
@@ -434,7 +442,7 @@ fn library(
         edition: cx.edition,
         required_features: Vec::new(),
     };
-    common_keys(&tbl, &mut target)?;
+    common_keys(&tbl, &mut target, diag)?;
     tbl.finish(Stage::Keys, diag);
     Ok(Some(target))
 }
@@ -612,7 +620,7 @@ fn section(
             required_features: Vec::new(),
         };
         if let Some(tbl) = declared.tbl {
-            common_keys(tbl, &mut target)?;
+            common_keys(tbl, &mut target, diag)?;
             let (types, proc_macro) = crate_types(tbl, kind, &target.name, cx, diag)?;
             if kind == TargetKind::Example {
                 if let Some(types) = types {

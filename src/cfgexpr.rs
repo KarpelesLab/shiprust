@@ -259,11 +259,10 @@ impl Platform {
         }
     }
 
-    /// Notes on a platform that parses but probably does not mean what its
-    /// author wants, the cases cargo warns about: `feature = "..."` and the
-    /// cfgs that depend on the profile rather than on the target, none of
-    /// which are set when target-specific dependencies are selected.
-    #[cfg_attr(not(test), allow(dead_code))] // Only the tests use it so far.
+    /// What cargo warns of in a platform that parses but does not mean what
+    /// its author wants: `feature = "..."` and the cfgs that depend on the
+    /// profile rather than on the target, none of which are set when
+    /// target-specific dependencies are selected. One per use.
     pub fn warnings(&self) -> Vec<String> {
         fn walk(expr: &CfgExpr, out: &mut Vec<String>) {
             match expr {
@@ -277,20 +276,23 @@ impl Platform {
                         "test" | "debug_assertions" | "proc_macro"
                     ) {
                         out.push(format!(
-                            "`{name}` is never set when selecting target-specific \
-                             dependencies, so it has no effect in a `[target]` table; \
-                             it depends on the profile, not on the target"
+                            "Found `{name}` in `target.'cfg(...)'.dependencies`. This value \
+                             is not supported for selecting dependencies and will not work as \
+                             expected. To learn more visit \
+                             https://doc.rust-lang.org/cargo/reference/\
+                             specifying-dependencies.html#platform-specific-dependencies"
                         ));
                     }
                 }
-                CfgExpr::Value(Cfg::KeyPair(key, value)) => {
+                CfgExpr::Value(Cfg::KeyPair(key, _)) => {
                     if key.name == "feature" {
-                        out.push(format!(
-                            "`feature = \"{value}\"` is never set when selecting \
-                             target-specific dependencies, so it has no effect in a \
-                             `[target]` table; make the dependency optional and enable \
-                             it from the `[features]` table instead"
-                        ));
+                        out.push(
+                            "Found `feature = ...` in `target.'cfg(...)'.dependencies`. This \
+                             key is not supported for selecting dependencies and will not work \
+                             as expected. Use the [features] section instead: \
+                             https://doc.rust-lang.org/cargo/reference/features.html"
+                                .to_string(),
+                        );
                     }
                 }
                 CfgExpr::True | CfgExpr::False => {}
@@ -1086,10 +1088,10 @@ unix
 
         let warnings = platform("cfg(all(unix, feature = \"std\"))").warnings();
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].starts_with("`feature = \"std\"` is never set"));
+        assert!(warnings[0].starts_with("Found `feature = ...` in"));
 
         let warnings = platform("cfg(any(test, not(debug_assertions), proc_macro))").warnings();
         assert_eq!(warnings.len(), 3);
-        assert!(warnings[0].starts_with("`test` is never set"));
+        assert!(warnings[0].starts_with("Found `test` in"));
     }
 }

@@ -390,6 +390,7 @@ aa = 1
 name = "t"
 path = "src/lib.rs"
 proc_macro = false
+edition = "2018"
 [dependencies]
 l = { path = "l", default_features = false, k = 1 }
 w = { workspace = true, default-features = false }
@@ -397,6 +398,8 @@ w = { workspace = true, default-features = false }
 l = { path = "l", default_features = false, default-features = false, public = true, "a b" = 1 }
 [target."cfg(unix)".build_dependencies]
 l = { path = "l" }
+[target."cfg(any(test,feature=\"a\"))".dependencies]
+l = { path = "l", version = "0.1.0+m", k = 1 }
 [lints.rust]
 unused = { level = "warn", foo = 1 }
 [lints.zz]
@@ -460,6 +463,7 @@ w = { path = "l", package = "l", default_features = true, k = 1 }
         "`package.edition` is unspecified, defaulting to `2015` while the latest is `2024`"
             .to_string(),
         "`[project]` is deprecated in favor of `[package]`".to_string(),
+        "`edition` is set on test `t` which is deprecated".to_string(),
         format!(
             "file `{}` found to be present in multiple build targets:\n  * `lib` target \
              `x`\n  * `integration-test` target `t`",
@@ -467,6 +471,19 @@ w = { path = "l", package = "l", default_features = true, k = 1 }
         ),
         unused("dependencies.l.k"),
         unused("dev-dependencies.l.a b"),
+        "Found `test` in `target.'cfg(...)'.dependencies`. This value is not supported for \
+         selecting dependencies and will not work as expected. To learn more visit \
+         https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html\
+         #platform-specific-dependencies"
+            .to_string(),
+        "Found `feature = ...` in `target.'cfg(...)'.dependencies`. This key is not supported \
+         for selecting dependencies and will not work as expected. Use the [features] section \
+         instead: https://doc.rust-lang.org/cargo/reference/features.html"
+            .to_string(),
+        unused("target.cfg(any(test, feature = \"a\")).dependencies.l.k"),
+        "version requirement `0.1.0+m` for dependency `l` includes semver metadata which will \
+         be ignored, removing the metadata is recommended to avoid confusion"
+            .to_string(),
         unused("`lints.rust.unused.foo`"),
         tool("zz"),
         "`panic` setting is ignored for `test` profile".to_string(),

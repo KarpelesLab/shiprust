@@ -128,8 +128,10 @@ pub enum Stage {
     Package,
     /// What the targets are made of.
     Sources,
-    /// Unknown keys of a dependency.
+    /// Unknown keys of a dependency, and the platforms of `[target]`.
     DependencyKeys,
+    /// The version requirements.
+    Requirements,
     /// `[lints]`.
     Lints,
     /// `[profile]`.
