@@ -43,14 +43,15 @@ fn clippy_args(no_deps: bool, args: &[OsString]) -> OsString {
 
 /// `ship clippy`.
 pub fn clippy(session: &mut Session, args: &ClippyArgs) -> Outcome {
-    if let Some(options) = &args.fix {
-        super::fix::check_vcs(&session.ctx.cwd, options)?;
-    }
+    let build_args = match &args.fix {
+        Some(options) => super::fix::before(session, &args.build, options)?,
+        None => args.build.clone(),
+    };
     // Before anything starts a thread: the compilers inherit it, and the
     // driver names it as something its results depend on.
     // SAFETY: `ship` has started no thread yet.
     unsafe { std::env::set_var("CLIPPY_ARGS", clippy_args(args.no_deps, &args.args)) };
-    let mut prepared = compile::prepare(session, &args.build, Intent::Check)?;
+    let mut prepared = compile::prepare(session, &build_args, Intent::Check)?;
     let name = format!("clippy-driver{}", std::env::consts::EXE_SUFFIX);
     let driver = prepared.toolchain.rustc.with_file_name(name);
     if !driver.is_file() {
@@ -62,10 +63,10 @@ pub fn clippy(session: &mut Session, args: &ClippyArgs) -> Outcome {
     }
     prepared.for_clippy(driver);
     if let Some(options) = &args.fix {
-        return super::fix::run(session, prepared, &args.build, options);
+        return super::fix::run(session, prepared, &build_args, options);
     }
-    let roots = select::targets(&prepared.packages, &args.build.targets, Intent::Check)?;
-    let outcome = compile::build(session, &prepared, &args.build, roots, Lower::Everything)?;
+    let roots = select::targets(&prepared.packages, &build_args.targets, Intent::Check)?;
+    let outcome = compile::build(session, &prepared, &build_args, roots, Lower::Everything)?;
     match outcome.status {
         build::Status::Success => Ok(ExitCode::SUCCESS),
         _ => Err(compile::failed(&outcome)),

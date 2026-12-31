@@ -715,8 +715,8 @@ impl<'a> Invoker<'a> {
             // command and no `[lints]` makes other command lines.
             args.push("--force-warn=unused_crate_dependencies".into());
         }
-        if primary {
-            args.extend(self.req.primary_args.iter().map(OsString::from));
+        if primary && let Some(own) = self.req.primary_args.get(&target.edition) {
+            args.extend(own.iter().map(OsString::from));
         }
         if self.plan.roots.contains(&unit) {
             args.extend(self.req.extra_args.iter().cloned());

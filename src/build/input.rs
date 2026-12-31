@@ -5,8 +5,9 @@
 //! read the command line. Nothing here is looked up by the build: it does
 //! not read manifests, lock files, configuration files or the environment.
 
-use crate::manifest::{Package, Profiles, TargetKind};
+use crate::manifest::{Edition, Package, Profiles, TargetKind};
 use crate::sched;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -379,9 +380,10 @@ pub struct Request {
     /// built with them is kept apart from what is built without.
     pub extra_args: Vec<std::ffi::OsString>,
     /// Arguments for every compiler run of the packages the roots name
-    /// (not their build scripts' runs): the lints of `ship fix --edition`.
-    /// Part of what those units are, like [`Request::extra_args`].
-    pub primary_args: Vec<String>,
+    /// (not their build scripts' runs), by the edition of the target: the
+    /// lints of `ship fix --edition`. Part of what those units are, like
+    /// [`Request::extra_args`].
+    pub primary_args: BTreeMap<Edition, Vec<String>>,
     /// Whether the command is about every library and program of the
     /// packages (it names no target, or `--lib` and `--bins`, or
     /// `--all-targets`): only then can a `[dependencies]` entry be said to

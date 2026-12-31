@@ -120,7 +120,7 @@ impl Scratch {
             host_linker: None,
             incremental: Some(false),
             extra_args: Vec::new(),
-            primary_args: Vec::new(),
+            primary_args: Default::default(),
             exhaustive: true,
             toolchain: Toolchain::from_path(),
             cargo_exe: Some(PathBuf::from("/opt/ship/bin/ship")),

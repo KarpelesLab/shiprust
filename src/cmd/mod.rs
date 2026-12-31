@@ -41,6 +41,7 @@ mod info;
 mod install;
 mod login;
 mod metadata;
+mod migrate;
 mod new;
 mod owner;
 mod package;

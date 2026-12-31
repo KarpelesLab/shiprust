@@ -1139,8 +1139,10 @@ impl Plan {
                         h.os(arg);
                     }
                 }
-                if !req.primary_args.is_empty() && self.primary.contains(&unit.pkg) {
-                    h.str("primary-args").strs(&req.primary_args);
+                if let Some(args) = req.primary_args.get(&target.edition)
+                    && self.primary.contains(&unit.pkg)
+                {
+                    h.str("primary-args").strs(args);
                 }
             }
             let mut meta = h.clone();

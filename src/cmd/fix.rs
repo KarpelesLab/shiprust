@@ -2,11 +2,12 @@
 //! clippy) suggests.
 //!
 //! The command is a `ship check` of the selected packages, of the same
-//! targets (the library and the programs unless others are named, as
-//! cargo 1.101 does: `--all-targets` reaches the tests too), whose
-//! diagnostics are read instead of shown. The suggestions the compiler marks `MachineApplicable` are
-//! written into the source files, and the check is run again on what
-//! changed: a fix may uncover another one. This goes on until nothing
+//! targets (the library and the programs unless others are named; every
+//! target with `--edition` or `--edition-idioms`, as cargo 1.101 does),
+//! whose diagnostics are read instead of shown. The suggestions the
+//! compiler marks `MachineApplicable` are written into the source files,
+//! and the check is run again on what changed: a fix may uncover another
+//! one. This goes on until nothing
 //! more applies, four times at most, as in cargo. Then the files are said
 //! (`Fixed src/lib.rs (2 fixes)`) and a last check shows what is left.
 //!
@@ -31,7 +32,9 @@
 //!
 //! `--edition` fixes what the lints that prepare the code for the next
 //! edition find, and nothing else (`--cap-lints=allow --force-warn
-//! rust-2024-compatibility`), `--edition-idioms` adds the lints of
+//! rust-2024-compatibility`), each target from its own edition. First the
+//! manifests of the selected members are rewritten where the 2024 edition
+//! no longer reads a key ([`super::migrate`]). `--edition-idioms` adds the lints of
 //! the idioms of the 2018 edition, as cargo does; the `edition` of the
 //! manifest is for the user to change afterwards, as with cargo.
 //!
@@ -42,13 +45,8 @@
 //!   which only compiles what the fixes changed. The files end up the
 //!   same. The `Fixed` lines come sorted by file, one per file, where
 //!   cargo may print two for a file that two targets share.
-//! - `--edition` does not rewrite the manifest for the next edition
-//!   (cargo renames the keys the 2024 edition no longer reads, such as
-//!   `dev_dependencies`, and says `Fixed Cargo.toml`): the selected
-//!   packages must all be on the same edition. The `Migrating` line is
-//!   said of each manifest, not of each source file as well. Neither
-//!   cargo nor `ship` changes `edition` in the manifest: that is left to
-//!   do by hand once the migration is done.
+//! - The `Migrating` lines of the source files come before the check, in
+//!   the order of the targets; cargo says each as it compiles it.
 //! - With `--broken-code`, fixes that break a crate are kept and the last
 //!   check shows the errors of the files as they now are, and fails;
 //!   cargo keeps them too, but shows the diagnostics of before the fixes
@@ -57,13 +55,15 @@
 
 use super::compile::{self, Capture, Lower, Prepared};
 use super::select::{self, Roots};
-use super::{Failure, Outcome, Session};
+use super::tomledit::Document;
+use super::{Failure, Outcome, Session, migrate};
 use crate::build::{self, Intent};
 use crate::cli::{BuildArgs, FixArgs, FixOptions};
 use crate::json;
-use crate::manifest::Edition;
+use crate::manifest::{Edition, Package, Target, TargetKind, Workspace};
 use crate::rustc::diag::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -323,7 +323,7 @@ struct Fixed {
 /// `cargo fix` does: `dir`, the directory the command is run in, must be
 /// in a git repository without uncommitted changes, unless `options` say
 /// otherwise. To be asked before anything is written (the lock file).
-pub fn check_vcs(dir: &Path, options: &FixOptions) -> Result<(), Failure> {
+fn check_vcs(dir: &Path, options: &FixOptions) -> Result<(), Failure> {
     if options.allow_no_vcs {
         return Ok(());
     }
@@ -367,71 +367,170 @@ pub fn check_vcs(dir: &Path, options: &FixOptions) -> Result<(), Failure> {
     )))
 }
 
-/// The lints `--edition` and `--edition-idioms` add for the selected
-/// packages, said as cargo says the migration.
-fn edition_args(
-    session: &mut Session,
-    prepared: &Prepared,
-    options: &FixOptions,
-) -> Result<Vec<String>, Failure> {
-    let mut args = Vec::new();
-    if !options.edition && !options.edition_idioms {
-        return Ok(args);
+/// The edition after `edition`.
+fn next_edition(edition: Edition) -> Option<Edition> {
+    match edition {
+        Edition::E2015 => Some(Edition::E2018),
+        Edition::E2018 => Some(Edition::E2021),
+        Edition::E2021 => Some(Edition::E2024),
+        Edition::E2024 => None,
     }
-    let members = &prepared.packages.members;
-    let editions: BTreeSet<&'static str> = members
-        .iter()
-        .flat_map(|member| member.manifest.targets.iter())
-        .map(|target| target.edition.as_str())
-        .collect();
-    let mut editions = editions.into_iter();
-    let (Some(edition), None) = (editions.next(), editions.next()) else {
-        return Err(Failure::new(
-            "`--edition` and `--edition-idioms` for packages or targets on several editions \
-             at once are not supported yet: select the packages of one edition with `-p`",
-        ));
+}
+
+/// The arguments `--edition` and `--edition-idioms` add to the compiler
+/// for the targets of the selected packages, by the edition of the target.
+fn edition_args(options: &FixOptions) -> BTreeMap<Edition, Vec<String>> {
+    let mut all = BTreeMap::new();
+    for edition in [
+        Edition::E2015,
+        Edition::E2018,
+        Edition::E2021,
+        Edition::E2024,
+    ] {
+        let mut args = Vec::new();
+        if options.edition {
+            // The lints of the migration and no other, as in cargo: a fix
+            // of another lint that fails to apply would stop it. On the
+            // latest edition there are none, and nothing is fixed.
+            args.push("--cap-lints=allow".to_string());
+            if let Some(next) = next_edition(edition) {
+                args.push("--force-warn".to_string());
+                args.push(format!("rust-{}-compatibility", next.as_str()));
+            }
+        }
+        // As in cargo, 2018 is the one edition with a lint group of idioms.
+        if options.edition_idioms && edition == Edition::E2018 {
+            args.push("-Wrust-2018-idioms".to_string());
+        }
+        if !args.is_empty() {
+            all.insert(edition, args);
+        }
+    }
+    all
+}
+
+/// Rewrites the manifests of the selected packages for their next edition
+/// (`--edition`), and says so as cargo does. A workspace root without a
+/// package comes first, when it has something to rewrite; one with a
+/// package is only touched when that package is selected.
+fn migrate_manifests(session: &mut Session, args: &BuildArgs) -> Result<(), Failure> {
+    let ws =
+        Workspace::load(&session.ctx.cwd, args.manifest_path.as_deref()).map_err(Failure::new)?;
+    let members = select::members(&ws, args).map_err(Failure::new)?;
+    let read = |path: &Path| -> Result<Document, Failure> {
+        std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| Document::parse(&text))
+            .map_err(|e| Failure::new(format!("failed to read `{}`: {e}", path.display())))
     };
-    if options.edition {
-        let next = match Edition::parse(edition) {
-            Some(Edition::E2015) => Some("2018"),
-            Some(Edition::E2018) => Some("2021"),
-            Some(Edition::E2021) => Some("2024"),
-            _ => None,
+    let inherited = read(&ws.root_manifest)?
+        .value()
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(|table| table.as_table())
+        .cloned()
+        .unwrap_or_default();
+    let mut manifests: Vec<(&Path, Edition)> = Vec::new();
+    let latest = members.iter().map(|member| member.edition).max();
+    if ws.root_package.is_none()
+        && let Some(edition) = latest
+    {
+        manifests.push((&ws.root_manifest, edition));
+    }
+    // The root package after the members, as cargo has them.
+    let (root, others): (Vec<&Package>, Vec<&Package>) = members
+        .iter()
+        .partition(|member| member.manifest_path == ws.root_manifest);
+    let packages = others.into_iter().chain(root);
+    manifests.extend(packages.map(|p| (p.manifest_path.as_path(), p.edition)));
+    for (path, edition) in manifests {
+        let Some(next) = next_edition(edition) else {
+            continue;
         };
-        for member in members {
-            let name = &member.id.name;
-            match next {
-                Some(next) => {
-                    let manifest = &member.manifest.manifest_path;
-                    let shown = manifest
-                        .strip_prefix(&session.ctx.cwd)
-                        .unwrap_or(manifest)
-                        .display();
-                    session.shell.status(
-                        "Migrating",
-                        format_args!("{shown} from {edition} edition to {next}"),
-                    );
-                }
-                None => session.shell.note(format_args!(
-                    "`{name}` is already on the latest edition ({edition}), unable to migrate \
-                     further"
+        let shown = path.strip_prefix(&ws.root_dir).unwrap_or(path).display();
+        let mut doc = read(path)?;
+        let fixes = match next {
+            Edition::E2024 => migrate::manifest(&mut doc, &inherited)
+                .map_err(|e| Failure::new(format!("cannot migrate `{shown}`: {e}")))?,
+            _ => 0,
+        };
+        let virtual_root = ws.root_package.is_none() && path == ws.root_manifest;
+        if fixes == 0 && virtual_root {
+            continue;
+        }
+        say_migrating(session, &shown, edition, next);
+        if fixes > 0 {
+            super::add::write(path, &doc)?;
+            say_fixed(session, &shown, fixes);
+        }
+    }
+    Ok(())
+}
+
+fn say_migrating(session: &mut Session, what: &dyn Display, from: Edition, to: Edition) {
+    session.shell.status(
+        "Migrating",
+        format_args!("{what} from {} edition to {}", from.as_str(), to.as_str()),
+    );
+}
+
+fn say_fixed(session: &mut Session, what: &dyn Display, fixes: usize) {
+    let noun = if fixes == 1 { "fix" } else { "fixes" };
+    session
+        .shell
+        .status("Fixed", format_args!("{what} ({fixes} {noun})"));
+}
+
+/// Says of the root source file of each target to be checked which edition
+/// it is migrated to, or that there is none (`--edition`).
+fn say_sources(session: &mut Session, prepared: &Prepared, roots: &Roots) {
+    let root = &prepared.ws.root_dir;
+    let mut said: HashSet<&Path> = HashSet::new();
+    for (id, selected) in roots {
+        let members = &prepared.packages.members;
+        let Some(member) = members.iter().find(|member| member.id == *id) else {
+            continue;
+        };
+        let is_root = |target: &&Target| {
+            !selected.is_empty() && target.kind == TargetKind::CustomBuild
+                || selected
+                    .iter()
+                    .any(|s| s.kind == target.kind && s.name == target.name)
+        };
+        let targets = &member.manifest.targets;
+        // The build script is compiled first.
+        let mut targets: Vec<&Target> = targets.iter().filter(is_root).collect();
+        targets.sort_by_key(|target| target.kind != TargetKind::CustomBuild);
+        for target in targets {
+            if !said.insert(&target.path) {
+                continue;
+            }
+            let shown = target.path.strip_prefix(root).unwrap_or(&target.path);
+            let shown = shown.display();
+            match next_edition(target.edition) {
+                Some(next) => say_migrating(session, &shown, target.edition, next),
+                None => session.shell.warning(format_args!(
+                    "`{shown}` is already on the latest edition (2024), unable to migrate \
+                     further\n\n{HOW_TO_MIGRATE}\n"
                 )),
             }
         }
-        if let Some(next) = next {
-            // The lints of the migration and no other, as in cargo: a fix
-            // of another lint that fails to apply would stop it.
-            args.push("--cap-lints=allow".to_string());
-            args.push("--force-warn".to_string());
-            args.push(format!("rust-{next}-compatibility"));
-        }
     }
-    // As in cargo, 2018 is the one edition with a lint group of idioms.
-    if options.edition_idioms && edition == "2018" {
-        args.push("-Wrust-2018-idioms".to_string());
-    }
-    Ok(args)
 }
+
+/// What to do with a package whose edition was changed before `ship fix
+/// --edition`.
+const HOW_TO_MIGRATE: &str = "\
+If you are trying to migrate from the previous edition (2021), the
+process requires following these steps:
+
+1. Start with `edition = \"2021\"` in `Cargo.toml`
+2. Run `ship fix --edition`
+3. Modify `Cargo.toml` to set `edition = \"2024\"`
+4. Run `ship build` or `ship test` to verify the fixes worked
+
+More details may be found at
+https://doc.rust-lang.org/edition-guide/editions/transitioning-an-existing-project-to-a-new-edition.html";
 
 /// The files a rendered diagnostic points at: its ` --> file:line:column`
 /// lines.
@@ -483,25 +582,45 @@ fn report_failure(session: &mut Session, name: &str, files: &[String], errors: &
     session.shell.note("original diagnostics will follow:");
 }
 
+/// What comes before anything is resolved: the question to version control
+/// and the manifests. Returns what to check, which is every target when an
+/// edition option is given and no target is, as in cargo.
+pub fn before(
+    session: &mut Session,
+    args: &BuildArgs,
+    options: &FixOptions,
+) -> Result<BuildArgs, Failure> {
+    check_vcs(&session.ctx.cwd, options)?;
+    let mut args = args.clone();
+    if (options.edition || options.edition_idioms) && args.targets.is_default() {
+        args.targets.all_targets = true;
+    }
+    if options.edition {
+        migrate_manifests(session, &args)?;
+    }
+    Ok(args)
+}
+
 /// `ship fix`.
 pub fn fix(session: &mut Session, args: &FixArgs) -> Outcome {
-    check_vcs(&session.ctx.cwd, &args.fix)?;
-    let prepared = compile::prepare(session, &args.build, Intent::Check)?;
-    run(session, prepared, &args.build, &args.fix)
+    let build_args = before(session, &args.build, &args.fix)?;
+    let prepared = compile::prepare(session, &build_args, Intent::Check)?;
+    run(session, prepared, &build_args, &args.fix)
 }
 
 /// Fixes what the check of `prepared` suggests: `ship fix`, and `ship
-/// clippy --fix` once the driver is in place. [`check_vcs`] comes first.
+/// clippy --fix` once the driver is in place. [`before`] comes first.
 pub fn run(
     session: &mut Session,
     mut prepared: Prepared,
     build_args: &BuildArgs,
     options: &FixOptions,
 ) -> Outcome {
-    prepared
-        .primary_args
-        .extend(edition_args(session, &prepared, options)?);
+    prepared.primary_args = edition_args(options);
     let roots: Roots = select::targets(&prepared.packages, &build_args.targets, Intent::Check)?;
+    if options.edition {
+        say_sources(session, &prepared, &roots);
+    }
     let ids = compile::message_ids(&prepared);
     let root = prepared.ws.root_dir.clone();
     let color = session.shell.color();
@@ -655,10 +774,7 @@ pub fn run(
     }
 
     for (name, file) in &fixed {
-        let noun = if file.fixes == 1 { "fix" } else { "fixes" };
-        session
-            .shell
-            .status("Fixed", format_args!("{name} ({} {noun})", file.fixes));
+        say_fixed(session, name, file.fixes);
     }
     // What is left, shown as a check shows it.
     let outcome = compile::build(session, &prepared, build_args, roots, Lower::Everything)?;

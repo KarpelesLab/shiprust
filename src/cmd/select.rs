@@ -16,7 +16,7 @@ use crate::build::{Intent, Mode, Selected};
 use crate::cfgexpr::CfgSet;
 use crate::cli::{BuildArgs, Targets};
 use crate::lock::PackageId;
-use crate::manifest::{Package, Target, TargetKind};
+use crate::manifest::{Package, Target, TargetKind, Workspace};
 use crate::resolve::{CliFeatures, FeatureRequest, Location, PackageInfo, Resolve, TargetCfg};
 use crate::ui::Shell;
 use std::collections::HashSet;
@@ -141,6 +141,60 @@ fn member_matches(spec: &str, candidate: &Candidate<'_>) -> bool {
         return glob_match(spec, &candidate.id.name);
     }
     Spec::parse(spec).is_ok_and(|spec| spec.matches(candidate))
+}
+
+/// The members of `ws` the command line selects, in workspace order, before
+/// anything is resolved: only members can be named. A pattern or a name
+/// `--exclude` does not find is left to [`packages`] to warn about.
+pub fn members<'a>(ws: &'a Workspace, args: &BuildArgs) -> Result<Vec<&'a Package>, String> {
+    if !args.workspace && args.packages.is_empty() {
+        return Ok(ws.default_packages());
+    }
+    let specs = if args.workspace {
+        &args.exclude
+    } else {
+        &args.packages
+    };
+    let mut found = vec![false; specs.len()];
+    let mut kept = Vec::new();
+    for member in &ws.members {
+        let version = member.version.parse().map_err(|e| format!("{e}"))?;
+        let id = PackageId::new(member.name.clone(), version, None);
+        let candidate = Candidate {
+            id: &id,
+            dir: Some(&member.dir),
+        };
+        let mut named = false;
+        for (spec, found) in specs.iter().zip(&mut found) {
+            if member_matches(spec, &candidate) {
+                *found = true;
+                named = true;
+            }
+        }
+        if named != args.workspace {
+            kept.push(member);
+        }
+    }
+    let missing = |glob: bool| -> Vec<String> {
+        let specs = specs.iter().zip(&found);
+        specs
+            .filter(|(spec, found)| !**found && is_glob(spec) == glob)
+            .map(|(spec, _)| format!("`{spec}`"))
+            .collect()
+    };
+    if !args.workspace {
+        for (glob, what) in [(false, "package(s)"), (true, "package pattern(s)")] {
+            let missing = missing(glob);
+            if !missing.is_empty() {
+                return Err(format!(
+                    "{what} {} not found in workspace `{}`",
+                    missing.join(", "),
+                    ws.root_dir.display()
+                ));
+            }
+        }
+    }
+    Ok(kept)
 }
 
 /// The packages the command line selects, and how: `--workspace` (less

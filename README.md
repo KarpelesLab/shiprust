@@ -119,7 +119,11 @@ itself.
   fix` does (`Fixed src/lib.rs (2 fixes)`), with `--allow-dirty`,
   `--allow-staged`, `--allow-no-vcs`, `--broken-code`, `--edition` and
   `--edition-idioms`. Files are only touched in a clean git repository
-  unless told otherwise.
+  unless told otherwise. `--edition` takes each selected package to the
+  edition after its own, and renames the keys of `Cargo.toml` that the 2024
+  edition no longer reads (`dev_dependencies`, `crate_type`,
+  `default_features`, `[project]`), leaving the rest of the file as it is;
+  `edition` itself is changed by hand afterwards, as with cargo.
 - `ship rustc` and `ship rustdoc`: arguments after `--` for the compiler
   or `rustdoc` of the one target built, `ship rustc --crate-type` and
   `--profile check|test|bench`.
@@ -198,9 +202,8 @@ itself.
   tokens.
 - `-p` naming a dependency that is in the graph but that the selected
   features and platform do not build (one for another platform).
-- `ship rustc --print`, `ship fix --edition` across packages on different
-  editions (and its rewriting of the manifest), `ship fmt
-  --message-format`, `ship update --breaking`.
+- `ship rustc --print`, `ship fmt --message-format`, `ship update
+  --breaking`.
 - Registries with a git index, and the replacement of a source by a git
   repository, or of a source other than crates.io by anything but a
   directory.

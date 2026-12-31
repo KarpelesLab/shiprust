@@ -28,6 +28,10 @@
 //! - known only by its sub-tables (`[dependencies.foo]`): a header of its
 //!   own, above the first of them.
 //!
+//! A key is renamed where it is written, everywhere it is written
+//! ([`Document::rename_key`]): in the headers of the tables below it and
+//! in the dotted keys that go through it.
+//!
 //! An inline table that is changed is written again on one line
 //! (`{ a = 1, b = 2 }`), as `toml_edit` formats it for cargo: one that
 //! spanned several lines loses its line breaks and comments, and keeps its
@@ -78,6 +82,8 @@ struct Node {
     children: Vec<(String, Node)>,
     /// The elements of an array.
     elems: Vec<Elem>,
+    /// The tables of an array of tables; a path names them by their index.
+    tables: Vec<Node>,
 }
 
 /// An element of an array.
@@ -94,6 +100,7 @@ impl Node {
             .iter()
             .find(|(name, _)| name == key)
             .map(|(_, node)| node)
+            .or_else(|| self.tables.get(key.parse::<usize>().ok()?))
     }
 
     /// Whether this is a table whose entries are lines of their own.
@@ -242,14 +249,58 @@ pub fn key_text(key: &str) -> String {
     }
 }
 
+/// Where the parts of the dotted key at the start of `text` are; nothing
+/// when it is not one.
+fn key_parts(text: &str) -> Vec<Range<usize>> {
+    let mut parts = Vec::new();
+    let mut at = 0;
+    loop {
+        at += text[at..].len() - text[at..].trim_start().len();
+        let rest = &text[at..];
+        let len = match rest.chars().next() {
+            Some(quote @ ('"' | '\'')) => {
+                let mut escaped = false;
+                let end = rest[1..].find(|c| {
+                    let closes = c == quote && !escaped;
+                    escaped = c == '\\' && quote == '"' && !escaped;
+                    closes
+                });
+                match end {
+                    Some(end) => end + 2,
+                    None => return Vec::new(),
+                }
+            }
+            _ => rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+                .unwrap_or(rest.len()),
+        };
+        if len == 0 {
+            return Vec::new();
+        }
+        parts.push(at..at + len);
+        let after = &text[at + len..];
+        let next = after.trim_start();
+        if !next.starts_with('.') {
+            return parts;
+        }
+        at = text.len() - next.len() + 1;
+    }
+}
+
 /// The table at `path` in `root`, made on the way when `create` is set.
 fn table_at<'a>(root: &'a mut Table, path: &[&str], create: bool) -> Option<&'a mut Table> {
     let mut table = root;
-    for key in path {
+    let mut path = path.iter();
+    while let Some(key) = path.next() {
         if create && !table.contains_key(*key) {
             table.insert((*key).to_string(), Value::Table(Table::new()));
         }
-        table = table.get_mut(*key)?.as_table_mut()?;
+        table = match table.get_mut(*key)? {
+            Value::Array(items) => items
+                .get_mut(path.next()?.parse::<usize>().ok()?)?
+                .as_table_mut()?,
+            value => value.as_table_mut()?,
+        };
     }
     Some(table)
 }
@@ -301,6 +352,7 @@ impl Document {
             shape: Shape::Implicit,
             children: self.children(parsed.get_ref()),
             elems: Vec::new(),
+            tables: Vec::new(),
         })
     }
 
@@ -342,18 +394,47 @@ impl Document {
                     }
                     _ => (Shape::Other, Vec::new(), Vec::new()),
                 };
+                let tables = match value.get_ref() {
+                    DeValue::Array(items) => self.tables(items, &key.span()),
+                    _ => Vec::new(),
+                };
                 let node = Node {
                     key: key.span(),
                     value: span,
                     shape,
                     children,
                     elems,
+                    tables,
                 };
                 (key.get_ref().to_string(), node)
             })
             .collect();
         out.sort_by_key(|(_, node)| node.key.start);
         out
+    }
+
+    /// The tables among the `items` of the array at `key`; none when there
+    /// is anything else.
+    fn tables(&self, items: &[toml::Spanned<DeValue<'_>>], key: &Range<usize>) -> Vec<Node> {
+        let tables = items.iter().map(|item| {
+            let DeValue::Table(inner) = item.get_ref() else {
+                return None;
+            };
+            let value = item.span();
+            Some(Node {
+                key: key.clone(),
+                shape: if self.text[value.clone()].starts_with('{') {
+                    Shape::Inline
+                } else {
+                    Shape::Header
+                },
+                value,
+                children: self.children(inner),
+                elems: Vec::new(),
+                tables: Vec::new(),
+            })
+        });
+        tables.collect::<Option<_>>().unwrap_or_default()
     }
 
     fn find(&self, path: &[&str]) -> Result<Option<Node>, EditError> {
@@ -1027,6 +1108,91 @@ impl Document {
         }
         let edits = ranges.into_iter().map(|r| (r, String::new())).collect();
         self.commit(edits, expected)
+    }
+
+    /// Renames the key `old` of the table at `path` to `new`, in place. When
+    /// `new` is there already, `old` is removed with its value. Says whether
+    /// `old` was there.
+    pub fn rename_key(&mut self, path: &[&str], old: &str, new: &str) -> Result<bool, EditError> {
+        let mut full = path.to_vec();
+        full.push(old);
+        let Some(node) = self.find(&full)? else {
+            return Ok(false);
+        };
+        if self.need(path)?.child(new).is_some() {
+            return self.remove(&full, false).map(|()| true);
+        }
+        let mut expected = self.value();
+        let table = table_at(&mut expected, path, false).ok_or("not a table")?;
+        let value = table.remove(old).ok_or("no such key")?;
+        table.insert(new.to_string(), value);
+        // An index is not written in the keys.
+        let depth = path.iter().filter(|p| p.parse::<usize>().is_err()).count();
+        let mut places = Vec::new();
+        match node.shape {
+            Shape::Header | Shape::Implicit | Shape::Dotted => {
+                self.places(&node, depth, depth + 1, &mut places)?;
+            }
+            _ if !node.tables.is_empty() && self.text[node.value.clone()].starts_with("[[") => {
+                self.places(&node, depth, depth + 1, &mut places)?;
+            }
+            _ => places.push(node.key.clone()),
+        }
+        places.sort_by_key(|range| range.start);
+        places.dedup();
+        let edits = places.into_iter().map(|r| (r, key_text(new))).collect();
+        self.commit(edits, expected)?;
+        Ok(true)
+    }
+
+    /// Where the part `depth` of the keys that lead to `node` and to what is
+    /// in it is written; `node` is at a key of `len` parts.
+    fn places(
+        &self,
+        node: &Node,
+        depth: usize,
+        len: usize,
+        out: &mut Vec<Range<usize>>,
+    ) -> Result<(), EditError> {
+        let mut found = |start: usize, len: usize| -> Result<(), EditError> {
+            let parts = key_parts(&self.text[start..]);
+            // A dotted key counts from the header it is under.
+            let part = (depth + parts.len())
+                .checked_sub(len)
+                .and_then(|index| parts.get(index))
+                .ok_or_else(|| unsupported("this key"))?;
+            out.push(start + part.start..start + part.end);
+            Ok(())
+        };
+        match node.shape {
+            Shape::Header => {
+                let header = &self.text[node.value.start..];
+                let inner = header.trim_start_matches('[');
+                found(node.value.start + header.len() - inner.len(), len)?;
+            }
+            Shape::Implicit | Shape::Dotted => {}
+            _ if !node.tables.is_empty() => {
+                for table in &node.tables {
+                    self.places(table, depth, len, out)?;
+                }
+                return Ok(());
+            }
+            _ => {
+                let start = self.text[..node.key.start]
+                    .rfind(['\n', '{', ','])
+                    .map_or(0, |at| at + 1);
+                return found(start, len);
+            }
+        }
+        for (_, child) in &node.children {
+            // What is under a header does not repeat it.
+            let section = child.is_section()
+                || !child.tables.is_empty() && self.text[child.value.clone()].starts_with("[[");
+            if section || node.shape != Shape::Header {
+                self.places(child, depth, len + 1, out)?;
+            }
+        }
+        Ok(())
     }
 
     /// Changes the array at `path` with `change`.

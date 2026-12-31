@@ -1602,7 +1602,7 @@ fn read(path: &Path) -> Result<(String, Document), Failure> {
     Ok((text, doc))
 }
 
-fn write(path: &Path, doc: &Document) -> Result<(), Failure> {
+pub(super) fn write(path: &Path, doc: &Document) -> Result<(), Failure> {
     registry::cache::write_atomic(path, doc.text().as_bytes())
         .map_err(|e| Failure::new(format!("failed to write {}: {e}", path.display())))
 }

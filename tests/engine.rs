@@ -484,6 +484,119 @@ fn fix_applies_suggestions() {
     );
 }
 
+/// `ship fix --edition`: the manifests and the sources, each package from
+/// its own edition.
+#[test]
+fn fix_migrates_to_the_next_edition() {
+    let sandbox = Sandbox::new("migrate");
+    sandbox.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"new\", \"old\", \"last\"]\nresolver = \"2\"\n\n\
+         # shared\n[workspace.dependencies]\n\
+         old = { path = \"old\", default_features = false } # why\n",
+    );
+    sandbox.write(
+        "new/Cargo.toml",
+        "[package]\nname = \"new\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         # for tests\n[dev_dependencies] # here\nold.workspace = true\n\n\
+         [lib]\ncrate_type = [\"lib\"]\n",
+    );
+    // `gen` is a keyword of the 2024 edition; the unused import is no
+    // matter of the edition.
+    sandbox.write("new/src/lib.rs", "use std::fmt;\npub fn gen() {}\n");
+    sandbox.write("new/tests/t.rs", "#[test]\nfn gen() {}\n");
+    sandbox.write(
+        "old/Cargo.toml",
+        "[package]\nname = \"old\"\nversion = \"0.1.0\"\nedition = \"2018\"\n\n\
+         [lib]\ncrate_type = [\"lib\"]\n",
+    );
+    sandbox.write(
+        "old/src/lib.rs",
+        "pub fn call(f: &Fn()) {\n    f()\n}\npub fn gen() {}\n",
+    );
+    sandbox.write(
+        "last/Cargo.toml",
+        "[package]\nname = \"last\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    sandbox.write("last/src/lib.rs", "use std::fmt;\n");
+    let read = |file: &str| std::fs::read_to_string(sandbox.path(file)).unwrap();
+    let fix = |args: &[&str]| {
+        let said = ok(&mut sandbox.ship("", args)).stderr;
+        let said: Vec<String> = said
+            .replace('\\', "/")
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("Migrating") || line.starts_with("Fixed"))
+            .map(str::to_string)
+            .collect();
+        said
+    };
+
+    let said = fix(&[
+        "fix",
+        "--edition",
+        "--allow-no-vcs",
+        "-p",
+        "new",
+        "-p",
+        "old",
+    ]);
+    assert_eq!(
+        said,
+        [
+            "Migrating Cargo.toml from 2021 edition to 2024",
+            "Fixed Cargo.toml (1 fix)",
+            "Migrating new/Cargo.toml from 2021 edition to 2024",
+            "Fixed new/Cargo.toml (2 fixes)",
+            "Migrating old/Cargo.toml from 2018 edition to 2021",
+            "Migrating new/src/lib.rs from 2021 edition to 2024",
+            "Migrating new/tests/t.rs from 2021 edition to 2024",
+            "Migrating old/src/lib.rs from 2018 edition to 2021",
+            "Fixed new/src/lib.rs (1 fix)",
+            "Fixed new/tests/t.rs (1 fix)",
+            "Fixed old/src/lib.rs (1 fix)",
+        ]
+    );
+    assert_eq!(
+        read("Cargo.toml"),
+        "[workspace]\nmembers = [\"new\", \"old\", \"last\"]\nresolver = \"2\"\n\n\
+         # shared\n[workspace.dependencies]\n\
+         old = { path = \"old\", default-features = false } # why\n"
+    );
+    assert_eq!(
+        read("new/Cargo.toml"),
+        "[package]\nname = \"new\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         # for tests\n[dev-dependencies] # here\nold.workspace = true\n\n\
+         [lib]\ncrate-type = [\"lib\"]\n"
+    );
+    assert_eq!(read("new/src/lib.rs"), "use std::fmt;\npub fn r#gen() {}\n");
+    assert_eq!(read("new/tests/t.rs"), "#[test]\nfn r#gen() {}\n");
+    // From 2018 no manifest key changes.
+    assert!(read("old/Cargo.toml").contains("crate_type"));
+    assert_eq!(
+        read("old/src/lib.rs"),
+        "pub fn call(f: &dyn Fn()) {\n    f()\n}\npub fn gen() {}\n"
+    );
+
+    // Nothing is after the last edition, and nothing is fixed.
+    let said = ok(&mut sandbox.ship("last", &["fix", "--edition", "--allow-no-vcs"]));
+    assert!(
+        said.stderr.replace('\\', "/").contains(
+            "warning: `last/src/lib.rs` is already on the latest edition (2024), unable to \
+             migrate further\n\nIf you are"
+        ),
+        "{}",
+        said.stderr
+    );
+    assert!(!said.stderr.contains("Migrating"), "{}", said.stderr);
+    assert_eq!(read("last/src/lib.rs"), "use std::fmt;\n");
+    fails(
+        &mut sandbox.ship("", &["fix", "--edition", "--allow-no-vcs", "-p", "nope"]),
+        101,
+        "package(s) `nope` not found in workspace",
+    );
+}
+
 /// A stand-in compiler: the real one (`REAL_RUSTC`), which also says,
 /// while `src/lib.rs` is the one line `pub fn marker() {}`, that the
 /// function is to get a body that does not compile, as a fix to apply

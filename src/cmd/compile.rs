@@ -44,7 +44,7 @@ use crate::cfgexpr::{CfgSet, Platform};
 use crate::cli::{BuildArgs, Jobs, MessageFormat, Targets};
 use crate::config::Config;
 use crate::lock::PackageId;
-use crate::manifest::{self, TargetKind, Workspace};
+use crate::manifest::{self, Edition, TargetKind, Workspace};
 use crate::prio::Priority;
 use crate::registry::{self, Registry};
 use crate::resolve::{
@@ -55,6 +55,7 @@ use crate::rustc::flags::{self, Tool};
 use crate::ui::{self, Verbosity};
 use crate::{gc, sched, target, toolchain};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use toml::Value;
@@ -98,7 +99,7 @@ pub struct Prepared {
     pub extra_args: Vec<std::ffi::OsString>,
     /// The arguments for every compiler run of the selected packages
     /// (`ship fix --edition`).
-    pub primary_args: Vec<String>,
+    pub primary_args: BTreeMap<Edition, Vec<String>>,
     /// `ship rustc --crate-type`: the crate types of the one target the
     /// command builds, in place of the manifest's. Empty leaves them.
     pub crate_types: Vec<String>,
@@ -641,7 +642,7 @@ fn prepare_from(
         doctest: build::DoctestOptions::default(),
         workspace_wrapper: None,
         extra_args: Vec::new(),
-        primary_args: Vec::new(),
+        primary_args: BTreeMap::new(),
         crate_types: Vec::new(),
         exhaustive: false,
         foreign: foreign.map(str::to_string),
