@@ -8,21 +8,22 @@
 //!
 //! # Connections
 //!
-//! Connections are [`rsurl`]'s. What it does with them was measured (rsurl
-//! 0.1.24, see `real_network_timings` in the tests), not assumed:
+//! Connections are [`rsurl`]'s, which keeps them and shares them between
+//! the threads, through a proxy as well as without one:
 //!
-//! - Without a proxy, the requests of every thread share rsurl's pooled
-//!   connection to a host (HTTP/2 over HTTPS): a request costs one round
-//!   trip. This holds only for a request that was given no proxy resolver:
-//!   one that has a resolver gets a connection of its own, even when the
-//!   resolver answers "no proxy". So the proxy is resolved here
-//!   ([`proxied`]), and rsurl is told about it only when there is one.
-//! - Through a proxy, rsurl opens a new connection for every request: a TCP
-//!   connection to the proxy, a `CONNECT` tunnel, a TLS handshake. Nothing
-//!   is kept alive or shared, and the body is read whole before the answer
-//!   is handed over (so the progress of a download is all or nothing).
-//!   Hundreds of tunnels in a few seconds are more than some proxies take:
-//!   see [`PROXY_CONNECTIONS`].
+//! - The requests to an HTTPS host that speaks HTTP/2, as crates.io does,
+//!   run together on one connection: through a proxy, in one `CONNECT`
+//!   tunnel. A request costs one round trip.
+//! - With HTTP/1.1 there are as many connections as requests that run at
+//!   once, kept for the next ones.
+//!
+//! This was measured (rsurl 0.1.26), and `tunnel_tests` goes on checking
+//! it: 32 requests to crates.io, 16 at a time through a proxy, are one
+//! tunnel. Up to rsurl 0.1.24 each was a tunnel of its own, which some
+//! proxies only take some 200 of in a minute.
+//!
+//! Bodies are read as they arrive, so the progress of a download is what
+//! has come so far, and the limit on silence below holds within a body.
 //!
 //! # Time limits
 //!
@@ -36,7 +37,7 @@
 //! The limit starts at 3 seconds ([`Timeouts`]). An answer that is coming
 //! arrives within a second, and a connection that stalled does not wake
 //! up, so it is given up after a few seconds and the request is made again
-//! on a new connection, after a short pause.
+//! on a new connection ([`Connections`]), after a short pause.
 //!
 //! What is tried again: failures of the network (including the time
 //! limits), a body that ends early or does not decompress, and the statuses
@@ -72,17 +73,13 @@
 //!
 //! One that did answer earlier in the command gets three times the
 //! patience (84 seconds, for the requests as well): it is there, and what
-//! is in the way may pass. The case this was measured on is the second one
-//! under "Connections": a proxy that accepts some 200 tunnels to a host
-//! within a minute and leaves the following ones unanswered until that
-//! minute is over. The requests after the 200th then wait for it, a few
-//! attempts in all, instead of failing; that minute cannot be saved here,
-//! only by connections that are kept (which curl does through the same
-//! proxy: the same 311 files in 2.5 s, on one tunnel).
+//! is in the way may pass. This was made for a proxy that left tunnels
+//! unanswered until a minute was over; now that connections are kept, it is
+//! for the server, or the proxy, that limits requests that way.
 
-use crate::install::download::{USER_AGENT, hex};
+use crate::install::download::{Connections, USER_AGENT, hex, is_timeout};
 use purecrypto::hash::{Digest, Sha256};
-use rsurl::net::{ProxyChoice, ProxyResolver};
+use rsurl::net::ProxyResolver;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -96,16 +93,6 @@ pub const GIVE_UP_AFTER: u32 = 8;
 
 /// How many times the patience a registry that answered before gets.
 const PATIENCE_ONCE_ANSWERED: u32 = 3;
-
-/// How many requests run at once, by default, through a proxy.
-///
-/// Every request is then a new tunnel (see the [module](self)), and what
-/// runs at once is how many tunnels are being opened at once. Half the
-/// usual number costs little (a request takes 80 ms: a hundred a second
-/// all the same) and asks less of the proxy. It does not avoid the limit
-/// described in the module documentation: that one was reached after the
-/// same number of tunnels at 1, 4, 8, 16 and 32 at a time.
-pub const PROXY_CONNECTIONS: usize = 8;
 
 /// The time limits of a request, see the [module documentation](self).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,7 +388,8 @@ impl Pace {
 pub struct Client {
     /// The pause before the second attempt of a request.
     pause: Duration,
-    resolver: Arc<dyn ProxyResolver>,
+    /// Which proxy a URL is reached through, if any: the environment's.
+    pub(super) resolver: Arc<dyn ProxyResolver>,
     pace: Pace,
     /// How many attempts were made after a failed one.
     retries: AtomicU64,
@@ -411,9 +399,6 @@ pub struct Client {
     /// Told about every attempt; requests are then traced.
     #[cfg(test)]
     pub observer: Option<Observer>,
-    /// The proxy to use, whatever the environment says.
-    #[cfg(test)]
-    pub proxy: Option<String>,
 }
 
 impl Client {
@@ -424,14 +409,12 @@ impl Client {
         }
         Client {
             pause: timeouts.pause,
-            resolver: Arc::new(rsurl::net::from_env()),
+            resolver: crate::install::download::environment_proxy(),
             pace: Pace::new(connections, timeouts),
             retries: AtomicU64::new(0),
             token: std::sync::OnceLock::new(),
             #[cfg(test)]
             observer: None,
-            #[cfg(test)]
-            proxy: None,
         }
     }
 
@@ -450,12 +433,6 @@ impl Client {
     /// Whether [`Client::authorize`] was called.
     pub fn authorized(&self) -> bool {
         self.token.get().is_some()
-    }
-
-    /// Whether requests for `url` go through a proxy.
-    fn proxied(&self, url: &str) -> bool {
-        rsurl::Url::parse(url)
-            .is_ok_and(|url| matches!(self.resolver.resolve(&url), ProxyChoice::Proxy(_)))
     }
 
     /// Requests the index file at `url`, of at most `limit` bytes. With
@@ -642,8 +619,8 @@ impl Client {
             .decompress(false)
             .follow_redirects(false)
             .connect_timeout(limit)
-            .read_timeout(Some(limit));
-        request = self.route(request, url)?;
+            .read_timeout(Some(limit))
+            .proxy_resolver(self.resolver.clone());
         if let Some(token) = self.token.get() {
             request = request.header("Authorization", token);
         }
@@ -658,11 +635,16 @@ impl Client {
             }) => request = request.header("If-Modified-Since", date),
             _ => {}
         }
+        let connections = Connections::to(url);
+        let request = connections.carry(request);
         let mut reader = self.send(request, report).map_err(|e| match e {
             rsurl::Error::InvalidUrl(_) | rsurl::Error::UnsupportedScheme(_) => {
                 Failure::Permanent(e.to_string())
             }
-            rsurl::Error::Io(e) if is_timeout(&e) => Failure::silence(limit, "", false),
+            e if e.is_timeout() => {
+                connections.abandon();
+                Failure::silence(limit, "", false)
+            }
             e => Failure::network(&e),
         })?;
         report.head = Some(report.started.elapsed());
@@ -678,28 +660,12 @@ impl Client {
         }
         body(&mut reader, &mut report.bytes).map_err(|failure| match failure {
             Failure::Transient { silent: true, .. } => {
+                connections.abandon();
                 Failure::silence(limit, &format!(" after {} bytes", report.bytes), true)
             }
             other => other,
         })?;
         Ok(Head::Body)
-    }
-
-    /// Tells rsurl about the proxy, when there is one: a request with a
-    /// resolver does not use rsurl's shared connections, whatever the
-    /// resolver answers.
-    fn route(&self, request: rsurl::Request, url: &str) -> Result<rsurl::Request, Failure> {
-        #[cfg(test)]
-        if let Some(proxy) = &self.proxy {
-            return request
-                .proxy(proxy)
-                .map_err(|e| Failure::Permanent(e.to_string()));
-        }
-        Ok(if self.proxied(url) {
-            request.proxy_resolver(self.resolver.clone())
-        } else {
-            request
-        })
     }
 
     #[cfg(not(test))]
@@ -739,13 +705,6 @@ impl Client {
     }
 }
 
-/// Whether requests for `url` go through a proxy (`https_proxy`,
-/// `all_proxy`, `no_proxy`, ... as curl reads them).
-pub fn proxied(url: &str) -> bool {
-    rsurl::Url::parse(url)
-        .is_ok_and(|url| matches!(rsurl::net::from_env().resolve(&url), ProxyChoice::Proxy(_)))
-}
-
 /// Collects the lines of rsurl's trace, with the time of their first byte.
 #[cfg(test)]
 struct Trace {
@@ -769,15 +728,6 @@ impl Write for Trace {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-/// Whether an error is a time limit that passed: rsurl reports the socket's
-/// own error, which is "would block" on Unix and "timed out" on Windows.
-fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    )
 }
 
 /// Every header of a response, with its name in lower case, in the order

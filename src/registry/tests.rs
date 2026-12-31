@@ -1146,6 +1146,16 @@ fn recovers_from_a_body_that_stalls_or_ends_early() {
     assert_eq!(server.requests("/crates/cut/1.0.0/download").len(), 2);
 }
 
+/// Sends every request through the proxy it names.
+#[derive(Debug)]
+struct Through(String);
+
+impl rsurl::net::ProxyResolver for Through {
+    fn resolve(&self, _: &rsurl::Url) -> rsurl::net::ProxyChoice {
+        rsurl::net::ProxyChoice::Proxy(self.0.clone())
+    }
+}
+
 #[test]
 fn gives_up_on_a_proxy_that_does_not_answer() {
     let temp = Temp::new("proxy");
@@ -1166,7 +1176,7 @@ fn gives_up_on_a_proxy_that_does_not_answer() {
         index_url: "https://registry.invalid".into(),
         ..Options::new(temp.0.join("registry"))
     });
-    registry.client.proxy = Some(proxy);
+    registry.client.resolver = Arc::new(Through(proxy));
     let start = Instant::now();
     let error = registry.query("demo").unwrap_err().to_string();
     let elapsed = start.elapsed();
@@ -1784,12 +1794,7 @@ fn says_what_is_not_supported() {
     let defaults = options("[registries.crates-io]\nprotocol = \"sparse\"\n").unwrap();
     assert_eq!(defaults.index_url, CRATES_IO_INDEX);
     assert!(defaults.root.ends_with("ship/registry/crates.io"));
-    let expected = if http::proxied(CRATES_IO_INDEX) {
-        http::PROXY_CONNECTIONS
-    } else {
-        16
-    };
-    assert_eq!(defaults.connections, expected);
+    assert_eq!(defaults.connections, 16);
     let tuned = options("[net]\noffline = true\n[ship]\nregistry-connections = 4\n").unwrap();
     assert!(tuned.offline);
     assert_eq!(tuned.connections, 4);
@@ -2148,14 +2153,12 @@ fn real_network_timings() {
     registry.client.observer = Some(Arc::new(move |report| {
         sink.lock().unwrap().push(report.clone());
     }));
-    println!(
-        "{connections} at a time, {}",
-        if http::proxied(CRATES_IO_INDEX) {
-            "through a proxy"
-        } else {
-            "no proxy"
-        }
-    );
+    let url = rsurl::Url::parse(CRATES_IO_INDEX).unwrap();
+    let route = match download::environment_proxy().resolve(&url) {
+        rsurl::net::ProxyChoice::Proxy(_) => "through a proxy",
+        _ => "no proxy",
+    };
+    println!("{connections} at a time, {route}");
 
     // Says how a batch went.
     let origin = Instant::now();

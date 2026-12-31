@@ -68,9 +68,8 @@
 //! several times a second when nothing happens, so that what shows the
 //! progress is not frozen while a request waits or is made again.
 //!
-//! Connections are [`rsurl`]'s ([`http`] says what was measured). Without a
-//! proxy, all the threads share one HTTP/2 connection per host. Through a
-//! proxy every request is a new tunnel, and fewer run at once by default.
+//! Connections are [`rsurl`]'s ([`http`] says what was measured): all the
+//! threads share one HTTP/2 connection per host, through a proxy too.
 //!
 //! # A network that does not answer
 //!
@@ -82,7 +81,7 @@
 //! a moment. When nothing answers at all the rest fail at once: a registry
 //! that cannot be reached costs about half a minute, whatever the number
 //! of crates. One that did answer, then stops, is waited for three times
-//! as long: some proxies only take so many connections a minute.
+//! as long.
 //! [`Stats::retries`] counts the attempts made again.
 //!
 //! # Other registries, and crates.io replaced
@@ -132,8 +131,7 @@
 //!
 //! - `net.offline` (cargo's key, or `CARGO_NET_OFFLINE`): do not use the
 //!   network.
-//! - `[ship] registry-connections` (16; 8 through a proxy): how many
-//!   requests run at once.
+//! - `[ship] registry-connections` (16): how many requests run at once.
 //! - The proxy environment variables (`https_proxy`, `no_proxy`, ...) are
 //!   honoured.
 
@@ -146,6 +144,8 @@ pub mod source;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tunnel_tests;
 
 // Not all used until the resolver is joined.
 #[allow(unused_imports)]
@@ -171,8 +171,7 @@ const MAX_INDEX_FILE: u64 = 256 << 20;
 /// The most a crate file may weigh (crates.io accepts 10 MiB by default,
 /// more for some crates).
 const MAX_CRATE_FILE: u64 = 2 << 30;
-/// How many requests run at once by default (without a proxy: see
-/// [`http::PROXY_CONNECTIONS`]).
+/// How many requests run at once by default.
 const DEFAULT_CONNECTIONS: usize = 16;
 /// How old the marker of an unpacked source gets before using the source
 /// sets its time again.
@@ -296,7 +295,7 @@ impl Options {
             root,
             index_url: CRATES_IO_INDEX.to_string(),
             offline: false,
-            connections: default_connections(CRATES_IO_INDEX),
+            connections: DEFAULT_CONNECTIONS,
             timeouts: http::Timeouts::default(),
             patches: Vec::new(),
             registries: Vec::new(),
@@ -494,11 +493,6 @@ impl Options {
                     let mirror = options.for_index(&url);
                     options.root = mirror.root;
                     options.index_url = mirror.index_url;
-                    options.connections = if cfg.ship("registry-connections").is_some() {
-                        options.connections
-                    } else {
-                        default_connections(&options.index_url)
-                    };
                 }
                 Replacement::Local(dir) => {
                     options.root = options
@@ -625,16 +619,6 @@ fn cache_dir_name(key: &str) -> String {
         .collect();
     let hash = crate::install::download::hex(&purecrypto::hash::sha256(key.as_bytes()));
     format!("{host}-{}", &hash[..16])
-}
-
-/// How many requests run at once when the configuration does not say:
-/// fewer through a proxy, where each one is a new connection.
-fn default_connections(index_url: &str) -> usize {
-    if http::proxied(index_url) {
-        http::PROXY_CONNECTIONS
-    } else {
-        DEFAULT_CONNECTIONS
-    }
 }
 
 /// What the index says about a crate name.

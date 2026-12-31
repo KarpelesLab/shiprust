@@ -15,7 +15,7 @@
 //! Failures are worded as cargo words them ([`Api::call`]).
 
 use super::http::header_names;
-use crate::install::download::USER_AGENT;
+use crate::install::download::{USER_AGENT, environment_proxy};
 use crate::json::{self, Value};
 use std::io::Read;
 use std::time::Duration;
@@ -159,7 +159,8 @@ impl Api {
             .decompress(false)
             .follow_redirects(false)
             .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Some(Duration::from_secs(120)));
+            .read_timeout(Some(Duration::from_secs(120)))
+            .proxy_resolver(environment_proxy());
         if auth {
             let token = self
                 .token
@@ -169,9 +170,6 @@ impl Api {
         }
         if let Some((content_type, data)) = body {
             request = request.header("Content-Type", content_type).body(data);
-        }
-        if super::http::proxied(&url) {
-            request = request.proxy_resolver(std::sync::Arc::new(rsurl::net::from_env()));
         }
         let mut reader = request.send_reader().map_err(|e| e.to_string())?;
         let status = reader.status();

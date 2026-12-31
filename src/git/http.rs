@@ -303,6 +303,7 @@ fn request_once(
     limit: u64,
 ) -> std::result::Result<Reply, Failure> {
     let transient = |e: &dyn std::fmt::Display| Failure::Transient(e.to_string());
+    let connections = download::Connections::to(url);
     let silence = connect * SILENCE_FACTOR;
     // A limit that passed while connecting is the shorter one; rsurl does
     // not say which it was, so the time tells.
@@ -313,6 +314,7 @@ fn request_once(
         } else {
             silence
         };
+        connections.abandon();
         Failure::Transient(download::no_answer(limit))
     };
     let mut request = rsurl::Request::new(method, url)
@@ -322,25 +324,24 @@ fn request_once(
         .decompress(false)
         .follow_redirects(false)
         .connect_timeout(connect)
-        .read_timeout(Some(silence));
-    // Only when the environment names a proxy for this URL: a request given
-    // a resolver does not share connections, even if the answer is "direct".
-    if crate::registry::http::proxied(url) {
-        request = request.proxy_resolver(std::sync::Arc::new(rsurl::net::from_env()));
-    }
+        .read_timeout(Some(silence))
+        .proxy_resolver(download::environment_proxy());
     for (name, value) in headers {
         request = request.header(name, value);
     }
     if let Some(body) = body {
         request = request.body(body);
     }
-    let mut reader = request.send_reader().map_err(|e| match e {
-        rsurl::Error::InvalidUrl(_) | rsurl::Error::UnsupportedScheme(_) => {
-            Failure::Permanent(e.to_string())
-        }
-        rsurl::Error::Io(e) if download::is_timeout(&e) => timed_out(started),
-        e => transient(&e),
-    })?;
+    let mut reader = connections
+        .carry(request)
+        .send_reader()
+        .map_err(|e| match e {
+            rsurl::Error::InvalidUrl(_) | rsurl::Error::UnsupportedScheme(_) => {
+                Failure::Permanent(e.to_string())
+            }
+            e if e.is_timeout() => timed_out(started),
+            e => transient(&e),
+        })?;
     let status = reader.status();
     if matches!(status, 408 | 429 | 500..=599) {
         return Err(Failure::Transient(format!("HTTP status {status}")));
@@ -360,11 +361,14 @@ fn request_once(
         .take(limit + 1)
         .read_to_end(&mut data)
         .map_err(|e| match e {
-            e if download::is_timeout(&e) => Failure::Transient(format!(
-                "{} after {} bytes",
-                download::no_answer(silence),
-                data.len()
-            )),
+            e if download::is_timeout(&e) => {
+                connections.abandon();
+                Failure::Transient(format!(
+                    "{} after {} bytes",
+                    download::no_answer(silence),
+                    data.len()
+                ))
+            }
             e => transient(&e),
         })?;
     if data.len() as u64 > limit {

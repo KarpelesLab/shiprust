@@ -11,7 +11,7 @@
 //! As for the registry ([`crate::registry::http`]): an attempt is given up
 //! when the connection does not open, or the other side stays silent, for
 //! longer than a limit ([`Patience`]: 3 seconds, then 5, 8 and 12), and the
-//! download is tried again after a short pause. It fails, saying `no
+//! download is tried again after a short pause, on another connection. It fails, saying `no
 //! answer for 12s`, once as many attempts in a row as there are limits
 //! brought nothing; an attempt that brought something starts the count
 //! again, so a slow or flaky line gets a large file through in pieces.
@@ -24,7 +24,9 @@
 //! the caller compares the hash.
 
 use purecrypto::hash::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// The `User-Agent` of every request.
@@ -69,13 +71,62 @@ impl Patience {
     }
 }
 
-/// Whether an error is a time limit that passed: rsurl reports the socket's
-/// own error, which is "would block" on Unix and "timed out" on Windows.
+/// Whether an error of reading a body is a time limit that passed, by the
+/// rules of [`rsurl::Error::is_timeout`] (which has to own the error).
 pub fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(
-        e.kind(),
-        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-    )
+    rsurl::Error::from(std::io::Error::from(e.kind())).is_timeout()
+}
+
+/// The proxy the environment names for a URL (`https_proxy`, `all_proxy`,
+/// `no_proxy`, ... as curl reads them, and as rustup and cargo use them),
+/// for [`rsurl::Request::proxy_resolver`].
+pub fn environment_proxy() -> Arc<dyn rsurl::net::ProxyResolver> {
+    Arc::new(rsurl::net::from_env())
+}
+
+/// The connections to one server that requests share.
+///
+/// rsurl keeps an HTTP/2 connection on which a request ran into its time
+/// limit, and gives it to the next one: were the connection dead, every
+/// try would wait on it in turn. So a request that got no answer has
+/// those that follow it, to the same server, use other connections
+/// ([`Connections::abandon`]). The requests under way stay on theirs.
+pub struct Connections {
+    /// The scheme, host and port.
+    server: String,
+    /// How many times the connections to that server were abandoned.
+    generation: u64,
+}
+
+/// [`Connections::generation`] of the servers where it is not 0.
+static ABANDONED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+impl Connections {
+    /// The connections to use for `url`.
+    pub fn to(url: &str) -> Connections {
+        let path = url.find("://").map_or(0, |i| i + 3);
+        let end = url[path..].find(['/', '?', '#']);
+        let server = url[..end.map_or(url.len(), |end| path + end)].to_ascii_lowercase();
+        let abandoned = ABANDONED.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = abandoned.get(&server).copied().unwrap_or(0);
+        Connections { server, generation }
+    }
+
+    /// Has `request` use them.
+    pub fn carry(&self, request: rsurl::Request) -> rsurl::Request {
+        match self.generation {
+            0 => request,
+            n => request.partition(&n.to_string()),
+        }
+    }
+
+    /// Has no further request use them. Said by several requests that
+    /// shared them, it counts once.
+    pub fn abandon(&self) {
+        let mut abandoned = ABANDONED.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = abandoned.entry(self.server.clone()).or_default();
+        *generation = (*generation).max(self.generation + 1);
+    }
 }
 
 /// What to say of a time limit that passed.
@@ -205,6 +256,7 @@ fn fetch_once<W: Write>(
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), Failure> {
     let transient = |e: &dyn std::fmt::Display| Failure::Transient(e.to_string());
+    let connections = Connections::to(url);
     let local = |e: std::io::Error| Failure::Permanent(Error::Other(format!("cannot write: {e}")));
     let mut request = rsurl::Request::get(url)
         .map_err(|e| Failure::Permanent(Error::Other(e.to_string())))?
@@ -213,7 +265,8 @@ fn fetch_once<W: Write>(
         .decompress(false)
         .follow_redirects(false)
         .connect_timeout(wait)
-        .read_timeout(Some(wait));
+        .read_timeout(Some(wait))
+        .proxy_resolver(environment_proxy());
     let resuming = match &transfer.resume {
         Some(validator) if transfer.received > 0 => {
             request = request
@@ -223,19 +276,19 @@ fn fetch_once<W: Write>(
         }
         _ => false,
     };
-    // The proxy the environment names (`https_proxy`, `no_proxy`, ...), as
-    // rustup and cargo use it. Only when there is one: a request given a
-    // resolver does not share connections, even if the answer is "direct".
-    if crate::registry::http::proxied(url) {
-        request = request.proxy_resolver(std::sync::Arc::new(rsurl::net::from_env()));
-    }
-    let mut body = request.send_reader().map_err(|e| match e {
-        rsurl::Error::InvalidUrl(_) | rsurl::Error::UnsupportedScheme(_) => {
-            Failure::Permanent(Error::Other(e.to_string()))
-        }
-        rsurl::Error::Io(e) if is_timeout(&e) => Failure::Transient(no_answer(wait)),
-        e => transient(&e),
-    })?;
+    let mut body = connections
+        .carry(request)
+        .send_reader()
+        .map_err(|e| match e {
+            rsurl::Error::InvalidUrl(_) | rsurl::Error::UnsupportedScheme(_) => {
+                Failure::Permanent(Error::Other(e.to_string()))
+            }
+            e if e.is_timeout() => {
+                connections.abandon();
+                Failure::Transient(no_answer(wait))
+            }
+            e => transient(&e),
+        })?;
     let length: Option<u64> = header(&body, "content-length").and_then(|v| v.parse().ok());
     match body.status() {
         // The rest of the file, from where the last attempt stopped.
@@ -283,6 +336,7 @@ fn fetch_once<W: Write>(
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if is_timeout(&e) => {
+                connections.abandon();
                 return Err(Failure::Transient(format!(
                     "{} after {} bytes",
                     no_answer(wait),

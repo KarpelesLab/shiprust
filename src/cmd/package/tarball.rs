@@ -15,6 +15,7 @@
 //! compression", unknown system); the compressed bytes themselves come
 //! from [`compcol`] and are not those of cargo's encoder.
 
+use compcol::gzip::{Encoder, EncoderConfig};
 use std::io::Write;
 
 /// The modification time of every entry: the one cargo uses (2006-07-24
@@ -126,36 +127,17 @@ pub fn tar(top: &str, entries: &[Entry]) -> Vec<u8> {
     out
 }
 
-/// The CRC-32 of `data` (the one of gzip), which [`compcol`] computes but
-/// does not hand out.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
-}
-
 /// `data` as a gzip stream with cargo's header: `name` as the file name,
 /// no modification time, the flag for the best compression, and no
 /// operating system.
 pub fn gzip(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
-    let failed = |e: std::io::Error| format!("failed to compress {name}: {e}");
-    let mut out = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 2, 0xff];
-    out.extend_from_slice(name.as_bytes());
-    out.push(0);
-    let mut config = compcol::deflate::encoder::EncoderConfig::default();
-    config.level = 9;
-    let encoder = compcol::deflate::encoder::Encoder::with_config(config);
-    let mut writer = compcol::io::EncoderWriter::new(out, encoder);
-    writer.write_all(data).map_err(failed)?;
-    let mut out = writer.finish().map_err(failed)?;
-    out.extend_from_slice(&crc32(data).to_le_bytes());
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-    Ok(out)
+    let failed = |e: &dyn std::fmt::Display| format!("failed to compress {name}: {e}");
+    let encoder = Encoder::with_config(EncoderConfig::new(9))
+        .with_filename(name)
+        .map_err(|e| failed(&e))?;
+    let mut writer = compcol::io::EncoderWriter::new(Vec::new(), encoder);
+    writer.write_all(data).map_err(|e| failed(&e))?;
+    writer.finish().map_err(|e| failed(&e))
 }
 
 #[cfg(test)]
