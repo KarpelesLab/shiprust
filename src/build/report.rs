@@ -74,6 +74,16 @@ pub enum Event {
         /// The text.
         text: String,
     },
+    /// The dependencies of a package that nothing uses ([`super::unused`]).
+    Unused {
+        /// The diagnostics, to write as they are.
+        text: String,
+        /// The line that ends them, to follow `warning: ` or `error: `.
+        summary: String,
+        /// Whether the package's `[lints]` make this an error, which fails
+        /// the build.
+        error: bool,
+    },
     /// An error, to follow `error: `: a unit that failed.
     Error {
         /// The text.
@@ -155,6 +165,14 @@ pub fn format_event(event: &Event) -> Option<String> {
         Event::Diagnostic { text } => text.clone(),
         Event::ScriptOutput { package, line } => format!("[{package}] {line}\n"),
         Event::Warning { text } => format!("warning: {text}\n"),
+        Event::Unused {
+            text,
+            summary,
+            error,
+        } => {
+            let label = if *error { "error" } else { "warning" };
+            format!("{text}{label}: {summary}\n")
+        }
         Event::Error { text } => format!("error: {text}\n"),
         Event::Finished {
             profile,

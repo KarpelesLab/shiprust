@@ -10,7 +10,7 @@ use super::script::{BuildOutput, envify};
 use super::unit::{
     Compiler, DepRole, LtoMode, Plan, Side, Unit, UnitMode, crate_types, requires_upstream_objects,
 };
-use super::{Error, Result};
+use super::{Error, Result, unused};
 use crate::manifest::{Panic, Strip, Target, TargetKind};
 use crate::rustc::color::compiler_args;
 use crate::rustc::flags::encode_flags;
@@ -514,12 +514,13 @@ impl<'a> Invoker<'a> {
         arg(&target.crate_name());
         arg(&format!("--edition={}", target.edition.as_str()));
         args.push(source.into());
-        args.extend(
-            compiler_args(self.req.short_messages)
-                .args
-                .into_iter()
-                .map(OsString::from),
-        );
+        let tells_unused = unused::supported(&self.compiler.version);
+        for mut value in compiler_args(self.req.short_messages).args {
+            if tells_unused && value.starts_with("--json=") {
+                value.push_str(",unused-externs-silent");
+            }
+            args.push(value.into());
+        }
         let mut arg = |value: &str| args.push(value.into());
         let types = crate_types(target);
         if !test {
@@ -709,6 +710,11 @@ impl<'a> Invoker<'a> {
                 .iter()
                 .map(OsString::from),
         );
+        if tells_unused {
+            // For every unit and whatever the lint's level, so that no
+            // command and no `[lints]` makes other command lines.
+            args.push("--force-warn=unused_crate_dependencies".into());
+        }
         if primary {
             args.extend(self.req.primary_args.iter().map(OsString::from));
         }

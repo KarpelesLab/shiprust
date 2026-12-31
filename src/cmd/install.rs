@@ -826,7 +826,8 @@ fn install_one(
     let mut build_args = args.build.clone();
     build_args.manifest_path = Some(source.manifest_path.clone());
     build_args.packages = vec![source.name.clone()];
-    if build_args.targets.is_default() {
+    let all_programs = build_args.targets.is_default();
+    if all_programs {
         build_args.targets = Targets {
             bins: true,
             ..Targets::default()
@@ -929,10 +930,11 @@ fn install_one(
     session.shell.status("Installing", &shown);
 
     let failed = || Failure::new(format!("failed to compile `{shown}`"));
-    let prepared = match &source.scratch {
+    let mut prepared = match &source.scratch {
         Some(_) => compile::prepare_foreign(session, &build_args, Intent::Build, &source.id)?,
         None => compile::prepare(session, &build_args, Intent::Build)?,
     };
+    prepared.exhaustive = all_programs;
     let roots = select::targets(&prepared.packages, &build_args.targets, Intent::Build)?;
     let outcome = compile::build(session, &prepared, &build_args, roots, Lower::Everything)?;
     if outcome.status != build::Status::Success {

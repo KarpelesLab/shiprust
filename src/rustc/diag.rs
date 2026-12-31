@@ -10,7 +10,9 @@
 //! - `artifact`: a file was written, which is how a build learns that the
 //!   metadata is ready before the object code is;
 //! - `future_incompat`: the warnings that will become errors, including the
-//!   ones a dependency silenced.
+//!   ones a dependency silenced;
+//! - `unused_extern`: the `--extern` crates the run did not use, when asked
+//!   for (`--json=unused-externs-silent`).
 //!
 //! Anything else on stderr (a procedural macro printing, the linker) is
 //! passed through as it is.
@@ -191,6 +193,9 @@ pub enum Message {
     Artifact(Artifact),
     /// The diagnostics of a future-incompatibility report.
     FutureIncompat(Vec<Diagnostic>),
+    /// The names of the `--extern` crates the run did not use; empty when
+    /// it used them all.
+    UnusedExterns(Vec<String>),
     /// A JSON message of a type `ship` does not use; this is its
     /// `$message_type`.
     Other(String),
@@ -232,6 +237,18 @@ pub fn parse_line(line: &str) -> Message {
                         .iter()
                         .filter_map(|item| item.get("diagnostic"))
                         .filter_map(Diagnostic::from_json)
+                        .collect(),
+                )
+            }),
+        "unused_extern" => value
+            .get("unused_extern_names")
+            .and_then(Value::as_array)
+            .map(|names| {
+                Message::UnusedExterns(
+                    names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
                         .collect(),
                 )
             }),
@@ -334,6 +351,9 @@ pub struct UnitOutput {
     pub errors: usize,
     /// Warnings that come with a fix that can be applied without looking.
     pub fixable: usize,
+    /// The `--extern` crates the run did not use; `None` when the compiler
+    /// did not say.
+    pub unused_externs: Option<Vec<String>>,
     record: String,
 }
 
@@ -376,6 +396,11 @@ impl UnitOutput {
             Message::FutureIncompat(report) => {
                 self.keep(line);
                 Event::FutureIncompat(report)
+            }
+            Message::UnusedExterns(names) => {
+                self.keep(line);
+                self.unused_externs = Some(names);
+                Event::Nothing
             }
             Message::Other(_) => Event::Nothing,
             Message::Text(text) => {
@@ -646,10 +671,21 @@ mod tests {
 
         assert_eq!(
             parse_line(
-                r#"{"$message_type":"unused_extern","lint_level":"warn","unused_extern_names":[]}"#
+                r#"{"$message_type":"section_timing","event":"start","name":"link","time":1}"#
             ),
-            Message::Other("unused_extern".into())
+            Message::Other("section_timing".into())
         );
+        // Kept with the messages of the unit, and shown by none of them.
+        let unused = r#"{"$message_type":"unused_extern","lint_level":"force-warn","unused_extern_names":["a","b"]}"#;
+        let names = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(parse_line(unused), Message::UnusedExterns(names.clone()));
+        let mut unit = UnitOutput::new();
+        assert_eq!(unit.unused_externs, None);
+        assert_eq!(unit.line(unused, &mut Dedupe::new(), true), Event::Nothing);
+        let again = UnitOutput::replay(unit.recorded(), &mut Dedupe::new(), true, |event| {
+            panic!("{event:?}")
+        });
+        assert_eq!(again.unused_externs, Some(names));
         // Before `$message_type`.
         assert!(matches!(
             parse_line(

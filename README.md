@@ -227,8 +227,15 @@ Besides what the top of this page lists, in small things:
   edit faithfully: an inline table with dotted keys, adding to an inline
   table that ends with a comma, removing an entry that shares its line.
 - `ship update --precise` takes one package at a time.
-- cargo 1.101 warns about a dependency that no target of a package uses
-  (`cargo::unused_dependencies`); `ship` does not look for them.
+- Unused dependencies are warned about by default, as in cargo 1.101, with
+  its wording and under its lint (`unused_dependencies` in `[lints.cargo]`
+  or `[workspace.lints.cargo]`; `deny` fails the command). `ship test` says
+  what `ship build` would whenever it compiles every library and binary of
+  the package, and never calls a dev-dependency unused; `cargo test` counts
+  differently, so it can miss an unused dependency or name one that is used.
+  A compiler older than 1.81 is not asked. `ship fetch` does not look for
+  build-dependencies without a build script. The other lints of
+  `[lints.cargo]` are not implemented.
 - `ship config get` shows what `ship` uses: an array that several
   configuration files set is the nearest file's (cargo joins them), and
   the paths of the `[source]` and `[patch]` tables are absolute.

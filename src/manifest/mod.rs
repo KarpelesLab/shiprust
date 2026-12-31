@@ -52,6 +52,7 @@ mod tests;
 
 pub use dependency::DepKind;
 pub use features::FeatureValue;
+pub use lints::LintLevel;
 pub use package::Package;
 pub use profile::{DebugInfo, Lto, Panic, ProfileQuery, ProfileSettings, Profiles, Strip};
 pub use targets::{Target, TargetKind};
@@ -61,7 +62,7 @@ pub use workspace::{PatchTable, Resolver, Workspace, config_patches, find_root};
 #[allow(unused_imports)]
 pub use {
     dependency::{DepSource, Dependency, GitRef},
-    lints::{Lint, LintLevel, Lints},
+    lints::{Lint, Lints},
     package::{Edition, Publish},
     workspace::find_manifest,
 };

@@ -121,6 +121,7 @@ impl Scratch {
             incremental: Some(false),
             extra_args: Vec::new(),
             primary_args: Vec::new(),
+            exhaustive: true,
             toolchain: Toolchain::from_path(),
             cargo_exe: Some(PathBuf::from("/opt/ship/bin/ship")),
             priority: crate::prio::Priority::unchanged(),
@@ -1228,8 +1229,13 @@ fn normalize(s: &Scratch, plan: &Plan, text: &str) -> String {
     text
 }
 
-const COMMON: &str =
+/// The formats of the compiler's messages, and of `rustdoc`'s.
+const COMMON: &str = "--error-format=json \
+--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent";
+const DOC_COMMON: &str =
     "--error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat";
+/// What asks for the crates that were not used.
+const UNUSED: &str = "--force-warn=unused_crate_dependencies";
 const CHECK_CFG: &str = "--check-cfg cfg(docsrs,test) --check-cfg cfg(feature, values())";
 const APP_CFG: &str = "--cfg feature=\"default\" --cfg feature=\"fast\" \
 --check-cfg cfg(docsrs,test) --check-cfg cfg(feature, values(\"default\", \"fast\"))";
@@ -1247,15 +1253,15 @@ fn command_lines_match_cargo() {
     };
 
     // As `cargo build -v` of cargo 1.101 prints them for the same
-    // workspace, but for the two documented differences (the unused
-    // dependency check, the incremental directory).
+    // workspace, but for the documented difference (the incremental
+    // directory).
     assert_eq!(
         line("deep", "lib"),
         format!(
             "--crate-name deep --edition=2021 deep/src/lib.rs {COMMON} --crate-type lib \
              --emit=dep-info,metadata,link -C embed-bitcode=no {CHECK_CFG} -C metadata=$M \
              -C extra-filename=-$H --out-dir $T/debug/build/deep/$H/out \
-             -C incremental=$T/debug/build/deep/$H/incremental -C strip=debuginfo"
+             -C incremental=$T/debug/build/deep/$H/incremental -C strip=debuginfo {UNUSED}"
         )
     );
     assert_eq!(
@@ -1265,7 +1271,7 @@ fn command_lines_match_cargo() {
              --emit=dep-info,metadata,link -C embed-bitcode=no {CHECK_CFG} -C metadata=$M \
              -C extra-filename=-$H --out-dir $T/debug/build/util/$H/out \
              -C incremental=$T/debug/build/util/$H/incremental -C strip=debuginfo \
-             --extern deep=$T/debug/build/deep/$H/out/libdeep-$H.rmeta"
+             --extern deep=$T/debug/build/deep/$H/out/libdeep-$H.rmeta {UNUSED}"
         )
     );
     assert_eq!(
@@ -1276,7 +1282,7 @@ fn command_lines_match_cargo() {
              -C metadata=$M -C extra-filename=-$H --out-dir $T/debug/build/mac/$H/out \
              -C incremental=$T/debug/build/mac/$H/incremental -C strip=debuginfo \
              -L dependency=$T/debug/build/deep/$H/out \
-             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib --extern proc_macro"
+             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib --extern proc_macro {UNUSED}"
         )
     );
     assert_eq!(
@@ -1287,7 +1293,7 @@ fn command_lines_match_cargo() {
              --out-dir $T/debug/build/app/$H/out \
              -C incremental=$T/debug/build/app/$H/incremental -C strip=debuginfo \
              -L dependency=$T/debug/build/deep/$H/out \
-             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib"
+             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib {UNUSED}"
         )
     );
     assert_eq!(
@@ -1300,7 +1306,7 @@ fn command_lines_match_cargo() {
              -L dependency=$T/debug/build/deep/$H/out \
              --extern mac=$T/debug/build/mac/$H/out/libmac-$H.so \
              --extern sys=$T/debug/build/sys/$H/out/libsys-$H.rmeta \
-             --extern util=$T/debug/build/util/$H/out/libutil-$H.rmeta"
+             --extern util=$T/debug/build/util/$H/out/libutil-$H.rmeta {UNUSED}"
         )
     );
     assert_eq!(
@@ -1315,9 +1321,20 @@ fn command_lines_match_cargo() {
              --extern app=$T/debug/build/app/$H/out/libapp-$H.rlib \
              --extern mac=$T/debug/build/mac/$H/out/libmac-$H.so \
              --extern sys=$T/debug/build/sys/$H/out/libsys-$H.rlib \
-             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib"
+             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib {UNUSED}"
         )
     );
+
+    // A compiler that would refuse the question is not asked.
+    let mut old = linux();
+    (old.version.major, old.version.minor) = (1, 80);
+    let old_plan = Plan::new(&req, &old).unwrap();
+    for unit in 0..old_plan.units.len() {
+        if old_plan.units[unit].mode == UnitMode::Build {
+            let line = args(&s, &req, &old_plan, &old, unit);
+            assert!(!line.contains("unused"), "{line}");
+        }
+    }
 
     // What the build scripts said comes last, each kind where it belongs.
     let invoker = Invoker::new(&req, &plan, &compiler);
@@ -1487,7 +1504,7 @@ fn test_units_and_modes() {
              -L dependency=$T/debug/build/deep/$H/out \
              --extern mac=$T/debug/build/mac/$H/out/libmac-$H.so \
              --extern sys=$T/debug/build/sys/$H/out/libsys-$H.rlib \
-             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib -Adead_code_pub_in_binary"
+             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib -Adead_code_pub_in_binary {UNUSED}"
         )
     );
     let check_line = args(&s, &req, &plan, &compiler, check[0]);
@@ -1512,7 +1529,7 @@ fn test_units_and_modes() {
              --extern app=$T/debug/build/app/$H/out/libapp-$H.rlib \
              --extern mac=$T/debug/build/mac/$H/out/libmac-$H.so \
              --extern sys=$T/debug/build/sys/$H/out/libsys-$H.rlib \
-             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib"
+             --extern util=$T/debug/build/util/$H/out/libutil-$H.rlib {UNUSED}"
         )
     );
     let bin_test = line("bin \"app\" test");
@@ -1628,7 +1645,7 @@ fn profiles_lto_and_crate_types() {
             "--crate-name build_script_build --edition=2024 e-pkg/build.rs {COMMON} \
              --crate-type bin --emit=dep-info,link -C embed-bitcode=no --allow=unused_variables \
              -C debug-assertions=off -C overflow-checks=on {E_CFG} -C metadata=$M \
-             --out-dir $T/release/build/e-pkg/$H/out -C strip=debuginfo"
+             --out-dir $T/release/build/e-pkg/$H/out -C strip=debuginfo {UNUSED}"
         )
     );
     // The library twice: aborting for the binary, unwinding for the
@@ -1647,7 +1664,7 @@ fn profiles_lto_and_crate_types() {
              --crate-type rlib --crate-type staticlib --emit=dep-info,link -C opt-level=3 \
              {panic}-C codegen-units=4 --allow=unused_variables -C overflow-checks=on {E_CFG} \
              -C metadata=$M --out-dir $T/release/build/e-pkg/$H/out -C strip=debuginfo \
-             --extern plain=$T/release/build/plain/$H/out/libplain-$H.rlib"
+             --extern plain=$T/release/build/plain/$H/out/libplain-$H.rlib {UNUSED}"
         )
     };
     assert_eq!(lib_lines, [lib_line(""), lib_line("-C panic=abort ")]);
@@ -1677,7 +1694,7 @@ fn profiles_lto_and_crate_types() {
              --out-dir $T/release/build/e-pkg/$H/out -C strip=debuginfo \
              -L dependency=$T/release/build/plain/$H/out \
              --extern e_pkg=$T/release/build/e-pkg/$H/out/libe_pkg.rlib \
-             --extern plain=$T/release/build/plain/$H/out/libplain-$H.rlib"
+             --extern plain=$T/release/build/plain/$H/out/libplain-$H.rlib {UNUSED}"
         )
     );
     // Without the harness: `--cfg test`, and no `panic=abort` in a test.
@@ -1700,7 +1717,7 @@ fn profiles_lto_and_crate_types() {
              -L dependency=$T/release/build/plain/$H/out \
              -L dependency=$T/release/build/plain/$H/out \
              --extern e_pkg=$T/release/build/e-pkg/$H/out/libe_pkg.rlib \
-             --extern plain=$T/release/build/plain/$H/out/libplain-$H.rlib"
+             --extern plain=$T/release/build/plain/$H/out/libplain-$H.rlib {UNUSED}"
         )
     );
 
@@ -1833,7 +1850,7 @@ fn host_and_target_units() {
         "{target_line}"
     );
     assert!(
-        target_line.ends_with(".rmeta --cfg flagged"),
+        target_line.ends_with(&format!(".rmeta --cfg flagged {UNUSED}")),
         "{target_line}"
     );
     let host_line = args(&s, &req, &plan, &cross, host[0]);
@@ -2031,7 +2048,7 @@ fn registry_packages_and_wrappers() {
         "{line}"
     );
     assert!(
-        line.ends_with("-C strip=debuginfo --cap-lints allow"),
+        line.ends_with(&format!("-C strip=debuginfo --cap-lints allow {UNUSED}")),
         "{line}"
     );
     assert!(!line.contains("incremental"), "{line}");
@@ -2133,7 +2150,7 @@ fn doc_and_doctest_units() {
         line(doc),
         format!(
             "--edition=2021 --crate-type lib --crate-name app app/src/lib.rs -o $T/doc \
-             {APP_CFG} {COMMON} -C metadata=$M -L dependency=$T/debug/build/deep/$H/out \
+             {APP_CFG} {DOC_COMMON} -C metadata=$M -L dependency=$T/debug/build/deep/$H/out \
              --extern mac=$T/debug/build/mac/$H/out/libmac-$H.so \
              --extern sys=$T/debug/build/sys/$H/out/libsys-$H.rmeta \
              --extern util=$T/debug/build/util/$H/out/libutil-$H.rmeta \

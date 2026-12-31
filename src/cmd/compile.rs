@@ -41,7 +41,7 @@ use super::select::{self, Packages, Roots};
 use super::{Failure, Outcome, Session};
 use crate::build::{self, Intent, Mode};
 use crate::cfgexpr::{CfgSet, Platform};
-use crate::cli::{BuildArgs, Jobs, MessageFormat};
+use crate::cli::{BuildArgs, Jobs, MessageFormat, Targets};
 use crate::config::Config;
 use crate::lock::PackageId;
 use crate::manifest::{self, TargetKind, Workspace};
@@ -102,6 +102,10 @@ pub struct Prepared {
     /// `ship rustc --crate-type`: the crate types of the one target the
     /// command builds, in place of the manifest's. Empty leaves them.
     pub crate_types: Vec<String>,
+    /// Whether the command is about every library and binary of the packages
+    /// although it selects its targets itself (`ship install` without
+    /// `--bin` and the like): see [`build::Request::exhaustive`].
+    pub exhaustive: bool,
     /// For a package that is built where its source keeps it and is not
     /// the user's to change (`ship install` from a registry or from git):
     /// the source its members are of, as package ids write it. They are
@@ -525,6 +529,10 @@ fn prepare_from(
             .map_err(Failure::new)?
     };
 
+    if foreign.is_none() && build::unused::supported(&compiler.version) {
+        unused_build_dependencies(shell, &ws)?;
+    }
+
     let mut options = registry::Options::from_config(cfg).map_err(Failure::new)?;
     options.offline |= session.global.is_offline();
     let registry = Registry::with_options(options);
@@ -633,8 +641,40 @@ fn prepare_from(
         extra_args: Vec::new(),
         primary_args: Vec::new(),
         crate_types: Vec::new(),
+        exhaustive: false,
         foreign: foreign.map(str::to_string),
     })
+}
+
+/// Says which members have build-dependencies and no build script to use
+/// them: an error when their lints deny it. All the members, whichever the
+/// command selects, as cargo does.
+fn unused_build_dependencies(shell: &mut ui::Shell, ws: &Workspace) -> Result<(), Failure> {
+    let width = ui::terminal_width();
+    let mut denied = false;
+    for package in &ws.members {
+        let shown = build::unused::without_script(package, &ws.root_dir, shell.color(), width);
+        let Some(shown) = shown else {
+            continue;
+        };
+        shell.diagnostics(&shown.text);
+        if shown.error {
+            shell.error(shown.summary);
+            denied = true;
+        } else {
+            shell.warning(shown.summary);
+        }
+    }
+    if denied {
+        return Err(Failure::silent(101));
+    }
+    Ok(())
+}
+
+/// Whether the target options select every library and binary, as far as
+/// cargo looks: it does not count the programs named one by one.
+fn exhaustive(targets: &Targets) -> bool {
+    targets.is_default() || targets.all_targets || (targets.lib && targets.bins)
 }
 
 /// Says what changed in the lock file, as cargo does.
@@ -924,6 +964,7 @@ pub fn build_captured(
         incremental: incremental.as_ref().and_then(flag_value),
         extra_args: prepared.extra_args.clone(),
         primary_args: prepared.primary_args.clone(),
+        exhaustive: prepared.exhaustive || exhaustive(&args.targets),
         toolchain: build::Toolchain {
             rustc: prepared.toolchain.rustc.clone(),
             rustdoc: prepared.toolchain.rustdoc.clone().unwrap_or_else(|| {

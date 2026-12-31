@@ -382,6 +382,11 @@ pub struct Request {
     /// (not their build scripts' runs): the lints of `ship fix --edition`.
     /// Part of what those units are, like [`Request::extra_args`].
     pub primary_args: Vec<String>,
+    /// Whether the command is about every library and program of the
+    /// packages (it names no target, or `--lib` and `--bins`, or
+    /// `--all-targets`): only then can a `[dependencies]` entry be said to
+    /// be unused ([`super::unused`]).
+    pub exhaustive: bool,
     /// The compiler and its companions.
     pub toolchain: Toolchain,
     /// The value of `CARGO` for the compiler and build scripts. `None` uses

@@ -44,6 +44,7 @@ impl Reporter for ShellReporter<'_> {
                 Event::Diagnostic { .. }
                 | Event::ScriptOutput { .. }
                 | Event::Warning { .. }
+                | Event::Unused { .. }
                 | Event::Error { .. } => return,
                 Event::Finished { .. } => {
                     shell.finish_progress();
@@ -90,6 +91,18 @@ impl Reporter for ShellReporter<'_> {
                 shell.diagnostics(&format!("[{package}] {line}"))
             }
             Event::Warning { text } => shell.warning(text),
+            Event::Unused {
+                text,
+                summary,
+                error,
+            } => {
+                shell.diagnostics(&text);
+                if error {
+                    shell.error(summary);
+                } else {
+                    shell.warning(summary);
+                }
+            }
             Event::Error { text } => shell.error(text),
             Event::Progress {
                 done,

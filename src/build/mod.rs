@@ -155,14 +155,9 @@
 //!   as far as `ship` implements the subcommand used; `cargo metadata` is
 //!   the usual one.
 //! - `-C incremental=` points into the unit's directory.
-//! - Cargo 1.101 passes `--json=...,unused-externs-silent` and
-//!   `--force-warn=unused_crate_dependencies` to every compiler, which
-//!   then names the `--extern` crates it did not use
-//!   (`{"$message_type":"unused_extern",...}`). Cargo gathers the answers
-//!   of all the targets of a package and warns about a dependency none of
-//!   them used (``warning: unused dependency `dep` ``, its lint
-//!   `cargo::unused_dependencies`, on by default); neither flag is passed
-//!   here and nothing is reported.
+//! - Unused dependencies ([`unused`]) are judged by what the targets said,
+//!   where cargo 1.101 compares counts of compiler runs that do not always
+//!   agree with each other in `cargo test`.
 //! - `lto = true` is passed as `-C lto=fat`, which is the same thing.
 //! - `CARGO_TRIM_PATHS_*` (an unstable feature's) are not set for build
 //!   scripts.
@@ -194,6 +189,7 @@ pub mod message;
 pub mod report;
 pub mod script;
 pub mod unit;
+pub mod unused;
 
 #[cfg(test)]
 mod tests;

@@ -8,7 +8,7 @@ use super::message::{self, ArtifactInfo};
 use super::report::{Event, Reporter};
 use super::script::BuildOutput;
 use super::unit::{Compiler, DepRole, Plan, UnitMode, package_label};
-use super::{Error, Result};
+use super::{Error, Result, unused};
 use crate::manifest::{DebugInfo, ProfileQuery, TargetKind};
 use crate::rustc::cache::Cache;
 use crate::rustc::depinfo::DepInfo;
@@ -220,6 +220,9 @@ struct State<'a> {
     /// with its metadata written.
     stamps: Mutex<Vec<Option<String>>>,
     dedupe: Mutex<Dedupe>,
+    /// What each unit said of the crates it was given and did not use, now
+    /// or when it was built: `None` when it did not say.
+    unused_externs: Mutex<Vec<Option<Vec<String>>>>,
     warnings: AtomicUsize,
     events: Sender<Event>,
 }
@@ -440,6 +443,8 @@ impl State<'_> {
             return;
         };
         if self.json_diagnostics() {
+            let output = UnitOutput::replay(&recorded, &mut Dedupe::new(), false, |_| {});
+            lock(&self.unused_externs)[unit] = output.unused_externs;
             for line in recorded.lines() {
                 self.json_message(unit, line, None);
             }
@@ -456,6 +461,7 @@ impl State<'_> {
             },
         );
         self.unit_warnings(unit, &output, None);
+        lock(&self.unused_externs)[unit] = output.unused_externs;
     }
 
     fn unit_warnings(&self, unit: usize, output: &UnitOutput, ctx: Option<&JobCtx<'_>>) {
@@ -592,6 +598,7 @@ impl State<'_> {
         if self.is_local(unit) || !status.success() {
             self.unit_warnings(unit, &output, Some(ctx));
         }
+        lock(&self.unused_externs)[unit] = output.unused_externs.take();
         if !status.success() {
             if ctx.is_cancelled() {
                 return Err(String::new());
@@ -981,6 +988,7 @@ pub fn run(
         outputs: Mutex::new(vec![None; count]),
         stamps: Mutex::new(vec![None; count]),
         dedupe: Mutex::new(Dedupe::new()),
+        unused_externs: Mutex::new(vec![None; count]),
         warnings: AtomicUsize::new(0),
         events,
     };
@@ -1234,11 +1242,31 @@ pub fn run(
     if let Some(last) = holds.last_mut().filter(|_| holding) {
         last.end = elapsed;
     }
-    let status = match report.outcome {
+    let mut status = match report.outcome {
         sched::Outcome::Success => Status::Success,
         sched::Outcome::Failed => Status::Failed,
         sched::Outcome::Interrupted(_) => Status::Interrupted,
     };
+    let mut exit_code = report.exit_code();
+    if status != Status::Interrupted {
+        let said = lock(&state.unused_externs);
+        let width = crate::ui::terminal_width();
+        for found in unused::find(req, plan, compiler, &said) {
+            let package = &req.packages[found.package].manifest;
+            let Some(shown) = found.show(package, &req.workspace_root, req.color, width) else {
+                continue;
+            };
+            if shown.error && status == Status::Success {
+                status = Status::Failed;
+                exit_code = 101;
+            }
+            reporter.report(Event::Unused {
+                text: shown.text,
+                summary: shown.summary,
+                error: shown.error,
+            });
+        }
+    }
     let mut rebuilt = Vec::new();
     for (unit, job) in unit_job.iter().enumerate() {
         if let Some(job) = job
@@ -1277,7 +1305,7 @@ pub fn run(
     }
     Ok(Outcome {
         status,
-        exit_code: report.exit_code(),
+        exit_code,
         artifacts,
         rebuilt,
         units: count,
