@@ -100,7 +100,7 @@ impl Wanted {
             Some(text) => {
                 let req = match Version::parse(text) {
                     Ok(version) => VersionReq::exact(&version),
-                    Err(_) => VersionReq::parse(&format!("^{text}")).map_err(|e| {
+                    Err(_) => VersionReq::parse(&format!("={text}")).map_err(|e| {
                         Failure::new(format!(
                             "invalid package ID specification: `{spec}`\n\nCaused by:\n  {e}"
                         ))
@@ -706,6 +706,8 @@ mod tests {
         assert_eq!(name.shown(), "dep");
         let partial = Wanted::parse("dep@0.2").unwrap();
         assert!(partial.matches(&version("0.2.7")) && !partial.matches(&version("0.3.0")));
+        let minor = Wanted::parse("dep@1.1").unwrap();
+        assert!(minor.matches(&version("1.1.4")) && !minor.matches(&version("1.2.0")));
         let exact = Wanted::parse("dep@0.2.0").unwrap();
         assert!(exact.matches(&version("0.2.0")) && !exact.matches(&version("0.2.1")));
         assert_eq!(exact.shown(), "dep@0.2.0");
