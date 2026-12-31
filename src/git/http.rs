@@ -59,9 +59,9 @@ const SILENCE_FACTOR: u32 = 10;
 /// How many redirects of the discovery request are followed.
 const MAX_REDIRECTS: usize = 5;
 /// The most a list of references may weigh.
-const MAX_REFS: u64 = 512 << 20;
+pub(super) const MAX_REFS: u64 = 512 << 20;
 /// The most a packfile may weigh. It is held in memory.
-const MAX_PACK: u64 = 4 << 30;
+pub(super) const MAX_PACK: u64 = 4 << 30;
 
 /// A repository reached over HTTP(S).
 pub(super) struct SmartHttp {

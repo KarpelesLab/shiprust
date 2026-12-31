@@ -4,9 +4,10 @@
 //! `puregit`'s own `client::fetch` asks for every reference the remote
 //! advertises. A dependency needs one commit, so the request is built here
 //! from `puregit`'s protocol pieces: one `want`, the commits the database
-//! already holds as `have`s, and `deepen 1`. How it travels is `http`.
+//! already holds as `have`s, and `deepen 1`. How it travels is `http` or `ssh`.
 
 use super::http::SmartHttp;
+use super::ssh::{self, Address, Ssh};
 use puregit::Repository;
 use puregit::odb::ObjectDatabase;
 use puregit::oid::{HashAlgo, ObjectId};
@@ -27,7 +28,7 @@ pub(super) struct Remote {
 }
 
 enum Kind {
-    /// The smart protocol, over HTTP(S) (or in-process, in the tests).
+    /// The smart protocol, over HTTP(S) or SSH (or in-process, in the tests).
     Smart(Box<dyn Transport>),
     /// A repository of this machine (`file://`), read directly.
     Local(Box<Repository>),
@@ -49,17 +50,17 @@ impl Remote {
                     advert: None,
                 })
             }
-            Some(scheme @ ("ssh" | "git")) => Err(format!(
-                "ship fetches git dependencies over https only for now: \
-                 {scheme}:// is not supported"
-            )),
+            Some("ssh") => Ok(Remote::smart(Box::new(Ssh::new(Address::parse(url)?)))),
+            Some("git") => Err("ship fetches git dependencies over https and ssh: \
+                 git:// is not supported"
+                .to_string()),
             Some(scheme) => Err(format!("unsupported URL scheme {scheme}://")),
-            None if url.contains(':') && !url.starts_with(['/', '.']) => {
-                Err("ship fetches git dependencies over https only for now: \
-                 ssh (user@host:path) is not supported"
-                    .to_string())
+            None if ssh::is_scp_like(url) => {
+                Ok(Remote::smart(Box::new(Ssh::new(Address::parse(url)?))))
             }
-            None => Err("a git dependency needs a URL (https://... or file://...)".to_string()),
+            None => Err(
+                "a git dependency needs a URL (https://..., ssh://... or file://...)".to_string(),
+            ),
         }
     }
 

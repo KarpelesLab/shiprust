@@ -62,9 +62,11 @@ itself.
   messages on standard output, for `build`, `check`, `test`, `bench`,
   `clippy` and `doc`.
 - Dependencies from crates.io (sparse index, no credentials), from a path,
-  and from git (HTTPS, shallow fetch, submodules; with the user name and
-  password of the URL or of git's credential helpers when the server asks;
-  no SSH). `Cargo.lock` is read, and written when it changes. Two
+  and from git (HTTPS and SSH, shallow fetch, submodules). Over HTTPS the
+  user name and password are those of the URL or of git's credential
+  helpers, when the server asks. `ssh://` runs your `ssh`, with its
+  configuration, agent and known hosts, or what `GIT_SSH_COMMAND`,
+  `core.sshCommand` or `GIT_SSH` names, as git does. `Cargo.lock` is read, and written when it changes. Two
   spellings of one git URL (`.git` at the end or not, another case of the
   host) are one repository, fetched once.
 - `[patch]` tables, of the root manifest and of the configuration: a path,
@@ -209,7 +211,6 @@ itself.
   directory.
 - `ship tree` with several `--target` or `-e public`; `ship add
   --registry`, `--public` and `--base`.
-- Git dependencies over SSH.
 - `[replace]`.
 - `--unit-graph`, `--artifact-dir`, `--future-incompat-report`,
   `-Z` flags and `cargo-features`.

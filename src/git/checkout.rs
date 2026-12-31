@@ -248,10 +248,18 @@ pub(super) fn submodule_url(parent: &str, url: &str) -> String {
                 && slash >= floor
             {
                 base.truncate(slash);
+            } else if super::ssh::is_scp_like(&base)
+                && let Some(colon) = base.rfind(':')
+            {
+                // `git@host:repo`: what is left is `git@host:`.
+                base.truncate(colon + 1);
             }
         } else {
             break;
         }
     }
-    format!("{base}/{rest}")
+    match base.ends_with(':') {
+        true => format!("{base}{rest}"),
+        false => format!("{base}/{rest}"),
+    }
 }

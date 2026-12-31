@@ -332,3 +332,126 @@ fn a_git_server_gets_the_password_of_a_credential_helper() {
     fails(&mut build, 101, "HTTP 404");
     assert_eq!(server.join().unwrap(), [401, 404]);
 }
+
+/// Runs git in `dir` for a test that needs a repository made by it.
+#[cfg(unix)]
+fn git(sandbox: &Sandbox, dir: &str, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["-c", "init.defaultBranch=main"])
+        .args(["-c", "protocol.file.allow=always"])
+        .args(args)
+        .current_dir(sandbox.path(dir))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A dependency over SSH, with a submodule named in the short form: the
+/// user's `ssh` is run, and a stand-in for it runs git's own server.
+#[cfg(unix)]
+#[test]
+fn a_dependency_over_ssh() {
+    let sandbox = Sandbox::new("deps-ssh");
+    let home = sandbox.path("srv").display().to_string();
+    // What the server runs, in the home directory of the user there.
+    sandbox.write(
+        "ssh.sh",
+        &format!(
+            "echo \"$*\" >> '{0}/log'\ncase \"$*\" in *refused*) echo denied >&2; exit 255;; esac\n\
+             for last; do :; done\ncd '{0}' && eval \"$last\"\n",
+            home
+        ),
+    );
+    for repo in ["inner", "it's"] {
+        sandbox.package(&format!("srv/{repo}"), "dep", "");
+        sandbox.write(
+            &format!("srv/{repo}/src/lib.rs"),
+            "include!(\"../sub/n.rs\");\n",
+        );
+        sandbox.write(&format!("srv/{repo}/n.rs"), "pub const N: u32 = 7;\n");
+        git(&sandbox, &format!("srv/{repo}"), &["init", "-q"]);
+        git(&sandbox, &format!("srv/{repo}"), &["add", "."]);
+    }
+    git(&sandbox, "srv/inner", &["commit", "-qm", "one"]);
+    let repo = "srv/it's";
+    git(
+        &sandbox,
+        repo,
+        &["submodule", "add", "-q", "../inner", "sub"],
+    );
+    git(
+        &sandbox,
+        repo,
+        &[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.sub.url",
+            "me@host:inner",
+        ],
+    );
+    git(&sandbox, repo, &["add", "."]);
+    git(&sandbox, repo, &["commit", "-qm", "two"]);
+    let head = git(&sandbox, repo, &["rev-parse", "HEAD"]);
+
+    let url = format!("ssh://me@host:2222{home}/it's");
+    sandbox.package(
+        "app",
+        "app",
+        &format!("[dependencies]\ndep = {{ git = \"{url}\" }}\n"),
+    );
+    sandbox.write(
+        "app/src/main.rs",
+        "fn main() { println!(\"{}\", dep::N); }\n",
+    );
+    let ssh = format!("sh '{}'", sandbox.path("ssh.sh").display());
+    let run = |args: &[&str], offline: &str| {
+        let mut cmd = sandbox.ship("app", args);
+        cmd.env("CARGO_NET_OFFLINE", offline)
+            .env("GIT_SSH_COMMAND", &ssh);
+        cmd
+    };
+    let said = ok(&mut run(&["run"], "false"));
+    assert_eq!(said.stdout, "7\n");
+    let lock = std::fs::read_to_string(sandbox.path("app/Cargo.lock")).unwrap();
+    assert!(lock.contains(&format!("#{head}\"")), "{lock}");
+    let log = std::fs::read_to_string(sandbox.path("srv/log")).unwrap();
+    let mut asked: Vec<&str> = log.lines().collect();
+    asked.dedup();
+    assert_eq!(
+        asked,
+        [
+            format!("-p 2222 me@host git-upload-pack '{home}/it'\\''s'"),
+            "me@host git-upload-pack 'inner'".to_string(),
+        ]
+    );
+    // Locked: nothing is asked again.
+    ok(&mut run(&["build", "--offline"], "true"));
+
+    // The program of the git configuration; and what ssh refuses.
+    sandbox.write("gitconfig", &format!("[core]\n\tsshCommand = {ssh}\n"));
+    let refused = |url: &str| {
+        let dependency = format!("[dependencies]\nx = {{ git = \"{url}\" }}\n");
+        sandbox.package("other", "other", &dependency);
+        sandbox.write("other/src/lib.rs", "");
+        let mut cmd = sandbox.ship("other", &["check"]);
+        cmd.env("CARGO_NET_OFFLINE", "false");
+        cmd
+    };
+    let said = fails(
+        &mut refused("ssh://refused/x"),
+        101,
+        "`ssh refused` gave no repository (exit status: 255): its message is above",
+    );
+    assert!(said.stderr.contains("denied\n"), "{}", said.stderr);
+    fails(
+        &mut refused("git@host:a/b.git"),
+        101,
+        "invalid url `git@host:a/b.git`: relative URL without a base; try using \
+         `ssh://git@host/a/b.git` instead",
+    );
+}

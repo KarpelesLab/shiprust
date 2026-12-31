@@ -151,6 +151,8 @@ impl Sandbox {
             "SHIP_GC_INTERVAL",
             "CARGO_TERM_COLOR",
             "CLICOLOR_FORCE",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
         ] {
             cmd.env_remove(var);
         }

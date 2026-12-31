@@ -556,7 +556,10 @@ fn errors_name_the_package_the_version_and_the_repository() {
     w.world
         .root("sample = { git = \"ssh://git@example.com/a/b\" }\n");
     let error = w.err();
-    assert!(error.contains("ssh:// is not supported"), "{error}");
+    assert!(
+        error.contains("cannot run `no-ssh-in-unit-tests`"),
+        "{error}"
+    );
 
     // A manifest in the repository that cannot be used.
     let broken = w.origin("broken");

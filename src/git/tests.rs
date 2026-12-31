@@ -488,8 +488,8 @@ fn unsupported_urls_say_so() {
             .checkout(url, &GitReference::DefaultBranch, None, &QUIET)
             .unwrap_err()
     };
-    assert!(try_url("ssh://git@example.com/a/b").contains("ssh:// is not supported"));
-    assert!(try_url("git@example.com:a/b.git").contains("ssh (user@host:path)"));
+    assert!(try_url("ssh://-oProxyCommand=x/a/b").contains("starts with `-`"));
+    assert!(try_url("git@example.com:-a").contains("starts with `-`"));
     assert!(try_url("git://example.com/a").contains("git:// is not supported"));
     assert!(try_url("ftp://example.com/a").contains("unsupported URL scheme"));
     assert!(try_url("a/b").contains("needs a URL"));
@@ -1218,6 +1218,14 @@ fn gitmodules_and_submodule_urls() {
     assert_eq!(
         join("file:///srv/git/app/", "../lib"),
         "file:///srv/git/lib"
+    );
+    // The short form of SSH, down to the home directory there.
+    assert_eq!(join("git@host:o/repo.git", "../lib"), "git@host:o/lib");
+    assert_eq!(join("git@host:repo.git", "../lib"), "git@host:lib");
+    assert_eq!(join("git@host:/srv/repo", "../lib"), "git@host:/srv/lib");
+    assert_eq!(
+        join("ssh://git@host:22/repo", "../../lib"),
+        "ssh://git@host:22/lib"
     );
 }
 

@@ -97,7 +97,9 @@
 //!   `file:///path`, with `%XX` decoded; on Windows `file:///C:/dir/repo`,
 //!   and what cargo and git also take there (`file://C:/dir/repo`,
 //!   backslashes, a `\\?\` prefix, `file://server/share/repo`).
-//! - `ssh://`, `user@host:path` and `git://` are refused with a message.
+//! - `ssh://` and, for a submodule, `user@host:path` run the user's `ssh`:
+//!   see `ssh`. (In a manifest cargo refuses the second, and so does ship.)
+//! - `git://` is refused with a message.
 //! - With [`Options::offline`], nothing is fetched: a locked commit must be
 //!   in the database, and a reference resolves to what it did last time.
 //!
@@ -106,7 +108,9 @@
 //! - The cache is ship's own; cargo's databases and checkouts are not used
 //!   nor written.
 //! - Fetches are shallow.
-//! - No ssh, and no `net.git-fetch-with-cli`.
+//! - SSH is always the `ssh` program, with what the user configured for it
+//!   and for git; cargo has a client of its own unless
+//!   `net.git-fetch-with-cli` is set, a key that ship ignores.
 //! - Git LFS files stay pointers, and `.gitattributes` filters (line
 //!   endings, `export-ignore`) are not applied; cargo applies neither.
 
@@ -115,6 +119,7 @@ mod credentials;
 mod http;
 mod remote;
 mod search;
+mod ssh;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -125,6 +130,7 @@ pub use crate::lock::GitReference;
 #[cfg(test)]
 pub use search::find_package;
 pub use search::{Found, packages};
+pub(crate) use ssh::is_scp_like;
 
 use crate::install::download::hex;
 use crate::install::unpack::{self, Made};

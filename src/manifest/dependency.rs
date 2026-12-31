@@ -400,6 +400,16 @@ fn parse(
 
     let path = tbl.str("path")?;
     let git = tbl.string("git")?;
+    // `git@host:path` is not a URL, and cargo says what is.
+    if let Some(url) = git.as_ref().filter(|url| crate::git::is_scp_like(url)) {
+        return Err(tbl.err(
+            "git",
+            format!(
+                "invalid url `{url}`: relative URL without a base; try using `ssh://{}` instead",
+                url.replacen(':', "/", 1)
+            ),
+        ));
+    }
     let mut refs = Vec::new();
     for key in ["branch", "tag", "rev"] {
         if let Some(value) = tbl.string(key)? {
