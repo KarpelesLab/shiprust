@@ -16,19 +16,19 @@ name = "ship"
 path = "src/main.rs"
 
 [dependencies]
-compcol = { version = "0.8.3", default-features = false, features = ["std", "xz", "gzip"] }
-oscall = "0.1.13"
+compcol = { version = "0.8.4", default-features = false, features = ["std", "xz", "gzip"] }
+oscall = "0.1.16"
 # Git dependencies: the object model and the protocol. Its `http` transport is
 # not used (see src/git/http.rs); `client` is what has the transport trait.
-puregit = { version = "0.0.2", default-features = false, features = ["std", "client"] }
+puregit = { version = "0.0.4", default-features = false, features = ["std", "client"] }
 purecrypto = { version = "0.10.9", default-features = false, features = ["hash"] }
-rsurl = { version = "0.1.24", default-features = false, features = ["purecrypto-tls"] }
+rsurl = { version = "0.1.26", default-features = false, features = ["purecrypto-tls"] }
 toctou = "0.1.0"
 toml = "1.2.3"
 
 [dev-dependencies]
 # `server` serves the repositories of the tests, in-process and over HTTP.
-puregit = { version = "0.0.2", default-features = false, features = ["std", "client", "server"] }
+puregit = { version = "0.0.4", default-features = false, features = ["std", "client", "server"] }
 
 # Only for the calls oscall does not cover outside Linux (marked `LIBC:`).
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]

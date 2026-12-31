@@ -949,7 +949,7 @@ fn a_hostile_tree_cannot_write_outside_its_checkout() {
     };
 
     // Names that climb out, or that git reserves.
-    for name in ["..", ".", ".git", ".GIT", "a\\b", "C:"] {
+    for name in ["..", ".", ".git", ".GIT"] {
         let err = attempt(origin.raw_tree(&[("100644", name, pwned)])).unwrap_err();
         assert!(err.contains("unsafe file name"), "{name}: {err}");
         let err = attempt(origin.raw_tree(&[("40000", name, inner)])).unwrap_err();
@@ -958,9 +958,12 @@ fn a_hostile_tree_cannot_write_outside_its_checkout() {
     // A name with a separator does not even read as a tree.
     assert!(attempt(origin.raw_tree(&[("100644", "../../pwned", pwned)])).is_err());
 
-    // Names Windows cannot hold (devices, characters it reserves, an end it
-    // drops): refused there, as git does, and plain files elsewhere.
+    // Names Windows cannot hold (separators and drives, devices, characters it
+    // reserves, an end it drops): refused there, as git does, and plain files
+    // elsewhere.
     for name in [
+        "a\\b",
+        "C:",
         "CON",
         "aux.rs",
         "Lpt1",
