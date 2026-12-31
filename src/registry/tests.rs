@@ -1711,7 +1711,8 @@ fn says_what_is_not_supported() {
         "{error}"
     );
     let mirror = options(
-        "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\nreplace-with = \"m\"\n\
+        "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\n\
+         directory = \"/some/dir\"\nreplace-with = \"m\"\n\
          [source.m]\nregistry = \"sparse+https://mirror.example/index/\"\n",
     )
     .unwrap();
@@ -1763,10 +1764,62 @@ fn says_what_is_not_supported() {
     .unwrap();
     assert_eq!(local.local.as_deref(), Some(Path::new("/some/reg")));
     assert_ne!(local.root, vendored.root);
+    // crates.io can say where it is itself.
+    let own = options("[source.crates-io]\ndirectory = \"/some/vendor\"\n").unwrap();
+    assert_eq!(own.replacement, vendored.replacement);
+    let own = options(
+        "[source.crates-io]\nregistry = \"https://github.com/rust-lang/crates.io-index\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        (own.index_url.as_str(), own.mirror),
+        (CRATES_IO_INDEX, None)
+    );
     for (toml, needle) in [
         (
-            "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\nreplace-with = \"crates-io\"\n",
-            "detected a cycle of `replace-with` sources",
+            "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\ndirectory = \"/d\"\nreplace-with = \"crates-io\"\n",
+            "detected a cycle of `replace-with` sources, the source `crates-io` is eventually replaced with itself",
+        ),
+        (
+            "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\nreplace-with = \"b\"\n[source.b]\ndirectory = \"/d\"\n",
+            "no source location specified for `source.a`, need `registry`, `local-registry`, `directory`, or `git` defined",
+        ),
+        // Those that nothing uses are checked as well.
+        (
+            "[source.a]\n",
+            "no source location specified for `source.a`",
+        ),
+        (
+            "[source.a]\ndirectory = \"/d\"\nlocal-registry = \"/e\"\n",
+            "more than one source location specified for `source.a`",
+        ),
+        (
+            "[source.a]\ndirectory = \"/d\"\ntag = \"x\"\n",
+            "source definition `source.a` specifies `tag`, but that requires a `git` key to be specified",
+        ),
+        (
+            "[source.a]\ndirectory = 1\n",
+            "`source.a.directory` expected a string, but found a integer",
+        ),
+        (
+            "[source]\na = 1\n",
+            "invalid configuration for key `source.a`\nexpected a table, but found a integer",
+        ),
+        (
+            "[source.a]\nregistry = \"nourl\"\n",
+            "configuration key `source.a.registry` specified an invalid URL",
+        ),
+        (
+            "[source.b]\ngit = \"https://example.com/r\"\ntag = \"x\"\n[source.a]\ngit = \"https://example.com/r\"\ntag = \"x\"\n",
+            "source `b` defines source https://example.com/r?tag=x, but that source is already defined by `a`\nnote: Sources",
+        ),
+        (
+            "[source.a]\nregistry = \"https://github.com/rust-lang/crates.io-index\"\n",
+            "source `a` defines source registry `crates-io`, but that source is already defined by `crates-io`",
+        ),
+        (
+            "[source.a]\nregistry = \"sparse+https://example.com/\"\nreplace-with = \"crates-io\"\n",
+            "replacing a source other than crates.io",
         ),
         (
             "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\nregistry = \"https://example.com/index\"\n",
@@ -1782,7 +1835,7 @@ fn says_what_is_not_supported() {
         ),
         (
             "[source.crates-io]\nreplace-with = \"a\"\n[source.a]\nbranch = \"x\"\n",
-            "no source location specified for `source.a`",
+            "source definition `source.a` specifies `branch`, but that requires a `git` key",
         ),
     ] {
         let error = options(toml).unwrap_err().to_string();

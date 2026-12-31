@@ -111,6 +111,12 @@
 //! "vendored-sources"`: what `cargo vendor` says to write) is an
 //! [`Options::replaced`], for the resolver too.
 //!
+//! Every `[source]` table is checked, used or not, with cargo's errors: one
+//! location each, a string where there has to be one, no two sources at
+//! one place. A `replace-with` that leads nowhere or in a circle is an
+//! error as soon as the configuration is read; cargo only finds it when a
+//! package of that source is wanted.
+//!
 //! # Not supported yet
 //!
 //! Each of these is an [`Error::Unsupported`]: a registry with a git index
@@ -154,7 +160,7 @@ pub use index::{CrateRef, Dep, DepKind, IndexEntry, IndexFile, RegistryConfig};
 use crate::config::Config;
 use crate::install::unpack;
 use http::Reply;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Seek, Write};
@@ -434,60 +440,47 @@ impl Options {
         if !replace {
             return Ok(options);
         }
-        if let Some(toml::Value::Table(sources)) = cfg.get("source") {
-            // A source that says where it is and what replaces it is some
-            // other source being replaced: by a directory, or not at all.
-            for (name, source) in sources {
-                if name == "crates-io" {
-                    continue;
+        let mut sources = sources(cfg)?;
+        if let Some(name) = replaced {
+            sources.entry(CRATES_IO.to_string()).or_default().with = Some(name);
+        }
+        // crates.io first: its cycle is the one to say.
+        let stands_for = match sources.get(CRATES_IO) {
+            Some(own) if own.with.is_some() || own.location.is_some() => {
+                Some(replacement_of(&sources, &options, CRATES_IO)?)
+            }
+            _ => None,
+        };
+        for (name, source) in &sources {
+            if name == CRATES_IO || source.with.is_none() {
+                continue;
+            }
+            let replaced = match &source.location {
+                Some(Location::Git(url, reference)) => {
+                    ReplacedSource::Git(url.clone(), reference.clone())
                 }
-                let Some(with) = source.get("replace-with").and_then(toml::Value::as_str) else {
-                    continue;
-                };
-                let text = |key: &str| source.get(key).and_then(toml::Value::as_str);
-                let replaced = if let Some(url) = text("git") {
-                    use crate::lock::GitReference;
-                    let reference = match (text("branch"), text("tag"), text("rev")) {
-                        (Some(branch), None, None) => GitReference::Branch(branch.to_string()),
-                        (None, Some(tag), None) => GitReference::Tag(tag.to_string()),
-                        (None, None, Some(rev)) => GitReference::Rev(rev.to_string()),
-                        (None, None, None) => GitReference::DefaultBranch,
-                        _ => {
-                            return Err(Error::Other(format!(
-                                "source `{name}` specifies more than one of `branch`, `tag` \
-                                 and `rev`"
-                            )));
-                        }
-                    };
-                    ReplacedSource::Git(url.to_string(), reference)
-                } else if let Some(index) = text("registry") {
-                    ReplacedSource::Registry(index.to_string())
-                } else if source.get("local-registry").is_some()
-                    || source.get("directory").is_some()
-                {
+                Some(Location::Registry(index)) => ReplacedSource::Registry(index.clone()),
+                // Nothing in a manifest names one of these: this is a step
+                // on the way from another source.
+                _ => continue,
+            };
+            match replacement_of(&sources, &options, name) {
+                Ok(Replacement::Directory(directory)) => options.replaced.push(Replaced {
+                    source: replaced,
+                    directory,
+                }),
+                Ok(_) => {
                     return Err(Error::Unsupported(format!(
-                        "replacing a local registry or a directory ([source.{name:?}] \
-                         replace-with)"
+                        "replacing a source other than crates.io by anything but a \
+                         directory ([source.{name:?}] replace-with)"
                     )));
-                } else {
-                    continue;
-                };
-                match replacement_of(cfg, &options, name, with)? {
-                    Replacement::Directory(directory) => options.replaced.push(Replaced {
-                        source: replaced,
-                        directory,
-                    }),
-                    _ => {
-                        return Err(Error::Unsupported(format!(
-                            "replacing a source other than crates.io by anything but a \
-                             directory ([source.{name:?}] replace-with)"
-                        )));
-                    }
                 }
+                Err(error) => return Err(error),
             }
         }
-        if let Some(name) = replaced {
-            match replacement_of(cfg, &options, "crates-io", &name)? {
+        if let Some(replacement) = stands_for {
+            match replacement {
+                Replacement::Sparse(url, _) if url.trim_end_matches('/') == CRATES_IO_INDEX => {}
                 Replacement::Sparse(url, name) => {
                     options.mirror = Some(name);
                     let mirror = options.for_index(&url);
@@ -518,16 +511,200 @@ enum Replacement {
     Directory(PathBuf),
 }
 
-/// What `[source.<from>] replace-with = "<name>"` leads to, with cargo's
-/// errors for a configuration that says nothing usable.
+/// The name of crates.io among the sources.
+const CRATES_IO: &str = "crates-io";
+
+/// Where a `[source.<name>]` is.
+#[derive(Debug, PartialEq, Eq)]
+enum Location {
+    Registry(String),
+    Local(PathBuf),
+    Directory(PathBuf),
+    Git(String, crate::lock::GitReference),
+}
+
+impl std::fmt::Display for Location {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use crate::lock::GitReference::{Branch, DefaultBranch, Rev, Tag};
+        match self {
+            Location::Registry(index) if is_crates_io(index) => {
+                write!(f, "registry `{CRATES_IO}`")
+            }
+            Location::Registry(index) => write!(f, "registry `{index}`"),
+            Location::Local(dir) => write!(f, "registry `{}`", dir.display()),
+            Location::Directory(dir) => write!(f, "dir {}", dir.display()),
+            Location::Git(url, reference) => match reference {
+                Branch(branch) => write!(f, "{url}?branch={branch}"),
+                Tag(tag) => write!(f, "{url}?tag={tag}"),
+                Rev(rev) => write!(f, "{url}?rev={rev}"),
+                DefaultBranch => f.write_str(url),
+            },
+        }
+    }
+}
+
+/// Whether `index` is one of the two ways to write crates.io.
+fn is_crates_io(index: &str) -> bool {
+    let index = index.trim_end_matches('/');
+    index == "https://github.com/rust-lang/crates.io-index"
+        || index.strip_prefix("sparse+") == Some(CRATES_IO_INDEX)
+}
+
+/// A `[source.<name>]` of the configuration.
+#[derive(Debug, Default)]
+struct Source {
+    /// Where it is; `None` only for crates.io.
+    location: Option<Location>,
+    /// Its `replace-with`.
+    with: Option<String>,
+}
+
+/// The `[source]` tables, all of them checked, used or not, with cargo's
+/// errors.
+fn sources(cfg: &Config) -> Result<BTreeMap<String, Source>, Error> {
+    let mut found: BTreeMap<String, Source> = BTreeMap::new();
+    let not_a_table = |key: &str, value: &toml::Value, path: &[&str]| {
+        Error::Other(format!(
+            "invalid configuration for key `{key}`\nexpected a table, but found a {} for \
+             `{key}`{}",
+            value.type_str(),
+            set_in(cfg, path)
+        ))
+    };
+    let tables = match cfg.get("source") {
+        None => return Ok(found),
+        Some(toml::Value::Table(tables)) => tables,
+        Some(other) => return Err(not_a_table("source", other, &["source"])),
+    };
+    let mut names: Vec<&String> = tables.keys().collect();
+    names.sort();
+    for name in names {
+        let key = format!("source.{name}");
+        let table = match &tables[name] {
+            toml::Value::Table(table) => table,
+            other => return Err(not_a_table(&key, other, &["source", name])),
+        };
+        let place = |field: &str| set_in(cfg, &["source", name, field]);
+        let text = |field: &str| match table.get(field) {
+            None => Ok(None),
+            Some(toml::Value::String(text)) => Ok(Some(text.clone())),
+            Some(other) => Err(Error::Other(format!(
+                "`{key}.{field}` expected a string, but found a {}{}",
+                other.type_str(),
+                place(field)
+            ))),
+        };
+        let url = |field: &str| -> Result<Option<String>, Error> {
+            let url = text(field)?;
+            match &url {
+                Some(text) if !text.contains(':') => Err(Error::Other(format!(
+                    "configuration key `{key}.{field}` specified an invalid URL{}\n\nCaused \
+                     by:\n  invalid url `{text}`: relative URL without a base",
+                    match place(field).strip_prefix(" in ") {
+                        Some(place) => format!(" (in {place})"),
+                        None => String::new(),
+                    }
+                ))),
+                _ => Ok(url),
+            }
+        };
+        let with = text("replace-with")?;
+        let mut locations = Vec::new();
+        locations.extend(url("registry")?.map(Location::Registry));
+        locations.extend(text("local-registry")?.map(|dir| Location::Local(dir.into())));
+        locations.extend(text("directory")?.map(|dir| Location::Directory(dir.into())));
+        let git = url("git")?;
+        let mut reference = None;
+        for (field, make) in [
+            (
+                "branch",
+                crate::lock::GitReference::Branch as fn(String) -> crate::lock::GitReference,
+            ),
+            ("tag", crate::lock::GitReference::Tag),
+            ("rev", crate::lock::GitReference::Rev),
+        ] {
+            let Some(value) = text(field)? else {
+                continue;
+            };
+            if git.is_none() {
+                return Err(Error::Other(format!(
+                    "source definition `{key}` specifies `{field}`, but that requires a `git` \
+                     key to be specified{}",
+                    match place(field).strip_prefix(" in ") {
+                        Some(place) => format!(" (in {place})"),
+                        None => String::new(),
+                    }
+                )));
+            }
+            // The first of them is the one that counts.
+            reference.get_or_insert(make(value));
+        }
+        if let Some(url) = git {
+            let reference = reference.unwrap_or(crate::lock::GitReference::DefaultBranch);
+            locations.push(Location::Git(url, reference));
+        }
+        if locations.len() > 1 {
+            return Err(Error::Other(format!(
+                "more than one source location specified for `{key}`"
+            )));
+        }
+        let location = locations.pop();
+        if location.is_none() && name != CRATES_IO {
+            return Err(Error::Other(format!(
+                "no source location specified for `{key}`, need `registry`, \
+                 `local-registry`, `directory`, or `git` defined"
+            )));
+        }
+        if let Some(location) = &location {
+            let same = |source: &Source| source.location.as_ref() == Some(location);
+            let already = match location {
+                Location::Registry(index) if is_crates_io(index) && name != CRATES_IO => {
+                    Some(CRATES_IO)
+                }
+                _ => found
+                    .iter()
+                    .find(|(_, source)| same(source))
+                    .map(|(name, _)| name.as_str()),
+            };
+            if let Some(already) = already {
+                return Err(Error::Other(format!(
+                    "source `{name}` defines source {location}, but that source is already \
+                     defined by `{already}`\nnote: Sources are not allowed to be defined \
+                     multiple times."
+                )));
+            }
+        }
+        found.insert(name.clone(), Source { location, with });
+    }
+    Ok(found)
+}
+
+/// Where the configuration sets the key at `path`, as ` in <place>`;
+/// nothing when that is not known.
+fn set_in(cfg: &Config, path: &[&str]) -> String {
+    let sets = |table: &toml::Table| {
+        let (first, rest) = path.split_first()?;
+        rest.iter()
+            .try_fold(table.get(*first)?, |value, key| value.get(*key))
+            .map(|_| ())
+    };
+    cfg.layers()
+        .into_iter()
+        .find(|(_, table)| sets(table).is_some())
+        .map(|(origin, _)| format!(" in {origin}"))
+        .unwrap_or_default()
+}
+
+/// What the `replace-with` of the source `from` leads to in the end, or
+/// `from` itself when it has none.
 fn replacement_of(
-    cfg: &Config,
+    sources: &BTreeMap<String, Source>,
     options: &Options,
     from: &str,
-    name: &str,
 ) -> Result<Replacement, Error> {
-    let mut name = name.to_string();
-    let mut seen = vec![from.to_string()];
+    let mut name = from;
+    let mut before = from;
+    let mut seen: Vec<&str> = Vec::new();
     loop {
         if seen.contains(&name) {
             return Err(Error::Other(format!(
@@ -535,50 +712,47 @@ fn replacement_of(
                  replaced with itself"
             )));
         }
-        seen.push(name.clone());
-        let table = cfg
-            .get("source")
-            .and_then(|sources| sources.get(&name))
-            .and_then(toml::Value::as_table);
-        let Some(table) = table else {
+        seen.push(name);
+        let source = match sources.get(name) {
+            Some(source) => source,
+            None if name == CRATES_IO => &Source {
+                location: None,
+                with: None,
+            },
             // A registry of `[registries]` can be named as well.
-            return match options.registry_index(&name) {
-                Some(index) => {
-                    sparse_index(&index).map(|url| Replacement::Sparse(url, name.clone()))
-                }
-                None => Err(Error::Other(format!(
-                    "could not find a configured source with the name `{name}` when attempting \
-                     to lookup `{from}` (configuration key `source.{name}`)"
-                ))),
-            };
+            None => {
+                return match options.registry_index(name) {
+                    Some(index) => {
+                        sparse_index(&index).map(|url| Replacement::Sparse(url, name.to_string()))
+                    }
+                    None => Err(Error::Other(format!(
+                        "could not find a configured source with the name `{name}` when \
+                         attempting to lookup `{before}` (configuration key `source.{name}`)"
+                    ))),
+                };
+            }
         };
-        if let Some(next) = table.get("replace-with").and_then(toml::Value::as_str) {
-            name = next.to_string();
+        if let Some(next) = &source.with {
+            before = name;
+            name = next;
             continue;
         }
-        let text = |key: &str| table.get(key).and_then(toml::Value::as_str);
-        let kinds: Vec<&str> = ["registry", "local-registry", "directory", "git"]
-            .into_iter()
-            .filter(|key| table.contains_key(*key))
-            .collect();
-        return match kinds.as_slice() {
-            ["registry"] => sparse_index(text("registry").unwrap_or_default())
-                .map(|url| Replacement::Sparse(url, name.clone())),
-            ["local-registry"] => Ok(Replacement::Local(PathBuf::from(
-                text("local-registry").unwrap_or_default(),
-            ))),
-            ["directory"] => Ok(Replacement::Directory(PathBuf::from(
-                text("directory").unwrap_or_default(),
-            ))),
-            ["git"] => Err(Error::Unsupported(format!(
+        return match &source.location {
+            None => Ok(Replacement::Sparse(
+                CRATES_IO_INDEX.to_string(),
+                name.to_string(),
+            )),
+            Some(Location::Registry(index)) if is_crates_io(index) => Ok(Replacement::Sparse(
+                CRATES_IO_INDEX.to_string(),
+                name.to_string(),
+            )),
+            Some(Location::Registry(index)) => {
+                sparse_index(index).map(|url| Replacement::Sparse(url, name.to_string()))
+            }
+            Some(Location::Local(dir)) => Ok(Replacement::Local(dir.clone())),
+            Some(Location::Directory(dir)) => Ok(Replacement::Directory(dir.clone())),
+            Some(Location::Git(..)) => Err(Error::Unsupported(format!(
                 "replacing crates.io with a git repository ([source.{name}] git)"
-            ))),
-            [] => Err(Error::Other(format!(
-                "no source location specified for `source.{name}`, need `registry`, \
-                 `local-registry`, `directory`, or `git` defined"
-            ))),
-            _ => Err(Error::Other(format!(
-                "more than one source location specified for `source.{name}`"
             ))),
         };
     }
