@@ -296,3 +296,50 @@ fn shown(path: &std::path::Path) -> String {
         None => text,
     }
 }
+
+/// The credential helpers of the user's git configuration are asked when a
+/// server wants a password.
+#[cfg(unix)]
+#[test]
+fn a_git_server_gets_the_password_of_a_credential_helper() {
+    use std::io::{Read, Write};
+    let sandbox = Sandbox::new("deps-login");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // It says 404 to who has the password, `me:secret`.
+    let server = std::thread::spawn(move || {
+        let mut answers = Vec::new();
+        for stream in listener.incoming().take(2) {
+            let mut stream = stream.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            let known = String::from_utf8(head)
+                .unwrap()
+                .contains("Basic bWU6c2VjcmV0");
+            let status = if known { 404 } else { 401 };
+            let answer = format!(
+                "HTTP/1.1 {status} No\r\nWWW-Authenticate: Basic realm=\"x\"\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(answer.as_bytes()).unwrap();
+            answers.push(status);
+        }
+        answers
+    });
+    let helper = "!f() { echo username=me; echo password=secret; }; f";
+    sandbox.write(
+        "gitconfig",
+        &format!("[credential \"{url}\"]\n\thelper = \"{helper}\"\n"),
+    );
+    let dependency = format!("[dependencies]\nx = {{ git = \"{url}/x\" }}\n");
+    sandbox.package("app", "app", &dependency);
+    let mut build = sandbox.ship("app", &["build"]);
+    build
+        .env("CARGO_NET_OFFLINE", "false")
+        .env_remove("http_proxy");
+    fails(&mut build, 101, "HTTP 404");
+    assert_eq!(server.join().unwrap(), [401, 404]);
+}

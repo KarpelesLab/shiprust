@@ -4,7 +4,8 @@
 //! is built from the tree of one commit of that repository. [`Cache::checkout`]
 //! makes that tree available as a directory and tells which commit it is;
 //! [`packages`] then finds the packages in it. Git itself is the
-//! [`puregit`] crate: no `git` program is run.
+//! [`puregit`] crate: no `git` program is run, but for the credential
+//! helpers of a repository that asks for a password (`credentials`).
 //!
 //! # What is asked, what is done
 //!
@@ -88,8 +89,10 @@
 //! # Network
 //!
 //! - `https://` and `http://` are the smart protocol (v2 when the server
-//!   has it), anonymously and through the proxy the environment names: see
-//!   `http`. A repository that wants credentials is an error saying so.
+//!   has it), through the proxy the environment names: see `http`. A
+//!   server that asks for a user name and a password gets those of the URL
+//!   or of the user's credential helpers, as with cargo: see
+//!   `credentials`.
 //! - `file://` is another repository of this machine, read directly:
 //!   `file:///path`, with `%XX` decoded; on Windows `file:///C:/dir/repo`,
 //!   and what cargo and git also take there (`file://C:/dir/repo`,
@@ -103,12 +106,12 @@
 //! - The cache is ship's own; cargo's databases and checkouts are not used
 //!   nor written.
 //! - Fetches are shallow.
-//! - No credentials (no credential helper, no `net.git-fetch-with-cli`) and
-//!   no ssh.
+//! - No ssh, and no `net.git-fetch-with-cli`.
 //! - Git LFS files stay pointers, and `.gitattributes` filters (line
 //!   endings, `export-ignore`) are not applied; cargo applies neither.
 
 mod checkout;
+mod credentials;
 mod http;
 mod remote;
 mod search;
@@ -125,6 +128,7 @@ pub use search::{Found, packages};
 
 use crate::install::download::hex;
 use crate::install::unpack::{self, Made};
+use credentials::without_password;
 use puregit::Repository;
 use puregit::object::Object;
 use puregit::oid::{HashAlgo, ObjectId};
@@ -214,7 +218,7 @@ impl Cache {
         options: &Options,
     ) -> Result<Checkout, String> {
         self.checkout_inner(url, reference, precise, options)
-            .map_err(|e| format!("git repository {url}: {e}"))
+            .map_err(|e| format!("git repository {}: {e}", without_password(url)))
     }
 
     /// The checkout of the commit `commit` (a full id) of the repository at
@@ -367,7 +371,7 @@ impl Cache {
         options: &Options,
     ) -> Result<Remote, String> {
         if !options.quiet {
-            eprintln!("ship: fetching git repository {url}");
+            eprintln!("ship: fetching git repository {}", without_password(url));
         }
         // A commit that cannot be had by its id is looked for behind the
         // branches and tags; so is a short id.
@@ -510,8 +514,11 @@ impl Cache {
             .rename(tmp_name.as_str(), &parent, hex.as_str())
             .map_err(|e| fail(&e))?;
         drop(tmp);
-        fs::write(parent_path.join(format!("{hex}.ok")), format!("{url}\n"))
-            .map_err(|e| fail(&e))?;
+        fs::write(
+            parent_path.join(format!("{hex}.ok")),
+            format!("{}\n", without_password(url)),
+        )
+        .map_err(|e| fail(&e))?;
         Ok(final_path)
     }
 
@@ -554,7 +561,7 @@ impl Cache {
                 let _lock = self.lock(&sub_ident, locked, options).map_err(fail)?;
                 let mut sub_db = self.open_db(&sub_ident).map_err(fail)?;
                 self.ensure_commit(&sub_url, &sub_ident, &mut sub_db, link.commit, options)
-                    .map_err(|e| fail(format!("{sub_url}: {e}")))?;
+                    .map_err(|e| fail(format!("{}: {e}", without_password(&sub_url))))?;
                 sub_db.ok_or_else(|| fail("its database is missing".to_string()))?
             };
             locked.truncate(held);

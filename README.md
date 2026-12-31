@@ -62,8 +62,9 @@ itself.
   messages on standard output, for `build`, `check`, `test`, `bench`,
   `clippy` and `doc`.
 - Dependencies from crates.io (sparse index, no credentials), from a path,
-  and from git (anonymous HTTPS, shallow fetch, submodules; no SSH and no
-  credentials). `Cargo.lock` is read, and written when it changes. Two
+  and from git (HTTPS, shallow fetch, submodules; with the user name and
+  password of the URL or of git's credential helpers when the server asks;
+  no SSH). `Cargo.lock` is read, and written when it changes. Two
   spellings of one git URL (`.git` at the end or not, another case of the
   host) are one repository, fetched once.
 - `[patch]` tables, of the root manifest and of the configuration: a path,
@@ -205,7 +206,7 @@ itself.
   directory.
 - `ship tree` with several `--target` or `-e public`; `ship add
   --registry`, `--public` and `--base`.
-- Git dependencies over SSH or with credentials.
+- Git dependencies over SSH.
 - `[replace]`.
 - `--unit-graph`, `--artifact-dir`, `--future-incompat-report`,
   `-Z` flags and `cargo-features`.
@@ -233,12 +234,13 @@ Besides what the top of this page lists, in small things:
   the paths of the `[source]` and `[patch]` tables are absolute.
 - `ship info` writes no `Cargo.lock`, and marks with `+` the `default`
   feature only, not the features the workspace asks of a dependency.
-- `ship new` does not read the system's git configuration
-  (`/etc/gitconfig`) for the branch, and writes no sample hooks. A package
+- `ship new` writes no sample hooks. A package
   name outside ASCII is checked with a shorter rule than cargo's Unicode
   table: a few rare characters are judged differently.
 - `ship metadata`: `target_directory` is where `ship` builds;
   `{workspace-path-hash}` in `build.build-dir` is refused.
+- `ship package` never takes files of `.git`; cargo does with `include =
+  ["*"]`.
 - A git repository that cannot be fetched is reported in cargo's words, but
   the last line, the cause, is `ship`'s own. `net.git-fetch-with-cli` is
   not used.

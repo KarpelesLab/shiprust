@@ -215,7 +215,7 @@ pub(super) fn local_path(url: &str, windows: bool) -> Option<String> {
 
 /// Decodes the `%XX` sequences of a URL; a `%` that does not start one stays.
 /// `None` when the result is not UTF-8.
-fn percent_decode(text: &str) -> Option<String> {
+pub(super) fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(bytes.len());
@@ -244,7 +244,8 @@ fn percent_decode(text: &str) -> Option<String> {
 /// directories.
 pub(super) fn open_repository(path: &Path) -> Result<Repository, String> {
     let bare = path.join("HEAD").is_file() && path.join("objects").is_dir();
-    if !bare && !path.join(".git").is_dir() {
+    // (`.git` is a file in a linked worktree and in a submodule.)
+    if !bare && !path.join(".git").exists() {
         return Err(format!("{} is not a git repository", path.display()));
     }
     Repository::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))
@@ -417,8 +418,8 @@ fn explain(error: puregit::Error) -> String {
     let text = error.to_string();
     if text.contains("HTTP 401") || text.contains("HTTP 403") {
         format!(
-            "{text}: the repository needs authentication, which ship does not support for git \
-             dependencies yet"
+            "{text}: the repository needs authentication, and neither its URL nor a credential \
+             helper of the git configuration gave what it accepts (or there is no such repository)"
         )
     } else if text.contains("HTTP 404") {
         format!("{text}: no such repository (or it is private)")

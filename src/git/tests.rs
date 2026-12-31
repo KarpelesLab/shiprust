@@ -582,6 +582,23 @@ fn resolves_references_of_a_local_repository() {
     assert_eq!(names, expected);
 }
 
+/// A linked worktree, whose `.git` is a file, names its repository.
+#[test]
+fn a_linked_worktree_is_a_repository() {
+    let t = Temp::new("worktree");
+    let s = sample(t.path("origin"));
+    let origin = Repository::open(&s.origin.dir).unwrap();
+    origin.add_worktree(&t.path("linked"), &s.c2).unwrap();
+    assert!(t.path("linked/.git").is_file());
+    let got = t.cache().checkout(
+        &file_url(&t.path("linked")),
+        &GitReference::DefaultBranch,
+        None,
+        &QUIET,
+    );
+    assert_eq!(got.unwrap().commit, s.c2.to_hex());
+}
+
 #[test]
 fn resolves_references_over_the_smart_protocol() {
     let t = Temp::new("smart");
@@ -1405,6 +1422,18 @@ fn serve_http(
     speaks: Speaks,
     requests: usize,
 ) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+    serve_http_to(repo_dir, speaks, requests, None)
+}
+
+/// [`serve_http`], which answers 401 to a request without the
+/// `Authorization` given: a challenge, and what answers it. With a port,
+/// what is under `/old/` moved to the server there.
+fn serve_http_to(
+    repo_dir: PathBuf,
+    speaks: Speaks,
+    requests: usize,
+    guard: Option<(&'static str, &'static str, Option<u16>)>,
+) -> (u16, std::thread::JoinHandle<Vec<String>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let thread = std::thread::spawn(move || {
@@ -1441,8 +1470,26 @@ fn serve_http(
                 .find(|l| l.to_ascii_lowercase().starts_with("git-protocol:"))
                 .map_or("", |l| l.split_once(':').unwrap().1.trim());
             seen.push(format!("{method} {target} [{offered}]"));
+            let authorization = head
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.trim());
+            if let Some((challenge, expected, _)) = guard {
+                let seen = seen.last_mut().unwrap();
+                seen.push_str(&format!(" {}", authorization.unwrap_or("-")));
+                if authorization != Some(expected) {
+                    let head = format!(
+                        "HTTP/1.1 401 No\r\nWWW-Authenticate: {challenge}\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(head.as_bytes()).unwrap();
+                    continue;
+                }
+            }
             // A renamed repository.
             if path.starts_with("/old/") {
+                let port = guard.and_then(|guard| guard.2).unwrap_or(port);
                 let to = format!("http://127.0.0.1:{port}/new/{}", &target["/old/".len()..]);
                 let head = format!(
                     "HTTP/1.1 301 Moved\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1545,6 +1592,95 @@ fn fetches_over_http() {
             );
         }
     }
+}
+
+/// A cache whose requests find the credentials `find` gives.
+fn cache_with_login(
+    t: &Temp,
+    find: fn(&str, Option<&str>) -> Option<super::credentials::Login>,
+) -> Cache {
+    let mut cache = t.cache();
+    cache.connect = Box::new(move |url, prefixes| {
+        let mut http = super::http::SmartHttp::new(url, prefixes);
+        http.find = find;
+        Ok(Remote::smart(Box::new(http)))
+    });
+    cache
+}
+
+/// A server that wants a password is asked again with the user's, and gets
+/// it from the start after that; nobody else does.
+#[test]
+fn a_server_that_asks_is_given_credentials() {
+    use super::credentials::Login;
+    const BASIC: &str = "Basic realm=\"x\"";
+    const ME: &str = "Basic bWU6c2VjcmV0";
+    let t = Temp::new("login");
+    let s = sample(t.path("origin"));
+    let get = |cache: &Cache, url: &str| {
+        cache.checkout(url, &GitReference::Tag("v2".into()), None, &QUIET)
+    };
+
+    // From a helper, told the server and the user name of the URL.
+    let cache = cache_with_login(&t, |url, user| {
+        assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+        assert!(url.ends_with("/new/sample.git"), "{url}");
+        (user == Some("me")).then(|| Login {
+            user: "me".into(),
+            password: "secret".into(),
+        })
+    });
+    let (port, server) =
+        serve_http_to(s.origin.dir.clone(), Speaks::V2, 4, Some((BASIC, ME, None)));
+    let got = get(
+        &cache,
+        &format!("http://me@127.0.0.1:{port}/new/sample.git"),
+    )
+    .unwrap();
+    assert_eq!(version(&got), "two");
+    let seen = server.join().unwrap();
+    assert!(seen[0].ends_with(" -"), "{seen:?}");
+    assert!(seen[1..].iter().all(|r| r.ends_with(ME)), "{seen:?}");
+
+    // From the URL, which no message repeats.
+    let t = Temp::new("login-url");
+    let cache = cache_with_login(&t, |_, _| panic!("the URL has a password"));
+    let guard = Some((BASIC, "Basic eW91OnBAc3M=", None));
+    let (port, server) = serve_http_to(s.origin.dir.clone(), Speaks::V0, 3 + 2, guard);
+    let got = get(&cache, &format!("http://you:p%40ss@127.0.0.1:{port}/new/s")).unwrap();
+    assert_eq!(version(&got), "two");
+    let wrong = get(&cache, &format!("http://you:wr0ng@127.0.0.1:{port}/new/t"));
+    let err = wrong.unwrap_err();
+    assert!(err.contains("HTTP 401") && err.contains("helper"), "{err}");
+    assert!(!err.contains("wr0ng"), "{err}");
+    assert_eq!(server.join().unwrap().len(), 5);
+
+    // A redirect to another server: it has to ask for itself.
+    let t = Temp::new("login-moved");
+    let cache = cache_with_login(&t, |_, _| None);
+    let (other, second) =
+        serve_http_to(s.origin.dir.clone(), Speaks::V2, 1, Some((BASIC, ME, None)));
+    let (port, first) = serve_http_to(
+        s.origin.dir.clone(),
+        Speaks::V2,
+        2,
+        Some((BASIC, ME, Some(other))),
+    );
+    let url = format!("http://me:secret@127.0.0.1:{port}/old/sample.git");
+    let err = get(&cache, &url).unwrap_err();
+    assert!(err.contains("HTTP 401"), "{err}");
+    assert!(first.join().unwrap()[1].ends_with(ME));
+    let seen = second.join().unwrap();
+    assert!(seen[0].ends_with(" -"), "{seen:?}");
+
+    // A server that takes something else than a password is not given one.
+    let cache = cache_with_login(&t, |_, _| panic!("not asked for a password"));
+    let guard = Some(("Bearer x", ME, None));
+    let (port, server) = serve_http_to(s.origin.dir.clone(), Speaks::V2, 1, guard);
+    let url = format!("http://me:secret@127.0.0.1:{port}/new/sample.git");
+    let err = get(&cache, &url).unwrap_err();
+    assert!(err.contains("HTTP 401"), "{err}");
+    assert!(server.join().unwrap()[0].ends_with(" -"));
 }
 
 #[test]
