@@ -239,8 +239,7 @@ Besides what the top of this page lists, in small things:
 - `ship config get` shows what `ship` uses: an array that several
   configuration files set is the nearest file's (cargo joins them), and
   the paths of the `[source]` and `[patch]` tables are absolute.
-- `ship info` writes no `Cargo.lock`, and marks with `+` the `default`
-  feature only, not the features the workspace asks of a dependency.
+- `ship info` writes no `Cargo.lock` where there is none.
 - `ship new` writes no sample hooks. A package
   name outside ASCII is checked with a shorter rule than cargo's Unicode
   table: a few rare characters are judged differently.

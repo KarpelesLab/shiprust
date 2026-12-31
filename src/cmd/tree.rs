@@ -578,7 +578,7 @@ enum Prefix {
 
 /// Where a package comes from, as cargo shows it after the version;
 /// nothing for crates.io.
-fn source_shown(
+pub(super) fn source_shown(
     resolved: &Resolve,
     id: &PackageId,
     registries: &crate::registry::Options,

@@ -543,6 +543,48 @@ fn info_and_config_get() {
         said.stdout,
         "app\nversion: 0.1.0 (from ./)\nlicense: unknown\nrust-version: unknown\n"
     );
+    // So is a dependency that comes from a directory, once the lock file
+    // has it. `-v` lists the dependencies: `+` for the ones always there,
+    // then what `default` turns on (as cargo sees it: `dep?/feature`
+    // counts and `dep/feature` does not), then the rest.
+    sandbox.write(
+        "outside/Cargo.toml",
+        "[package]\nname = \"outside\"\nversion = \"0.3.0\"\nedition = \"2021\"\n\
+         [dependencies]\nzed = \"1\"\nren = { package = \"base\", version = \">=1,<2\" }\n\
+         on = { version = \"1\", optional = true }\nweak = { version = \"1\", optional = true }\n\
+         strong = { version = \"1\", optional = true }\n[dev-dependencies]\nx = \"1\"\n\
+         [build-dependencies]\nhelper = \"=1.0.0\"\n[features]\n\
+         default = [\"dep:on\", \"weak?/f\", \"strong/f\"]\n",
+    );
+    sandbox.write("outside/src/lib.rs", "");
+    sandbox.package(
+        "uses",
+        "uses",
+        "[dependencies]\nouter = { path = \"../outer\" }\n",
+    );
+    sandbox.write("uses/src/lib.rs", "");
+    sandbox.package("outer", "outer", "[features]\ndefault = []\nextra = []\n");
+    sandbox.write("outer/src/lib.rs", "");
+    ok(&mut sandbox.ship("uses", &["generate-lockfile"]));
+    let said = ok(&mut sandbox.ship("uses", &["info", "outer"]));
+    assert_eq!(
+        said.stdout,
+        "outer\nversion: 0.1.0 (from ./../outer)\nlicense: unknown\nrust-version: unknown\n\
+         features:\n +default = []\n  extra   = []\n"
+    );
+    assert_eq!(
+        said.stderr,
+        "note: to see how you depend on outer, run `ship tree --invert outer@0.1.0`\n"
+    );
+    let said = ok(&mut sandbox.ship("outside", &["info", "outside", "-v"]));
+    assert!(
+        said.stdout.ends_with(
+            "dependencies:\n +base@>=1, <2\n +zed@1\n  on@1\n  weak@1\n  strong@1\n\
+             build-dependencies:\n +helper@=1.0.0\n"
+        ),
+        "{}",
+        said.stdout
+    );
     fails(
         &mut ship(&["info", "nosuch", "--registry", "loop"]),
         101,

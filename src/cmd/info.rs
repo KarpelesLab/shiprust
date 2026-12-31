@@ -11,6 +11,8 @@
 //! 2. a package of the workspace's `Cargo.lock` that comes from the
 //!    registry: the locked version, and a note about `ship tree --invert`
 //!    (the index is still asked, silently, for the newest version);
+//!    without `--registry` or `--index`, also one that comes from a
+//!    directory or a git repository, `(from <repository>#<commit>)`;
 //! 3. the registry: the newest version that is not yanked and whose
 //!    `rust-version` the compiler in use satisfies (the newest of all when
 //!    none does); with a version, the newest that matches it. The crate is
@@ -35,22 +37,29 @@
 //!   lonely  = []
 //! ```
 //!
-//! The features `default` turns on come first, then the others (dimmed
-//! in colour). Past 30 features the list is cut down to counts, unless
-//! `-v` is given.
+//! The `+` marks `default` alone, whatever a workspace that depends on the
+//! package asks of it: cargo 1.101 shows the same features of a dependency
+//! declared with `default-features = false` or `features = [...]` as of any
+//! other package. The features `default` turns on come next, then the
+//! others (dimmed in colour). Past 30 features the list is cut down to
+//! counts, unless `-v` is given.
+//!
+//! `-v` adds the `dependencies:` and `build-dependencies:`, each as
+//! `name@requirement`: first those always there, marked `+`, then the
+//! optional ones that `default` turns on, then the other optional ones
+//! (dimmed), each group by name.
 //!
 //! # What differs from cargo
 //!
 //! - cargo writes a `Cargo.lock` when the workspace has none; `ship info`
-//!   writes nothing.
-//! - The `+` marks `default` only: cargo also marks the features the
-//!   workspace asks of the package when it is a dependency.
+//!   does not, and so finds a dependency of the workspace that is in no
+//!   registry only when there is one.
 
 use super::publish::index_options;
 use super::{Failure, Outcome, Session};
 use crate::cli::InfoArgs;
 use crate::lock::Lockfile;
-use crate::manifest::{FeatureValue, Package, Workspace};
+use crate::manifest::{DepKind, FeatureValue, Package, Workspace};
 use crate::registry::auth::{self, Target};
 use crate::registry::{self, CrateRef, Lookup, Registry};
 use crate::resolve::RustVersion;
@@ -171,6 +180,19 @@ pub fn info(session: &mut Session, args: &InfoArgs) -> Outcome {
         return print(&view);
     }
 
+    // What the lock file of the workspace holds wins.
+    let lock = ws.as_ref().and_then(|ws| {
+        let text = std::fs::read_to_string(ws.root_dir.join("Cargo.lock")).ok()?;
+        Lockfile::parse(&text).ok()
+    });
+    if let Some(lock) = &lock
+        && args.registry.registry.is_none()
+        && args.registry.index.is_none()
+        && let Some(done) = unregistered(session, &wanted, lock, verbose, color)?
+    {
+        return Ok(done);
+    }
+
     let mut options = registry::Options::from_config(&session.ctx.cfg).map_err(Failure::new)?;
     options.offline |= session.global.is_offline();
     let offline = options.offline;
@@ -194,10 +216,7 @@ pub fn info(session: &mut Session, args: &InfoArgs) -> Outcome {
         Registry::with_options(index_options(&options, &target)?)
     };
 
-    // What the lock file of the workspace holds wins.
-    let locked = ws.as_ref().and_then(|ws| {
-        let text = std::fs::read_to_string(ws.root_dir.join("Cargo.lock")).ok()?;
-        let lock = Lockfile::parse(&text).ok()?;
+    let locked = lock.and_then(|lock| {
         let source = target.source();
         lock.packages
             .into_iter()
@@ -276,13 +295,69 @@ pub fn info(session: &mut Session, args: &InfoArgs) -> Outcome {
     };
     let done = print(&view);
     if locked.is_some() {
-        session.shell.note(format_args!(
-            "to see how you depend on {name}, run `ship tree --invert {name}@{}`",
-            krate.version,
-            name = krate.name
-        ));
+        note_tree(session, &krate.name, &krate.version);
     }
     done
+}
+
+/// How to see what depends on a package of the lock file.
+fn note_tree(session: &mut Session, name: &str, version: &str) {
+    session.shell.note(format_args!(
+        "to see how you depend on {name}, run `ship tree --invert {name}@{version}`"
+    ));
+}
+
+/// Shows the package of the lock file that is asked for when it comes from
+/// a directory or a git repository; `None` when there is none.
+fn unregistered(
+    session: &mut Session,
+    wanted: &Wanted,
+    lock: &Lockfile,
+    verbose: bool,
+    color: bool,
+) -> Result<Option<ExitCode>, Failure> {
+    let elsewhere = lock.packages.iter().any(|package| {
+        package.name == wanted.name
+            && wanted.matches(&package.version)
+            && package.source.as_ref().is_none_or(|s| s.is_git())
+    });
+    if !elsewhere {
+        return Ok(None);
+    }
+    let graph = super::deps::load(session, None, false, false)?;
+    let found = graph.resolved.packages().iter().filter(|package| {
+        package.id.name == wanted.name
+            && wanted.matches(&package.id.version)
+            && package.id.source.as_ref().is_none_or(|s| s.is_git())
+    });
+    let Some(id) = found
+        .max_by(|a, b| a.id.version.cmp(&b.id.version))
+        .map(|package| package.id.clone())
+    else {
+        return Ok(None);
+    };
+    let packages = super::deps::load_packages(session, &graph, std::slice::from_ref(&id))?;
+    let Some(package) = packages.get(&id) else {
+        return Ok(None);
+    };
+    let from = match id.source {
+        None => relative(&session.ctx.cwd, &package.dir),
+        Some(_) => {
+            let options = graph.registry.options();
+            super::tree::source_shown(&graph.resolved, &id, options).unwrap_or_default()
+        }
+    };
+    let done = print(&View {
+        package,
+        keywords: keywords(&package.manifest_path, None),
+        from: Some(format!("from {from}")),
+        latest: None,
+        crates_io: false,
+        verbose,
+        color,
+    })?;
+    note_tree(session, &id.name, &id.version.to_string());
+    Ok(Some(done))
 }
 
 /// The error for a package the registry does not have.
@@ -421,20 +496,74 @@ fn activated(package: &Package) -> BTreeSet<&str> {
     on
 }
 
+/// The dependencies of one kind as `-v` lists them, under `title`.
+fn dependencies(package: &Package, title: &str, kind: DepKind, color: bool) -> String {
+    let [header, dim, reset] = match color {
+        true => ["\x1b[1m\x1b[92m", "\x1b[2m", "\x1b[0m"],
+        false => [""; 3],
+    };
+    // What `default` turns on. As in cargo, `dep/feature` does not count
+    // here and `dep?/feature` does.
+    let on: BTreeSet<&str> = activated(package)
+        .into_iter()
+        .flat_map(|feature| &package.features[feature])
+        .filter_map(|value| match value {
+            FeatureValue::Dep { dep_name }
+            | FeatureValue::DepFeature {
+                dep_name,
+                weak: true,
+                ..
+            } => Some(dep_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut listed: Vec<(u8, &str, String)> = package
+        .dependencies
+        .iter()
+        .filter(|dep| dep.kind == kind)
+        .map(|dep| {
+            let rank = match (dep.optional, on.contains(dep.name.as_str())) {
+                (false, _) => 0,
+                (true, true) => 1,
+                (true, false) => 2,
+            };
+            let req = dep.version_req.as_deref().unwrap_or("*");
+            // As the requirement is written, but for its spaces.
+            let req: Vec<&str> = req.split(',').map(str::trim).collect();
+            (
+                rank,
+                dep.package.as_str(),
+                format!("{}@{}", dep.package, req.join(", ")),
+            )
+        })
+        .collect();
+    if listed.is_empty() {
+        return String::new();
+    }
+    listed.sort_by_key(|(rank, name, _)| (*rank, *name));
+    let mut out = format!("{header}{title}:{reset}\n");
+    for (rank, _, shown) in listed {
+        out.push_str(&match rank {
+            0 => format!(" {header}+{reset}{shown}\n"),
+            1 => format!("  {shown}\n"),
+            _ => format!("  {dim}{shown}{reset}\n"),
+        });
+    }
+    out
+}
+
 /// What `ship info` prints of a package.
 fn render(view: &View<'_>) -> String {
-    let [header, anno, warn, error, dim, italic, reset] = if view.color {
+    let [header, anno, warn, error, reset] = if view.color {
         [
             "\x1b[1m\x1b[92m",
             "\x1b[1m\x1b[94m",
             "\x1b[1m\x1b[33m",
             "\x1b[1m\x1b[91m",
-            "\x1b[2m",
-            "\x1b[3m",
             "\x1b[0m",
         ]
     } else {
-        [""; 7]
+        [""; 5]
     };
     let package = view.package;
     let mut out = format!("{header}{}{reset}", package.name);
@@ -479,11 +608,28 @@ fn render(view: &View<'_>) -> String {
         );
         field("crates.io", Some(&page), None);
     }
-    if package.features.is_empty() {
-        return out;
+    if !package.features.is_empty() {
+        out.push_str(&features(view));
     }
+    if view.verbose {
+        for (title, kind) in [
+            ("dependencies", DepKind::Normal),
+            ("build-dependencies", DepKind::Build),
+        ] {
+            out.push_str(&dependencies(package, title, kind, view.color));
+        }
+    }
+    out
+}
 
-    out.push_str(&format!("{header}features:{reset}\n"));
+/// The `features:` of a package.
+fn features(view: &View<'_>) -> String {
+    let [header, dim, italic, reset] = match view.color {
+        true => ["\x1b[1m\x1b[92m", "\x1b[2m", "\x1b[3m", "\x1b[0m"],
+        false => [""; 4],
+    };
+    let package = view.package;
+    let mut out = format!("{header}features:{reset}\n");
     let on = activated(package);
     let width = package.features.keys().map(String::len).max().unwrap_or(0);
     let values = |values: &[FeatureValue], dimmed: bool| -> String {
