@@ -274,8 +274,8 @@ gc-max-size = "200G"
 | `gc-cache-max-size` | unset | Then remove the least recently used cache entries until under this size. |
 | `rustc` | unset | Path of the compiler to use, instead of selecting a toolchain. |
 | `auto-install` | `true` | Download a toolchain that is asked for and is not installed. |
-| `toolchain-profile` | `"default"` | What to install: `minimal` is rustc, cargo and rust-std; `default` adds clippy and rustfmt. |
-| `toolchain-components` | unset | The components to install instead of the profile's, such as `["rustc", "rust-std", "clippy", "rustfmt"]` to leave cargo out. Must name `rustc` and `rust-std`. |
+| `toolchain-profile` | `"default"` | What to install: `minimal` is rustc and rust-std; `default` adds clippy and rustfmt. |
+| `toolchain-components` | unset | The components to install instead of the profile's, such as `["rustc", "rust-std", "clippy", "rustfmt", "cargo"]` to have cargo too. Must name `rustc` and `rust-std`. |
 | `registry-connections` | `16` | How many requests to crates.io run at once (1 to 256). |
 | `nice` | `10` | CPU niceness (0 to 19); `false` leaves it alone. |
 | `ionice` | `"idle"` | I/O priority: `"idle"`, `"best-effort"` or `"best-effort:N"` (0 to 7); `false` leaves it alone. |
@@ -335,18 +335,20 @@ Only directories under the root are cleaned automatically. To clean by hand:
 
 ```
 ship gc [--all | --cache] [--max-age <duration>] [--max-size <size>]
-        [--cache-max-age <duration>] [--cache-max-size <size>]
         [--target-dir <dir>] [-n|--dry-run] [-q|--quiet]
 ```
 
-| Command | `--max-age`, `--max-size` | `--cache-max-age`, `--cache-max-size` |
-|---|---|---|
-| `ship gc` | The project's target directory. | Refused. |
-| `ship gc --all` | Every project under the root. The caches are cleaned too, with the `gc-cache-*` settings. | The caches, in place of the `gc-cache-*` settings. |
-| `ship gc --cache` | The caches. | The caches; these win over `--max-age` and `--max-size`. |
+| Command | Cleans |
+|---|---|
+| `ship gc` | The current project's target directory, wherever it is, and its `build.build-dir` if that is another. |
+| `ship gc --all` | Every project under the root, and the caches. |
+| `ship gc --cache` | The caches. |
 
-Without `--all`, `ship gc` cleans the current project's target directory,
-wherever it is.
+`--max-age` and `--max-size` are for everything the command cleans. With
+`--all`, `--max-size` is one limit for the projects and the caches together,
+and what was used least recently goes first, whichever it is in. Without them
+the `gc-max-*` settings are for the projects and the `gc-cache-*` settings for
+the caches.
 
 `ship clean` is cargo's: it removes the target directory of the current
 project, or with `-p` what was built of the packages named.
@@ -406,10 +408,10 @@ ship target remove wasm32-unknown-unknown
 ```
 
 Components are recorded the way rustup records them, so a toolchain stays
-one rustup can use and change. The toolchains `ship` installs include the
-`cargo` component although `ship` never runs it, because rustup's users
-would miss it; `toolchain-components` leaves it out. There is no `toolchain
-update`, `link`, `default` or `override` yet.
+one rustup can use and change. The toolchains `ship` installs do not include
+the `cargo` component, which `ship` never runs: rustup's `cargo` needs `ship
+component add cargo` first, or `cargo` in `toolchain-components`. There is no
+`toolchain update`, `link`, `default` or `override` yet.
 
 `ship -vV` shows the compiler that was selected and why.
 

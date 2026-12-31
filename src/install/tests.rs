@@ -377,6 +377,14 @@ fn options(server: &Server) -> Options {
     }
 }
 
+/// [`options`], with cargo as a component asked for.
+fn with_cargo(server: &Server) -> Options {
+    Options {
+        components: vec!["cargo".into()],
+        ..options(server)
+    }
+}
+
 fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
@@ -457,31 +465,28 @@ fn manifest_selection() {
             .map(|p| p.component_name())
             .collect()
     };
-    // No rust-mingw for this host, no rustfmt in this distribution: skipped.
+    // Never cargo, which ship does not run; no rust-mingw for this host, no rustfmt in this distribution: skipped.
     assert_eq!(
         names(Profile::Minimal, &[], &[]),
-        [
-            format!("rustc-{HOST}"),
-            format!("cargo-{HOST}"),
-            format!("rust-std-{HOST}")
-        ]
+        [format!("rustc-{HOST}"), format!("rust-std-{HOST}")]
     );
     // The default profile, without the documentation.
     assert_eq!(
         names(Profile::Default, &[], &[]).last().unwrap(),
         &format!("clippy-preview-{HOST}")
     );
-    assert_eq!(names(Profile::Default, &[], &[]).len(), 4);
+    assert_eq!(names(Profile::Default, &[], &[]).len(), 3);
     // Renames, packages for every target, extra targets, no duplicates.
     assert_eq!(
         names(
             Profile::Minimal,
             &["clippy", "rust-src", "cargo"],
             &["wasm32-unknown-unknown"]
-        )[3..],
+        )[2..],
         [
             format!("clippy-preview-{HOST}"),
             "rust-src".to_string(),
+            format!("cargo-{HOST}"),
             "rust-std-wasm32-unknown-unknown".to_string()
         ]
     );
@@ -754,7 +759,7 @@ fn installs_a_toolchain() {
 
     // The files, where their manifest.in put them.
     assert!(read(&dir.join("bin/rustc")).contains("rustc 1.95.0"));
-    assert!(read(&dir.join("bin/cargo")).contains("cargo"));
+    assert!(!dir.join("bin/cargo").exists());
     assert_eq!(read(&dir.join("bin/cargo-clippy")), "clippy");
     assert_eq!(read(&dir.join("lib/librustc_driver.so")), "driver");
     assert_eq!(
@@ -776,7 +781,7 @@ fn installs_a_toolchain() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &str| fs::metadata(dir.join(p)).unwrap().permissions().mode() & 0o111;
         assert_ne!(mode("bin/rustc"), 0);
-        assert_ne!(mode("bin/cargo"), 0);
+        assert_ne!(mode("bin/cargo-clippy"), 0);
         assert_eq!(mode("lib/librustc_driver.so"), 0);
         assert_eq!(
             fs::read_link(dir.join("lib/librustc.so")).unwrap(),
@@ -788,15 +793,15 @@ fn installs_a_toolchain() {
     let rustlib = dir.join("lib/rustlib");
     assert_eq!(
         read(&rustlib.join("components")),
-        format!("rustc-{HOST}\ncargo-{HOST}\nrust-std-{HOST}\nclippy-preview-{HOST}\n")
+        format!("rustc-{HOST}\nrust-std-{HOST}\nclippy-preview-{HOST}\n")
     );
     assert_eq!(
         read(&rustlib.join(format!("manifest-rustc-{HOST}"))),
         "file:bin/rustc\nfile:lib/librustc_driver.so\nfile:lib/librustc.so\ndir:lib/rustlib\ndir:share/doc/rust\n"
     );
     assert_eq!(
-        read(&rustlib.join(format!("manifest-cargo-{HOST}"))),
-        "file:bin/cargo\n"
+        read(&rustlib.join(format!("manifest-clippy-preview-{HOST}"))),
+        "file:bin/cargo-clippy\n"
     );
     assert_eq!(read(&rustlib.join("rust-installer-version")), "3\n");
     assert_eq!(
@@ -808,9 +813,9 @@ fn installs_a_toolchain() {
         .unwrap();
     assert_eq!(config["config_version"].as_str(), Some("1"));
     let components = config["components"].as_array().unwrap();
-    assert_eq!(components.len(), 4);
-    assert_eq!(components[3]["pkg"].as_str(), Some("clippy-preview"));
-    assert_eq!(components[3]["target"].as_str(), Some(HOST));
+    assert_eq!(components.len(), 3);
+    assert_eq!(components[2]["pkg"].as_str(), Some("clippy-preview"));
+    assert_eq!(components[2]["target"].as_str(), Some(HOST));
     assert_eq!(
         read(&home.join("update-hashes").join(format!("1.95-{HOST}"))),
         sha256(manifest_text.as_bytes())
@@ -825,7 +830,7 @@ fn installs_a_toolchain() {
 
     // The requests say nothing about who asks.
     let requests = server.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 6, "{requests:#?}");
+    assert_eq!(requests.len(), 5, "{requests:#?}");
     for request in &requests {
         let mut headers: Vec<String> = request
             .lines()
@@ -848,7 +853,7 @@ fn installs_a_toolchain() {
     // Installed: asked again, nothing is downloaded.
     let again = install_with(&options(&server), "1.95", HOST, &home).unwrap();
     assert_eq!(again, dir);
-    assert_eq!(server.requests.lock().unwrap().len(), 6);
+    assert_eq!(server.requests.lock().unwrap().len(), 5);
 }
 
 #[test]
@@ -885,7 +890,7 @@ fn installs_what_is_asked() {
     assert_eq!(
         read(&dir.join("lib/rustlib/components")),
         format!(
-            "rustc-{HOST}\ncargo-{HOST}\nrust-std-{HOST}\nrust-src\nrust-docs-{HOST}\nrust-std-wasm32-unknown-unknown\n"
+            "rustc-{HOST}\nrust-std-{HOST}\nrust-src\nrust-docs-{HOST}\nrust-std-wasm32-unknown-unknown\n"
         )
     );
     assert!(read(&dir.join("lib/rustlib/multirust-config.toml")).contains("target = \"*\""));
@@ -906,7 +911,7 @@ fn refuses_a_tarball_with_another_hash() {
     let temp = Temp::new("hash");
     let home = temp.0.join("rustup");
     let mut dist = dist();
-    // The second tarball (cargo) is not the one the manifest describes.
+    // The last tarball (cargo) is not the one the manifest describes.
     let path = format!("/dist/2026-04-16/cargo-1.95.0-{HOST}.tar.gz");
     let other = gz(&installer_tarball(
         "cargo-evil",
@@ -916,7 +921,7 @@ fn refuses_a_tarball_with_another_hash() {
     ));
     dist.files.insert(path, other);
     let server = dist.serve("/dist/channel-rust-stable.toml");
-    let err = install_with(&options(&server), "stable", HOST, &home).unwrap_err();
+    let err = install_with(&with_cargo(&server), "stable", HOST, &home).unwrap_err();
     assert!(err.contains("cargo") && err.contains("checksum"), "{err}");
     assert_nothing_installed(&home);
 }
@@ -964,7 +969,7 @@ fn refuses_a_tarball_that_escapes() {
     assert_ne!(dist.manifest, old);
     dist.files.insert(path, body);
     let server = dist.serve("/dist/channel-rust-stable.toml");
-    let err = install_with(&options(&server), "stable", HOST, &home).unwrap_err();
+    let err = install_with(&with_cargo(&server), "stable", HOST, &home).unwrap_err();
     assert!(err.contains("unsafe path"), "{err}");
     assert_nothing_installed(&home);
     assert!(!home.join("evil").exists() && !temp.0.join("evil").exists());
@@ -1029,9 +1034,9 @@ fn concurrent_installs_install_once() {
     });
     assert!(dirs.iter().all(|d| *d == dirs[0]));
     assert!(read(&dirs[0].join("bin/rustc")).contains("rustc"));
-    // One of them downloaded (manifest, checksum, four tarballs); the
+    // One of them downloaded (manifest, checksum, three tarballs); the
     // others waited and found the toolchain.
-    assert_eq!(server.requests.lock().unwrap().len(), 6);
+    assert_eq!(server.requests.lock().unwrap().len(), 5);
 }
 
 #[test]
@@ -1070,6 +1075,7 @@ fn real_install() {
     let host = env!("SHIP_HOST");
     let options = Options {
         profile: Profile::Minimal,
+        components: vec!["cargo".into()],
         ..Options::default()
     };
     let started = std::time::Instant::now();
@@ -1164,7 +1170,7 @@ fn adds_and_removes_components() {
     let server = dist().serve("/dist/channel-rust-1.95.toml");
     let options = Options {
         profile: Profile::Minimal,
-        ..options(&server)
+        ..with_cargo(&server)
     };
     let dir = install_with(&options, "1.95", HOST, &home).unwrap();
     let name = format!("1.95-{HOST}");
@@ -1211,7 +1217,7 @@ fn adds_and_removes_components() {
     assert_eq!(
         read(&rustlib.join("components")),
         format!(
-            "rustc-{HOST}\ncargo-{HOST}\nrust-std-{HOST}\nclippy-preview-{HOST}\nrust-std-wasm32-unknown-unknown\n"
+            "rustc-{HOST}\nrust-std-{HOST}\ncargo-{HOST}\nclippy-preview-{HOST}\nrust-std-wasm32-unknown-unknown\n"
         )
     );
     assert_eq!(
@@ -1255,7 +1261,7 @@ fn adds_and_removes_components() {
     assert_eq!(read(&rustlib.join(format!("{HOST}/bin/rust-lld"))), "lld");
     assert_eq!(
         read(&rustlib.join("components")),
-        format!("rustc-{HOST}\ncargo-{HOST}\nrust-std-{HOST}\n")
+        format!("rustc-{HOST}\nrust-std-{HOST}\ncargo-{HOST}\n")
     );
     let config: toml::Table = read(&rustlib.join("multirust-config.toml"))
         .parse()

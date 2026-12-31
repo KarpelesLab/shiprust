@@ -3,21 +3,18 @@
 
 use toml::{Table, Value};
 
-/// The components every toolchain needs; a manifest that lacks one of them
-/// for the host cannot be installed.
-const REQUIRED: &[&str] = &["rustc", "cargo", "rust-std"];
-
 /// The components a toolchain cannot do without, whatever the user chose
-/// (`[ship] toolchain-components`): a compiler and its standard library.
-/// cargo is not one of them: `ship` never runs it.
+/// (`[ship] toolchain-components`): a compiler and its standard library. A
+/// manifest that lacks one of them for the host cannot be installed.
 pub const ESSENTIAL: &[&str] = &["rustc", "rust-std"];
 
 /// How much of a toolchain to install: `[ship] toolchain-profile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Profile {
-    /// rustc, cargo and the standard library.
+    /// rustc and the standard library: the manifest's `minimal` without
+    /// cargo.
     Minimal,
-    /// The manifest's `default` profile without `rust-docs`: `minimal` plus
+    /// The manifest's `default` without cargo and `rust-docs`: `minimal` plus
     /// clippy and rustfmt.
     #[default]
     Default,
@@ -44,15 +41,8 @@ impl Profile {
     /// The components of the profile when the manifest has no `[profiles]`.
     fn fallback(self) -> &'static [&'static str] {
         match self {
-            Profile::Minimal => &["rustc", "cargo", "rust-std", "rust-mingw"],
-            Profile::Default => &[
-                "rustc",
-                "cargo",
-                "rust-std",
-                "rust-mingw",
-                "rustfmt",
-                "clippy",
-            ],
+            Profile::Minimal => &["rustc", "rust-std", "rust-mingw"],
+            Profile::Default => &["rustc", "rust-std", "rust-mingw", "rustfmt", "clippy"],
         }
     }
 }
@@ -246,16 +236,16 @@ impl Manifest {
             Some(_) => Vec::new(),
             None => self.profile(profile),
         };
-        let required = if only.is_some() { ESSENTIAL } else { REQUIRED };
         for name in base {
             // The documentation is some 20000 files that a build never
-            // reads; ask for `rust-docs` as a component to have it.
-            if name == "rust-docs" {
+            // reads, and cargo is a program that `ship` never runs; ask for
+            // them as components to have them.
+            if name == "rust-docs" || name == "cargo" {
                 continue;
             }
             match self.package(&name, host)? {
                 Some(package) => add(package),
-                None if REQUIRED.contains(&name.as_str()) => {
+                None if ESSENTIAL.contains(&name.as_str()) => {
                     return Err(format!("this toolchain has no {name} for {host}"));
                 }
                 // Not every host has every component (`rust-mingw`).
@@ -278,7 +268,7 @@ impl Manifest {
                 None => return Err(format!("this toolchain has no rust-std for {target}")),
             }
         }
-        for name in required {
+        for name in ESSENTIAL {
             let pkg = self.canonical(name);
             if !packages.iter().any(|p| p.pkg == pkg) {
                 return Err(match only {

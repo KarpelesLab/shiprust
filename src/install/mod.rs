@@ -30,16 +30,16 @@
 //!
 //! - `auto-install` (`true`): whether `ship` may install a toolchain that is
 //!   missing. When `false`, asking for one is an error.
-//! - `toolchain-profile` (`default`): `minimal` installs rustc, cargo and the
-//!   standard library; `default` adds clippy and rustfmt. The documentation
-//!   (`rust-docs`, part of rustup's `default` profile) is never installed.
+//! - `toolchain-profile` (`default`): `minimal` installs rustc and the
+//!   standard library; `default` adds clippy and rustfmt. Two components of
+//!   rustup's profiles are left out: the documentation (`rust-docs`) and
+//!   `cargo`, which `ship` never runs. rustup still loads such a toolchain,
+//!   but its `cargo` command does not work with it until the component is
+//!   added (`ship component add cargo`, or `rustup component add cargo`).
 //! - `toolchain-components` (unset): the components to install in the place
 //!   of the profile's, as a list (`["rustc", "rust-std", "clippy"]`; in
 //!   `SHIP_TOOLCHAIN_COMPONENTS`, separated by commas). It must name `rustc`
-//!   and `rust-std`. `cargo` is part of both profiles, as it is of rustup's,
-//!   although `ship` never runs it: a toolchain without it is one rustup
-//!   still loads, but whose `cargo` rustup's users would miss. This is how
-//!   to leave it out.
+//!   and `rust-std`; naming `cargo` installs it with every toolchain.
 //!
 //! # Components
 //!
