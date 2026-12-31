@@ -315,7 +315,8 @@ fn manifest_warnings() {
     sandbox.package("ws/b", "b", "foo = 1\n[profile.dev]\nopt-level = 1\n");
     sandbox.write("ws/a/src/lib.rs", "");
     sandbox.write("ws/b/src/lib.rs", "");
-    let path = |rel: &str| sandbox.path(rel).display().to_string();
+    let slashes = |text: &str| text.replace('\\', "/");
+    let path = |rel: &str| slashes(&sandbox.path(rel).display().to_string());
     let notice = format!(
         "warning: profiles for the non root package will be ignored, specify profiles at the \
          workspace root:\npackage:   {}\nworkspace: {}\n",
@@ -331,11 +332,10 @@ fn manifest_warnings() {
         warning: `b` (manifest) generated 1 warning\n";
     // The paths are relative to the workspace, wherever it is run from.
     let said = ok(&mut sandbox.ship("ws/a/src", &["check"]));
-    let said = said.stderr.replace("a\\Cargo", "a/Cargo");
-    let said = said.replace("b\\Cargo", "b/Cargo");
+    let said = slashes(&said.stderr);
     assert!(said.starts_with(&format!("{notice}{manifests}")), "{said}");
     let said = ok(&mut sandbox.ship("ws", &["tree"]));
-    assert_eq!(said.stderr, notice);
+    assert_eq!(slashes(&said.stderr), notice);
     let said = ok(&mut sandbox.ship("ws", &["check", "-q"]));
     assert_eq!(said.stderr, "");
 
