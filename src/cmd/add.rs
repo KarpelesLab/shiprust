@@ -1684,9 +1684,7 @@ fn locked_flag(session: &Session) -> Option<&'static str> {
 pub fn add(session: &mut Session, args: &AddArgs) -> Outcome {
     let ws =
         Workspace::load(&session.ctx.cwd, args.manifest_path.as_deref()).map_err(Failure::new)?;
-    for warning in ws.warnings() {
-        session.shell.warning(warning);
-    }
+    super::deps::warn(&mut session.shell, &ws, false);
     let member = pick(&ws, args.package.as_deref(), "add")?;
     let (original, mut doc) = read(&member.manifest_path)?;
     let manifest = doc.value();

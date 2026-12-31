@@ -30,7 +30,13 @@
 //!
 //! - An [`Error`] names the file and, where there is one, the key.
 //! - A [`Warning`] is what cargo would print and carry on, such as
-//!   `unused manifest key: package.foo`.
+//!   `unused manifest key: package.foo`. Which command says which, and in
+//!   what order, goes by its [`Stage`]: see [`Workspace::notices`],
+//!   [`Workspace::manifest_warnings`] and [`Workspace::patch_warnings`].
+//! - The underscore spellings of a few keys (`crate_type`,
+//!   `dev_dependencies`, `default_features`, ...) and `[project]` are read
+//!   with a warning up to the 2021 edition, and are errors from the 2024
+//!   edition on.
 //! - An [`Unsupported`] finding is something the manifest asks for that is
 //!   read and modelled but that the engine cannot honour yet
 //!   (`[replace]`, artifact dependencies, ...). A caller must turn
@@ -103,6 +109,37 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// What a [`Warning`] is about, in the order cargo prints them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// The workspace as a whole: every command that loads it says it,
+    /// without naming a file. The other stages, but the last, are of one
+    /// manifest and are for the commands that build.
+    Notice,
+    /// `[workspace.lints]`.
+    WorkspaceLints,
+    /// `[workspace.dependencies]`.
+    WorkspaceDependencies,
+    /// The target tables.
+    Targets,
+    /// The dependency tables.
+    Dependencies,
+    /// `[package]` itself.
+    Package,
+    /// What the targets are made of.
+    Sources,
+    /// Unknown keys of a dependency.
+    DependencyKeys,
+    /// `[lints]`.
+    Lints,
+    /// `[profile]`.
+    Profiles,
+    /// Unknown keys anywhere else, by name.
+    Keys,
+    /// `[patch]`: said by every command that resolves.
+    Patch,
+}
+
 /// Something cargo warns about and carries on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Warning {
@@ -110,6 +147,8 @@ pub struct Warning {
     pub file: PathBuf,
     /// The warning, without a `warning:` prefix.
     pub message: String,
+    /// What it is about.
+    pub stage: Stage,
 }
 
 impl fmt::Display for Warning {

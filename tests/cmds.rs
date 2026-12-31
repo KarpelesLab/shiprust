@@ -299,3 +299,71 @@ fn git_dependency_by_tag() {
     );
     assert_eq!(said.stdout.trim(), "debug");
 }
+
+/// What a manifest holds that means nothing is said by the commands that
+/// build, manifest by manifest and in cargo's words; what is wrong with
+/// the workspace as a whole by the others too. What a crate of a registry
+/// says is not repeated when it is installed.
+#[test]
+fn manifest_warnings() {
+    let sandbox = Sandbox::new("manifest-warnings");
+    sandbox.write(
+        "ws/Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\nzoo = 1\n",
+    );
+    sandbox.package("ws/a", "a", "[lib]\ncrate_type = [\"lib\"]\n");
+    sandbox.package("ws/b", "b", "foo = 1\n[profile.dev]\nopt-level = 1\n");
+    sandbox.write("ws/a/src/lib.rs", "");
+    sandbox.write("ws/b/src/lib.rs", "");
+    let path = |rel: &str| sandbox.path(rel).display().to_string();
+    let notice = format!(
+        "warning: profiles for the non root package will be ignored, specify profiles at the \
+         workspace root:\npackage:   {}\nworkspace: {}\n",
+        path("ws/b/Cargo.toml"),
+        path("ws/Cargo.toml")
+    );
+    let manifests = "warning: Cargo.toml: unused manifest key: workspace.zoo\n\
+        warning: workspace (manifest) generated 1 warning\n\
+        warning: a/Cargo.toml: `crate_type` is deprecated in favor of `crate-type` and will not \
+        work in the 2024 edition\n(in the `a` library target)\n\
+        warning: `a` (manifest) generated 1 warning\n\
+        warning: b/Cargo.toml: unused manifest key: package.foo\n\
+        warning: `b` (manifest) generated 1 warning\n";
+    // The paths are relative to the workspace, wherever it is run from.
+    let said = ok(&mut sandbox.ship("ws/a/src", &["check"]));
+    let said = said.stderr.replace("a\\Cargo", "a/Cargo");
+    let said = said.replace("b\\Cargo", "b/Cargo");
+    assert!(said.starts_with(&format!("{notice}{manifests}")), "{said}");
+    let said = ok(&mut sandbox.ship("ws", &["tree"]));
+    assert_eq!(said.stderr, notice);
+    let said = ok(&mut sandbox.ship("ws", &["check", "-q"]));
+    assert_eq!(said.stderr, "");
+
+    let registry = common::registry::Loopback::start();
+    sandbox.package("tool", "tool", "foo = 1\n");
+    sandbox.write("tool/src/main.rs", "fn main() {}\n");
+    registry.publish(&sandbox, "tool", "tool", "0.1.0", "");
+    sandbox.write(
+        "cargo-home/config.toml",
+        &format!(
+            "[source.crates-io]\nreplace-with = \"loop\"\n[source.loop]\nregistry = \"{}\"\n",
+            registry.index()
+        ),
+    );
+    let root = path("installed");
+    let install = |extra: &[&str]| {
+        let mut args = vec!["install", "--root", &root, "--force"];
+        args.extend(extra);
+        ok(sandbox.ship("", &args).env("CARGO_NET_OFFLINE", "false")).stderr
+    };
+    let said = install(&["tool"]);
+    assert!(!said.contains("(manifest)"), "{said}");
+    let said = install(&["--path", "tool"]);
+    assert!(
+        said.contains(
+            "warning: Cargo.toml: unused manifest key: package.foo\n\
+             warning: `tool` (manifest) generated 1 warning\n"
+        ),
+        "{said}"
+    );
+}

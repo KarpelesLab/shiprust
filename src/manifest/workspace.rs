@@ -4,7 +4,7 @@
 use super::package::{Edition, Inherit, InheritCtx, Package, absolute};
 use super::profile::Profiles;
 use super::table::{Diag, Tbl, string_array};
-use super::{Error, Unsupported, Warning, dependency, glob, lints, normalize, read_table};
+use super::{Error, Stage, Unsupported, Warning, dependency, glob, lints, normalize, read_table};
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
@@ -41,7 +41,7 @@ fn patch_tables(tbl: &Tbl<'_>, base: &Path, diag: &mut Diag) -> Result<Vec<Patch
         let Value::Table(table) = value else {
             return Err(tbl.err(source, super::table::expected("a table", value)));
         };
-        let section = Tbl::new(tbl.file(), tbl.key(source), table);
+        let section = tbl.sub(source, table);
         let mut deps = Vec::new();
         for (name, value) in section.entries() {
             deps.push(dependency::patch_entry(name, value, &section, base, diag)?);
@@ -66,6 +66,38 @@ pub fn config_patches(
     let tbl = Tbl::new(file, "patch", patch);
     let tables = patch_tables(&tbl, base, &mut diag)?;
     Ok((tables, diag.warnings))
+}
+
+/// The keys of `[workspace.package]`.
+const INHERITABLE: [&str; 17] = [
+    "authors",
+    "badges",
+    "categories",
+    "description",
+    "documentation",
+    "edition",
+    "exclude",
+    "homepage",
+    "include",
+    "keywords",
+    "license",
+    "license-file",
+    "publish",
+    "readme",
+    "repository",
+    "rust-version",
+    "version",
+];
+
+/// The warnings of one manifest; see [`Workspace::manifest_warnings`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestWarnings {
+    /// The manifest, relative to the root directory of the workspace.
+    pub file: PathBuf,
+    /// The package; `None` for a root manifest without one.
+    pub package: Option<String>,
+    /// The warnings.
+    pub messages: Vec<String>,
 }
 
 /// A workspace: a root manifest and the packages it covers. A package that
@@ -261,6 +293,7 @@ impl Loader<'_> {
                 if table.contains_key(key) {
                     let what = if key == "profile" { "profiles" } else { key };
                     self.warnings.push(Warning {
+                        stage: Stage::Notice,
                         file: manifest.clone(),
                         message: format!(
                             "{what} for the non root package will be ignored, specify {what} at \
@@ -276,6 +309,7 @@ impl Loader<'_> {
         let package = Package::from_table(&manifest, &table, &mut ctx)?;
         if !is_root && package.resolver.is_some() {
             self.warnings.push(Warning {
+                stage: Stage::Notice,
                 file: manifest.clone(),
                 message: format!(
                     "resolver for the non root package will be ignored, specify resolver at the \
@@ -533,12 +567,16 @@ impl Workspace {
                 dependency::check_workspace_table(&deps, &root_dir, &mut diag)?;
             }
             if let Some(tbl) = ws.table("lints")? {
-                lints::parse(&tbl, &mut diag)?;
+                lints::parse(&tbl, Stage::WorkspaceLints, &mut diag)?;
             }
-            for key in ["package", "metadata"] {
-                ws.ignore(key);
+            ws.ignore("metadata");
+            if let Some(package) = ws.table("package")? {
+                for key in INHERITABLE {
+                    package.ignore(key);
+                }
+                package.finish(Stage::Keys, &mut diag);
             }
-            ws.finish(&mut diag);
+            ws.finish(Stage::Keys, &mut diag);
         }
         if is_virtual {
             if let Some(features) = root.get("cargo-features") {
@@ -548,7 +586,7 @@ impl Workspace {
                 }
             }
             root.ignore("hints");
-            root.finish(&mut diag);
+            root.finish(Stage::Keys, &mut diag);
         }
 
         Ok(Workspace {
@@ -561,7 +599,7 @@ impl Workspace {
             resolver,
             profiles,
             patches,
-            root_warnings: diag.warnings,
+            root_warnings: Diag::sorted(diag.warnings),
             root_unsupported: diag.unsupported,
         })
     }
@@ -600,11 +638,69 @@ impl Workspace {
     }
 
     /// Every warning: the workspace's own, then each member's.
+    #[cfg(test)]
     pub fn warnings(&self) -> Vec<&Warning> {
         self.root_warnings
             .iter()
             .chain(self.members.iter().flat_map(|p| &p.warnings))
             .collect()
+    }
+
+    fn of_stage(&self, stage: Stage) -> impl Iterator<Item = &str> {
+        self.root_warnings
+            .iter()
+            .filter(move |warning| warning.stage == stage)
+            .map(|warning| warning.message.as_str())
+    }
+
+    /// What to warn about for any command that loads the workspace: a
+    /// `[profile]` that is not in the root manifest, the resolver version.
+    pub fn notices(&self) -> impl Iterator<Item = &str> {
+        self.of_stage(Stage::Notice)
+    }
+
+    /// What to warn about when the graph is resolved: the fields of the
+    /// `[patch]` entries that mean nothing.
+    pub fn patch_warnings(&self) -> impl Iterator<Item = &str> {
+        self.of_stage(Stage::Patch)
+    }
+
+    /// What to warn about before a build: what each manifest says that
+    /// means nothing or is deprecated. The workspace's own warnings are
+    /// with those of the root package, or first when there is none; the
+    /// others follow in the order of the members (cargo's order is that of
+    /// a hash table).
+    pub fn manifest_warnings(&self) -> Vec<ManifestWarnings> {
+        let own = self
+            .root_warnings
+            .iter()
+            .filter(|w| !matches!(w.stage, Stage::Notice | Stage::Patch));
+        let mut out = Vec::new();
+        let mut add = |package: Option<&str>, warnings: Vec<Warning>| {
+            let Some(first) = warnings.first() else {
+                return;
+            };
+            out.push(ManifestWarnings {
+                file: super::relative_to(&first.file, &self.root_dir),
+                messages: Diag::sorted(warnings)
+                    .into_iter()
+                    .map(|warning| warning.message)
+                    .collect(),
+                package: package.map(str::to_string),
+            });
+        };
+        if self.is_virtual() {
+            add(None, own.clone().cloned().collect());
+        }
+        for (i, package) in self.members.iter().enumerate() {
+            let mut warnings = Vec::new();
+            if self.root_package == Some(i) {
+                warnings.extend(own.clone().cloned());
+            }
+            warnings.extend(package.warnings.iter().cloned());
+            add(Some(&package.name), warnings);
+        }
+        out
     }
 
     /// Everything the workspace and its members ask for that is not
@@ -645,7 +741,9 @@ fn resolver(
     let from_package = root_package.and_then(|p| p.resolver.as_deref());
     if let Some(text) = from_package {
         if from_workspace.is_some() {
-            diag.warn("`workspace.resolver` is ignored in favor of `package.resolver`");
+            return Err(root.err_here(
+                "cannot specify `resolver` field in both `[workspace]` and `[package]`",
+            ));
         }
         return parse(text, "package.resolver".into());
     }
@@ -664,16 +762,25 @@ fn resolver(
             if let Some(newest) = members.iter().map(|p| p.edition).max()
                 && by_edition(newest) != Resolver::V1
             {
-                diag.warn(format!(
-                    "virtual workspace defaulting to `resolver = \"1\"` despite one or more \
-                     workspace members being on edition {} which implies `resolver = \"{}\"`",
-                    newest.as_str(),
-                    if by_edition(newest) == Resolver::V2 {
-                        2
-                    } else {
-                        3
-                    }
-                ));
+                let edition = newest.as_str();
+                let implied = if by_edition(newest) == Resolver::V2 {
+                    2
+                } else {
+                    3
+                };
+                diag.warn(
+                    Stage::Notice,
+                    format!(
+                        "virtual workspace defaulting to `resolver = \"1\"` despite one or more \
+                         workspace members being on edition {edition} which implies `resolver = \
+                         \"{implied}\"`\n  |\n  = note: to keep the current resolver, specify \
+                         `workspace.resolver = \"1\"` in the workspace root's manifest\n  = note: \
+                         to use the edition {edition} resolver, specify `workspace.resolver = \
+                         \"{implied}\"` in the workspace root's manifest\n  = note: for more \
+                         details see https://doc.rust-lang.org/cargo/reference/resolver.html\
+                         #resolver-versions"
+                    ),
+                );
             }
             Ok(Resolver::V1)
         }

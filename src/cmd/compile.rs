@@ -438,8 +438,10 @@ fn prepare_from(
 
     let mut ws =
         Workspace::load(&session.ctx.cwd, args.manifest_path.as_deref()).map_err(Failure::new)?;
-    for warning in ws.warnings() {
-        shell.warning(warning);
+    // What a crate of a registry says in its manifest is for its author,
+    // as in cargo; a git repository is treated like the user's own files.
+    if !foreign.is_some_and(|source| !source.starts_with("git+")) {
+        super::deps::warn(shell, &ws, true);
     }
     let unsupported = ws.unsupported();
     if !unsupported.is_empty() {

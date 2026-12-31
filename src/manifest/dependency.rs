@@ -2,9 +2,9 @@
 //! `[build-dependencies]`, their `[target.'<spec>'.*]` forms and
 //! `[workspace.dependencies]`.
 
-use super::package::InheritCtx;
+use super::package::{Edition, InheritCtx};
 use super::table::{Diag, Tbl, expected};
-use super::{Error, normalize};
+use super::{Error, Stage, normalize};
 use std::path::{Path, PathBuf};
 use toml::Value;
 
@@ -111,16 +111,26 @@ const SECTIONS: [(&str, &str, DepKind); 3] = [
     ("build-dependencies", "build_dependencies", DepKind::Build),
 ];
 
+/// The package whose dependencies are read.
+pub(super) struct Of<'a> {
+    /// The directory of its manifest.
+    pub dir: &'a Path,
+    /// Its name.
+    pub name: &'a str,
+    /// Its edition.
+    pub edition: Edition,
+}
+
 /// Every dependency of the manifest whose top-level table is `root`, which
-/// lives in `dir`.
+/// is of the package `of`.
 pub(super) fn collect(
     root: &Tbl<'_>,
-    dir: &Path,
+    of: &Of<'_>,
     ctx: &mut InheritCtx<'_>,
     diag: &mut Diag,
 ) -> Result<Vec<Dependency>, Error> {
     let mut out = Vec::new();
-    sections(root, None, dir, ctx, diag, &mut out)?;
+    sections(root, None, of, ctx, diag, &mut out)?;
     if let Some(targets) = root.table("target")? {
         for (spec, value) in targets.entries() {
             let Value::Table(table) = value else {
@@ -131,9 +141,9 @@ pub(super) fn collect(
                     targets.err(spec, "expected a target triple or a `cfg(...)` expression")
                 );
             }
-            let tbl = Tbl::new(root.file(), targets.key(spec), table);
-            sections(&tbl, Some(spec), dir, ctx, diag, &mut out)?;
-            tbl.finish(diag);
+            let tbl = targets.sub(spec, table);
+            sections(&tbl, Some(spec), of, ctx, diag, &mut out)?;
+            tbl.finish(Stage::Keys, diag);
         }
     }
     Ok(out)
@@ -142,7 +152,7 @@ pub(super) fn collect(
 fn sections(
     tbl: &Tbl<'_>,
     target: Option<&str>,
-    dir: &Path,
+    of: &Of<'_>,
     ctx: &mut InheritCtx<'_>,
     diag: &mut Diag,
     out: &mut Vec<Dependency>,
@@ -154,34 +164,33 @@ fn sections(
         } else {
             tbl.table(old)?
         };
-        let section = match (current, legacy) {
-            (Some(section), Some(_)) => {
-                diag.warn(format!(
-                    "`{}` is redundant with `{}`, preferring `{new}`",
-                    tbl.key(old),
-                    tbl.key(new)
-                ));
-                section
-            }
-            (None, Some(section)) => {
-                diag.warn(format!(
-                    "`{}` is deprecated in favor of `{new}` and will not work in the 2024 edition",
-                    tbl.key(old)
-                ));
-                section
-            }
-            (Some(section), None) => section,
-            (None, None) => continue,
+        if !old.is_empty() {
+            let place = match target {
+                Some(spec) => format!("the `{spec}` platform target"),
+                None => format!("the `{}` package", of.name),
+            };
+            diag.underscore(Stage::Dependencies, of.edition, tbl, (old, new), &place)?;
+        }
+        let legacy = legacy.map(|section| section.as_if_at(tbl, new));
+        let Some(section) = current.or(legacy) else {
+            continue;
         };
         for (name, value) in section.entries() {
             let mut parsed = match value {
                 Value::Table(table) if table.contains_key("workspace") => {
-                    let tbl = Tbl::new(section.file(), section.key(name), table);
-                    let parsed = inherited(name, &tbl, ctx, diag)?;
-                    tbl.finish(diag);
+                    let tbl = section.sub(name, table);
+                    let parsed = inherited(name, &tbl, kind, of.edition, ctx, diag)?;
+                    tbl.finish(Stage::DependencyKeys, diag);
                     parsed
                 }
-                _ => parse(name, value, &section, dir, diag)?,
+                _ => {
+                    if let Value::Table(table) = value {
+                        let tbl = section.sub(name, table);
+                        default_features_spelling(name, &tbl, of.edition, diag)?;
+                        public(name, &tbl, kind, diag);
+                    }
+                    parse(name, value, &section, of.dir, Stage::DependencyKeys, diag)?
+                }
             };
             parsed.dep.kind = kind;
             parsed.dep.target = target.map(str::to_string);
@@ -212,16 +221,28 @@ pub(super) fn patch_entry(
         if table.contains_key("workspace") {
             return Err(section.err(name, "a patch cannot use `workspace = true`"));
         }
-        for key in ["features", "default-features", "default_features"] {
-            if table.contains_key(key) {
-                diag.warn(format!(
-                    "unused field in patch for `{name}`: `{key}`\n  |\n  = help: configure \
-                     `{key}` in the `dependencies` entry"
-                ));
-            }
+        let off = |key: &str| table.get(key) == Some(&Value::Boolean(false));
+        let mut fields = Vec::new();
+        if table.contains_key("features") {
+            fields.push("`features`");
+        }
+        if off("default-features")
+            || off("default_features") && !table.contains_key("default-features")
+        {
+            fields.push("`default-features`");
+        }
+        if !fields.is_empty() {
+            let fields = fields.join(", ");
+            diag.warn(
+                Stage::Patch,
+                format!(
+                    "unused field in patch for `{name}`: {fields}\n  |\n  = help: configure \
+                     {fields} in the `dependencies` entry"
+                ),
+            );
         }
     }
-    let parsed = parse(name, value, section, base, diag)?;
+    let parsed = parse(name, value, section, base, Stage::Keys, diag)?;
     let mut dep = parsed.dep;
     dep.default_features = parsed.default_features.unwrap_or(true);
     Ok(dep)
@@ -260,8 +281,21 @@ fn workspace_entry(
                 format!("{name} is optional, but workspace dependencies cannot be optional"),
             ));
         }
+        if table.contains_key("public") {
+            return Err(section.err(
+                name,
+                format!("{name} is public, but workspace dependencies cannot be public"),
+            ));
+        }
     }
-    parse(name, value, section, root_dir, diag)
+    parse(
+        name,
+        value,
+        section,
+        root_dir,
+        Stage::WorkspaceDependencies,
+        diag,
+    )
 }
 
 fn check_name(name: &str, section: &Tbl<'_>) -> Result<(), Error> {
@@ -284,12 +318,14 @@ fn check_name(name: &str, section: &Tbl<'_>) -> Result<(), Error> {
 }
 
 /// A dependency given as a version string or a table without `workspace`.
-/// Its `path` is relative to `base`.
+/// Its `path` is relative to `base`; what it says that means nothing is a
+/// warning of the stage `stage`.
 fn parse(
     name: &str,
     value: &Value,
     section: &Tbl<'_>,
     base: &Path,
+    stage: Stage,
     diag: &mut Diag,
 ) -> Result<Parsed, Error> {
     check_name(name, section)?;
@@ -321,7 +357,7 @@ fn parse(
             return Err(section.err(name, expected("a version string or a table", other)));
         }
     };
-    let tbl = Tbl::new(section.file(), section.key(name), table);
+    let tbl = section.sub(name, table);
     let subject = format!("dependency ({name})");
 
     dep.version_req = tbl.string("version")?;
@@ -330,7 +366,7 @@ fn parse(
     }
     dep.features = dedup(tbl.strings("features")?.unwrap_or_default());
     dep.optional = tbl.bool("optional")?.unwrap_or(false);
-    let default_features = default_features(&tbl, diag)?;
+    let default_features = default_features(&tbl)?;
 
     let path = tbl.str("path")?;
     let git = tbl.string("git")?;
@@ -376,13 +412,7 @@ fn parse(
         )));
     }
 
-    if tbl.contains("public") {
-        tbl.ignore("public");
-        diag.warn(format!(
-            "ignoring `public` on dependency {name}, pass `-Zpublic-dependency` to enable \
-             support for it"
-        ));
-    }
+    tbl.ignore("public");
     for key in ["artifact", "lib", "target"] {
         if tbl.contains(key) {
             tbl.ignore(key);
@@ -407,7 +437,7 @@ fn parse(
     } else {
         DepSource::Registry { registry, index }
     };
-    tbl.finish(diag);
+    tbl.finish(stage, diag);
     Ok(Parsed {
         dep,
         default_features,
@@ -415,28 +445,53 @@ fn parse(
 }
 
 /// `default-features`, also under its legacy spelling.
-fn default_features(tbl: &Tbl<'_>, diag: &mut Diag) -> Result<Option<bool>, Error> {
+fn default_features(tbl: &Tbl<'_>) -> Result<Option<bool>, Error> {
     let current = tbl.bool("default-features")?;
     let legacy = tbl.bool("default_features")?;
-    Ok(match (current, legacy) {
-        (Some(value), Some(_)) => {
-            diag.warn(format!(
-                "`default_features` is redundant with `default-features`, preferring \
-                 `default-features` in `{}`",
-                tbl.path()
-            ));
-            Some(value)
+    Ok(current.or(legacy))
+}
+
+/// Reports the legacy spelling of `default-features` in the entry `tbl` of
+/// the dependency `name`.
+fn default_features_spelling(
+    name: &str,
+    tbl: &Tbl<'_>,
+    edition: Edition,
+    diag: &mut Diag,
+) -> Result<(), Error> {
+    diag.underscore(
+        Stage::Dependencies,
+        edition,
+        tbl,
+        ("default_features", "default-features"),
+        &format!("the `{name}` dependency"),
+    )
+}
+
+/// `public`, which stable cargo reads and ignores.
+fn public(name: &str, tbl: &Tbl<'_>, kind: DepKind, diag: &mut Diag) {
+    if !tbl.contains("public") {
+        return;
+    }
+    tbl.ignore("public");
+    let kind = match kind {
+        DepKind::Normal => {
+            diag.warn(
+                Stage::Dependencies,
+                format!(
+                    "ignoring `public` on dependency {name}, pass `-Zpublic-dependency` to \
+                     enable support for it"
+                ),
+            );
+            return;
         }
-        (None, Some(value)) => {
-            diag.warn(format!(
-                "`{}` is deprecated in favor of `default-features` and will not work in the \
-                 2024 edition",
-                tbl.key("default_features")
-            ));
-            Some(value)
-        }
-        (value, None) => value,
-    })
+        DepKind::Dev => "dev-dependencies",
+        DepKind::Build => "build-dependencies",
+    };
+    diag.warn(
+        Stage::Dependencies,
+        format!("'public' specifier can only be used on regular dependencies, not {kind}"),
+    );
 }
 
 /// A dependency declared with `workspace = true`: the entry of the same name
@@ -444,6 +499,8 @@ fn default_features(tbl: &Tbl<'_>, diag: &mut Diag) -> Result<Option<bool>, Erro
 fn inherited(
     name: &str,
     tbl: &Tbl<'_>,
+    kind: DepKind,
+    edition: Edition,
     ctx: &mut InheritCtx<'_>,
     diag: &mut Diag,
 ) -> Result<Parsed, Error> {
@@ -452,14 +509,9 @@ fn inherited(
     }
     let optional = tbl.bool("optional")?.unwrap_or(false);
     let features = tbl.strings("features")?.unwrap_or_default();
-    let own_default = default_features(tbl, diag)?;
-    if tbl.contains("public") {
-        tbl.ignore("public");
-        diag.warn(format!(
-            "ignoring `public` on dependency {name}, pass `-Zpublic-dependency` to enable \
-             support for it"
-        ));
-    }
+    // Under either spelling: as in cargo, only the workspace's is reported.
+    let own_default = default_features(tbl)?;
+    public(name, tbl, kind, diag);
 
     let inherit = ctx
         .get()
@@ -487,16 +539,28 @@ fn inherited(
     parsed.dep.features = dedup(std::mem::take(&mut parsed.dep.features));
     match (own_default, parsed.default_features) {
         (Some(true), Some(false)) => parsed.default_features = Some(true),
-        (Some(false), Some(true)) => diag.warn(format!(
-            "`default-features` is ignored for {name}, since `default-features` was true for \
-             `workspace.dependencies.{name}`, this could become a hard error in the future"
-        )),
-        (Some(false), None) => diag.warn(format!(
-            "`default-features` is ignored for {name}, since `default-features` was not \
-             specified for `workspace.dependencies.{name}`, this could become a hard error in \
-             the future"
-        )),
+        // The 2024 edition lets a package turn them off (cargo 1.99).
+        (Some(false), _) if edition >= Edition::E2024 => parsed.default_features = Some(false),
+        (Some(false), workspace @ (Some(true) | None)) => {
+            let said = match workspace {
+                Some(_) => "true",
+                None => "not specified",
+            };
+            diag.warn(
+                Stage::Dependencies,
+                format!(
+                    "`default-features` is ignored for {name}, since `default-features` was \
+                     {said} for `workspace.dependencies.{name}`; overriding workspace \
+                     `default-features` to false requires Rust 1.99+ and the 2024 edition"
+                ),
+            );
+        }
         _ => {}
+    }
+    // Whether the workspace may use the old spelling goes by the edition of
+    // the package that inherits it.
+    if let Value::Table(table) = value {
+        default_features_spelling(name, &section.sub(name, table), edition, diag)?;
     }
     Ok(parsed)
 }

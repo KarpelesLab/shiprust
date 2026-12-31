@@ -273,9 +273,7 @@ pub fn report_sync(shell: &mut Shell, resolved: &Resolve, anew: bool) {
 pub fn update(session: &mut Session, args: &UpdateArgs) -> Outcome {
     let ws =
         Workspace::load(&session.ctx.cwd, args.manifest_path.as_deref()).map_err(Failure::new)?;
-    for warning in ws.warnings() {
-        session.shell.warning(warning);
-    }
+    super::deps::warn(&mut session.shell, &ws, false);
     let lock_path = ws.root_dir.join("Cargo.lock");
     let previous = match std::fs::read_to_string(&lock_path) {
         Ok(text) => Some(text),

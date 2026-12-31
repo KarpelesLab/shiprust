@@ -6,7 +6,7 @@ use super::lints::{self, Lints};
 use super::table::{Diag, Tbl, expected, string_array};
 use super::targets::{self, Target, TargetKind};
 use super::workspace::find_root;
-use super::{Error, Unsupported, Warning, normalize, read_table, relative_to};
+use super::{Error, Stage, Unsupported, Warning, normalize, read_table, relative_to};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
@@ -250,6 +250,27 @@ fn looks_like_rust_version(text: &str) -> bool {
     parts <= 3
 }
 
+/// What cargo says a package without an `edition` could use instead:
+/// the newest edition its `rust-version` has. `None` when that is 2015.
+pub(super) fn unspecified_edition(rust_version: Option<&str>) -> Option<String> {
+    const LATEST: &str = "the latest is `2024`";
+    let Some(rust_version) = rust_version else {
+        return Some(LATEST.to_string());
+    };
+    let mut parts = rust_version.split('.').map(|n| n.parse().unwrap_or(0u64));
+    let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    let compatible = if version >= (1, 85) {
+        return Some(LATEST.to_string());
+    } else if version >= (1, 56) {
+        "2021"
+    } else if version >= (1, 31) {
+        "2018"
+    } else {
+        return None;
+    };
+    Some(format!("{compatible} is compatible with `rust-version`"))
+}
+
 fn check_package_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("package name cannot be empty".into());
@@ -359,15 +380,7 @@ impl Package {
         let root = Tbl::new(manifest_path, "", table);
 
         let pkg = match (root.table("package")?, root.table("project")?) {
-            (Some(pkg), None) => pkg,
-            (None, Some(pkg)) => {
-                diag.warn("`[project]` is deprecated in favor of `[package]`");
-                pkg
-            }
-            (Some(pkg), Some(_)) => {
-                diag.warn("`[project]` is deprecated in favor of `[package]`");
-                pkg
-            }
+            (Some(pkg), _) | (None, Some(pkg)) => pkg,
             (None, None) if root.contains("workspace") => {
                 return Err(root.err_here(
                     "this is a virtual manifest: it has a `[workspace]` but no `[package]`",
@@ -397,17 +410,18 @@ impl Package {
             }
             None => "0.0.0".to_string(),
         };
-        let edition = match field(&pkg, "edition", ctx)? {
+        let declared_edition = match field(&pkg, "edition", ctx)? {
             Some(f) => {
                 let text = f.string()?;
-                Edition::parse(&text).ok_or_else(|| {
+                Some(Edition::parse(&text).ok_or_else(|| {
                     f.err(format!(
                         "unknown edition `{text}`, expected one of 2015, 2018, 2021, 2024"
                     ))
-                })?
+                })?)
             }
-            None => Edition::E2015,
+            None => None,
         };
+        let edition = declared_edition.unwrap_or(Edition::E2015);
         let rust_version = match field(&pkg, "rust-version", ctx)? {
             Some(f) => {
                 let text = f.string()?;
@@ -421,6 +435,25 @@ impl Package {
             }
             None => None,
         };
+        if declared_edition.is_none()
+            && let Some(why) = unspecified_edition(rust_version.as_deref())
+        {
+            diag.warn(
+                Stage::Package,
+                format!("`package.edition` is unspecified, defaulting to `2015` while {why}"),
+            );
+        }
+        if root.contains("project") {
+            if edition >= Edition::E2024 {
+                return Err(root.err_here(
+                    "`[project]` is not supported as of the 2024 Edition, please use `[package]`",
+                ));
+            }
+            diag.warn(
+                Stage::Package,
+                "`[project]` is deprecated in favor of `[package]`",
+            );
+        }
         let text = |key: &str, ctx: &mut InheritCtx<'_>| -> Result<Option<String>, Error> {
             field(&pkg, key, ctx)?.map(|f| f.string()).transpose()
         };
@@ -497,7 +530,12 @@ impl Package {
             }
         }
 
-        let dependencies = dependency::collect(&root, dir, ctx, &mut diag)?;
+        let of = dependency::Of {
+            dir,
+            name: &name,
+            edition,
+        };
+        let dependencies = dependency::collect(&root, &of, ctx, &mut diag)?;
         let features_tbl = root.table("features")?;
         let features = features::build(features_tbl.as_ref(), &dependencies)?;
 
@@ -549,8 +587,17 @@ impl Package {
         ] {
             root.ignore(key);
         }
-        pkg.finish(&mut diag);
-        root.finish(&mut diag);
+        // `{ workspace = true }` has room for nothing else.
+        for (key, value) in pkg.entries_unread() {
+            let Value::Table(table) = value else { continue };
+            if table.get("workspace") == Some(&Value::Boolean(true)) {
+                let tbl = pkg.sub(key, table);
+                tbl.ignore("workspace");
+                tbl.finish(Stage::Keys, &mut diag);
+            }
+        }
+        pkg.finish(Stage::Keys, &mut diag);
+        root.finish(Stage::Keys, &mut diag);
 
         Ok(Package {
             manifest_path: manifest_path.to_path_buf(),
@@ -575,7 +622,7 @@ impl Package {
             dependencies,
             features,
             lints,
-            warnings: diag.warnings,
+            warnings: Diag::sorted(diag.warnings),
             unsupported: diag.unsupported,
         })
     }
@@ -614,7 +661,7 @@ fn package_lints(
         return Ok(Lints::default());
     };
     if !tbl.contains("workspace") {
-        return lints::parse(&tbl, diag);
+        return lints::parse(&tbl, Stage::Lints, diag);
     }
     if tbl.bool("workspace")? != Some(true) {
         return Err(tbl.err("workspace", "`workspace` cannot be false"));
@@ -635,10 +682,8 @@ fn package_lints(
             inherit.root_manifest.display()
         )));
     };
-    // The workspace reports the warnings of its own table.
-    let mut scratch = Diag::new(&inherit.root_manifest);
     let ws = Tbl::new(&inherit.root_manifest, "workspace.lints", table);
-    lints::parse(&ws, &mut scratch)
+    lints::parse(&ws, Stage::Lints, diag)
 }
 
 /// `path` made absolute against the current directory, and normalized.

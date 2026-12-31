@@ -355,7 +355,7 @@ maintenance = { status = "none" }
         "unused manifest key: lib.bar",
         "unused manifest key: bin.0.filename",
         "unused manifest key: dependencies.d.nope",
-        "unused manifest key: target.'cfg(unix)'.oops",
+        "unused manifest key: target.cfg(unix).oops",
         "unused manifest key: profile.dev.frobnicate",
         "unused manifest key: top",
     ] {
@@ -371,12 +371,227 @@ maintenance = { status = "none" }
     assert_eq!(all[0].file, fx.path("Cargo.toml"));
 }
 
+/// Every warning of a build, as cargo 1.101 prints them for this manifest.
+#[test]
+fn warnings_are_in_cargos_words_and_order() {
+    let fx = Fixture::new("cargo-warnings");
+    fx.write(
+        "Cargo.toml",
+        r#"zork = 1
+[project]
+name = "x"
+version = "0.1.0"
+zz = 1
+license = { workspace = true, foo = 1 }
+[lib]
+crate_type = ["lib"]
+aa = 1
+[[test]]
+name = "t"
+path = "src/lib.rs"
+proc_macro = false
+[dependencies]
+l = { path = "l", default_features = false, k = 1 }
+w = { workspace = true, default-features = false }
+[dev_dependencies]
+l = { path = "l", default_features = false, default-features = false, public = true, "a b" = 1 }
+[target."cfg(unix)".build_dependencies]
+l = { path = "l" }
+[lints.rust]
+unused = { level = "warn", foo = 1 }
+[lints.zz]
+[profile.dev]
+foo = 1
+[profile.test]
+panic = "abort"
+[workspace]
+q = 1
+[workspace.package]
+license = "MIT"
+q = 1
+[workspace.dependencies]
+w = { path = "l", package = "l", default_features = true, k = 1 }
+[workspace.lints.yy]
+"#,
+    );
+    fx.package("l", "l", "");
+    fx.touch(&["src/lib.rs"]);
+    let ws = fx.load().unwrap();
+    let found = ws.manifest_warnings();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].file, Path::new("Cargo.toml"));
+    assert_eq!(found[0].package.as_deref(), Some("x"));
+    let old = |old: &str, new: &str, place: &str| {
+        format!(
+            "`{old}` is deprecated in favor of `{new}` and will not work in the 2024 \
+             edition\n(in the {place})"
+        )
+    };
+    let tool = |name: &str| {
+        format!(
+            "unrecognized lint tool `lints.{name}`, specifying unrecognized tools may break in \
+             the future.\nsupported tools: cargo, clippy, rust, rustdoc"
+        )
+    };
+    let unused = |key: &str| format!("unused manifest key: {key}");
+    let lib = fx.path("src/lib.rs");
+    let wanted = [
+        tool("yy"),
+        unused("workspace.dependencies.w.k"),
+        old("crate_type", "crate-type", "`x` library target"),
+        old("proc_macro", "proc-macro", "`t` test target"),
+        old("default_features", "default-features", "`l` dependency"),
+        "`default-features` is ignored for w, since `default-features` was true for \
+         `workspace.dependencies.w`; overriding workspace `default-features` to false requires \
+         Rust 1.99+ and the 2024 edition"
+            .to_string(),
+        old("default_features", "default-features", "`w` dependency"),
+        old("dev_dependencies", "dev-dependencies", "`x` package"),
+        "`default_features` is redundant with `default-features`, preferring \
+         `default-features` in the `l` dependency"
+            .to_string(),
+        "'public' specifier can only be used on regular dependencies, not dev-dependencies"
+            .to_string(),
+        old(
+            "build_dependencies",
+            "build-dependencies",
+            "`cfg(unix)` platform target",
+        ),
+        "`package.edition` is unspecified, defaulting to `2015` while the latest is `2024`"
+            .to_string(),
+        "`[project]` is deprecated in favor of `[package]`".to_string(),
+        format!(
+            "file `{}` found to be present in multiple build targets:\n  * `lib` target \
+             `x`\n  * `integration-test` target `t`",
+            lib.display()
+        ),
+        unused("dependencies.l.k"),
+        unused("dev-dependencies.l.a b"),
+        unused("`lints.rust.unused.foo`"),
+        tool("zz"),
+        "`panic` setting is ignored for `test` profile".to_string(),
+        unused("lib.aa"),
+        unused("profile.dev.foo"),
+        unused("project.license.foo"),
+        unused("project.zz"),
+        unused("workspace.package.q"),
+        unused("workspace.q"),
+        unused("zork"),
+    ];
+    for (found, wanted) in found[0].messages.iter().zip(&wanted) {
+        assert_eq!(found, wanted);
+    }
+    assert_eq!(found[0].messages.len(), wanted.len());
+    assert_eq!(ws.notices().count(), 0);
+}
+
+#[test]
+fn underscore_keys_are_errors_in_the_2024_edition() {
+    for (extra, key, place) in [
+        (
+            "[lib]\ncrate_type = [\"lib\"]",
+            "crate_type",
+            "`p` library target",
+        ),
+        (
+            "[lib]\nproc_macro = false\nproc-macro = false",
+            "proc_macro",
+            "`p` library target",
+        ),
+        ("[dev_dependencies]", "dev_dependencies", "`p` package"),
+        (
+            "[target.'cfg(unix)'.build_dependencies]",
+            "build_dependencies",
+            "`cfg(unix)` platform target",
+        ),
+        (
+            "[dependencies]\nl = { version = \"1\", default_features = false }",
+            "default_features",
+            "`l` dependency",
+        ),
+        (
+            "[dependencies]\nl.workspace = true\n[workspace.dependencies]\nl = { version = \"1\", \
+             default_features = false }",
+            "default_features",
+            "`l` dependency",
+        ),
+    ] {
+        let fx = Fixture::new("underscore-2024");
+        fx.write(
+            "Cargo.toml",
+            &format!("[package]\nname = \"p\"\nedition = \"2024\"\n{extra}\n"),
+        );
+        fx.touch(&["src/lib.rs"]);
+        let said = fx.error();
+        let wanted = format!(
+            "`{key}` is unsupported as of the 2024 edition; instead use `{}`\n(in the {place})",
+            key.replace('_', "-")
+        );
+        assert!(said.ends_with(&wanted), "{extra}: {said}");
+    }
+}
+
+#[test]
+fn a_package_of_the_2024_edition_turns_inherited_default_features_off() {
+    let fx = Fixture::new("override-2024");
+    let manifest = "[dependencies]\nl = { workspace = true, default-features = false }\n\
+                    [workspace.dependencies]\nl = \"1\"\n";
+    fx.package("", "p", manifest);
+    assert!(dep(&fx.single(), "l").default_features);
+    fx.write(
+        "Cargo.toml",
+        &format!("[package]\nname = \"p\"\nedition = \"2024\"\n{manifest}"),
+    );
+    let p = fx.single();
+    assert!(!dep(&p, "l").default_features);
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+}
+
+#[test]
+fn an_unspecified_edition_goes_by_the_rust_version() {
+    for (rust_version, wanted) in [
+        (None, Some("the latest is `2024`")),
+        (Some("1.99"), Some("the latest is `2024`")),
+        (Some("1.84"), Some("2021 is compatible with `rust-version`")),
+        (
+            Some("1.55.0"),
+            Some("2018 is compatible with `rust-version`"),
+        ),
+        (Some("1.30"), None),
+    ] {
+        let found = super::package::unspecified_edition(rust_version);
+        assert_eq!(found.as_deref(), wanted, "{rust_version:?}");
+    }
+}
+
+#[test]
+fn fields_of_a_patch_that_mean_nothing() {
+    let fx = package(
+        "patch-fields",
+        "[patch.crates-io]\na = { path = \"a\", features = [\"f\"], default_features = false }\n\
+         b = { path = \"b\", default-features = true, foo = 1 }\n",
+    );
+    let ws = fx.load().unwrap();
+    let found: Vec<&str> = ws.patch_warnings().collect();
+    assert_eq!(
+        found,
+        [
+            "unused field in patch for `a`: `features`, `default-features`\n  |\n  = help: \
+             configure `features`, `default-features` in the `dependencies` entry"
+        ]
+    );
+    assert_eq!(
+        ws.manifest_warnings()[0].messages,
+        ["unused manifest key: patch.crates-io.b.foo"]
+    );
+}
+
 #[test]
 fn project_table_is_a_deprecated_package_table() {
     let fx = Fixture::new("project");
     fx.write(
         "Cargo.toml",
-        "[project]\nname = \"old\"\nversion = \"0.1.0\"\n",
+        "[project]\nname = \"old\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
     );
     fx.touch(&["src/lib.rs"]);
     let p = fx.single();
@@ -384,6 +599,14 @@ fn project_table_is_a_deprecated_package_table() {
     assert_eq!(
         messages(&p.warnings),
         ["`[project]` is deprecated in favor of `[package]`"]
+    );
+    fx.write(
+        "Cargo.toml",
+        "[project]\nname = \"old\"\nedition = \"2024\"\n",
+    );
+    assert!(
+        fx.error()
+            .contains("`[project]` is not supported as of the 2024 Edition")
     );
 }
 
@@ -576,7 +799,12 @@ fn edition_2015_stops_discovering_a_kind_with_a_declared_target() {
             t(Test, "t", "tests/t.rs"),
         ]
     );
-    assert_eq!(p.warnings.len(), 1);
+    assert_eq!(p.warnings.len(), 2);
+    assert!(
+        p.warnings[1]
+            .message
+            .starts_with("`package.edition` is unspecified")
+    );
     assert!(
         p.warnings[0].message.contains("src/bin/extra.rs")
             || p.warnings[0].message.contains("extra.rs")
@@ -2474,7 +2702,11 @@ maintenance = { status = "actively-developed" }
             ("cargo-features", "unstable features (`other`)"),
         ]
     );
-    assert!(ws.warnings().is_empty(), "{:?}", ws.warnings());
+    let found: Vec<&str> = ws.warnings().iter().map(|w| w.message.as_str()).collect();
+    assert_eq!(
+        found,
+        ["`package.edition` is unspecified, defaulting to `2015` while the latest is `2024`"]
+    );
 
     // Empty tables ask for nothing.
     let ws = package("unsupported-empty", "[patch]\n[replace]\n")

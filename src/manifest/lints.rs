@@ -1,7 +1,7 @@
 //! The `[lints]` table (and `[workspace.lints]`).
 
-use super::Error;
 use super::table::{Diag, Tbl, expected, string_array};
+use super::{Error, Stage};
 use toml::Value;
 
 /// The level a lint is set to.
@@ -85,22 +85,26 @@ impl Lints {
     }
 }
 
-/// Parses the tool tables of a `[lints]` or `[workspace.lints]` table.
-pub(super) fn parse(tbl: &Tbl<'_>, diag: &mut Diag) -> Result<Lints, Error> {
+/// Parses the tool tables of a `[lints]` or `[workspace.lints]` table, with
+/// its warnings at `stage`. As in cargo, they name the keys the same way in
+/// both, and are given again for each package that inherits them.
+pub(super) fn parse(tbl: &Tbl<'_>, stage: Stage, diag: &mut Diag) -> Result<Lints, Error> {
     let mut out = Lints::default();
     for (tool, value) in tbl.entries() {
         if !matches!(tool, "rust" | "clippy" | "rustdoc" | "cargo") {
             // The compiler will refuse the flag, as it does under cargo.
-            diag.warn(format!(
-                "unrecognized lint tool `{}`, specifying unrecognized tools may break in the \
-                 future.\nsupported tools: cargo, clippy, rust, rustdoc",
-                tbl.key(tool)
-            ));
+            diag.warn(
+                stage,
+                format!(
+                    "unrecognized lint tool `lints.{tool}`, specifying unrecognized tools may \
+                     break in the future.\nsupported tools: cargo, clippy, rust, rustdoc"
+                ),
+            );
         }
         let Value::Table(table) = value else {
             return Err(tbl.err(tool, expected("a table of lints", value)));
         };
-        let tool_tbl = Tbl::new(tbl.file(), tbl.key(tool), table);
+        let tool_tbl = tbl.sub(tool, table);
         for (name, value) in tool_tbl.entries() {
             if let Some((left, right)) = name.split_once("::") {
                 return Err(tool_tbl.err(
@@ -114,24 +118,28 @@ pub(super) fn parse(tbl: &Tbl<'_>, diag: &mut Diag) -> Result<Lints, Error> {
             let (level, priority) = match value {
                 Value::String(level) => (level.as_str(), 0),
                 Value::Table(config) => {
-                    let lint_tbl = Tbl::new(tbl.file(), tool_tbl.key(name), config);
+                    let lint_tbl = tool_tbl.sub(name, config);
+                    for key in config.keys() {
+                        let known = match key.as_str() {
+                            "level" | "priority" => true,
+                            "check-cfg" => tool == "rust" && name == "unexpected_cfgs",
+                            _ => false,
+                        };
+                        if !known {
+                            diag.unused(stage, &format!("`lints.{tool}.{name}.{key}`"));
+                        }
+                    }
                     let Some(level) = lint_tbl.str("level")? else {
                         return Err(lint_tbl.err("level", "missing the lint level"));
                     };
                     let priority = lint_tbl.int("priority")?.unwrap_or(0);
-                    if let Some(value) = lint_tbl.get("check-cfg") {
-                        if tool == "rust" && name == "unexpected_cfgs" {
-                            out.check_cfg = string_array(value).map_err(|_| {
-                                lint_tbl.err("check-cfg", "must be a list of string")
-                            })?;
-                        } else {
-                            diag.warn(format!(
-                                "unused manifest key: {}",
-                                lint_tbl.key("check-cfg")
-                            ));
-                        }
+                    if let Some(value) = lint_tbl.get("check-cfg")
+                        && tool == "rust"
+                        && name == "unexpected_cfgs"
+                    {
+                        out.check_cfg = string_array(value)
+                            .map_err(|_| lint_tbl.err("check-cfg", "must be a list of string"))?;
                     }
-                    lint_tbl.finish(diag);
                     (level, priority)
                 }
                 other => {

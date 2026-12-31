@@ -4,7 +4,7 @@
 
 use super::package::Edition;
 use super::table::{Diag, Tbl};
-use super::{Error, normalize};
+use super::{Error, Stage, normalize};
 use std::path::{Path, PathBuf};
 use toml::Value;
 
@@ -26,6 +26,15 @@ pub enum TargetKind {
 }
 
 impl TargetKind {
+    /// How cargo names the kind when it lists targets.
+    fn listed(self) -> &'static str {
+        match self {
+            TargetKind::Test => "integration-test",
+            TargetKind::CustomBuild => "build-script",
+            other => other.section(),
+        }
+    }
+
     /// The name of the manifest section, also used in messages.
     fn section(self) -> &'static str {
         match self {
@@ -212,11 +221,46 @@ pub(super) fn collect(
         out.extend(section(root, kind, auto, &inferred, has_lib, cx, diag)?);
     }
     out.extend(build_script(pkg, cx, diag)?);
+    shared_files(&out, diag);
     Ok(out)
 }
 
-/// The crate types and the `proc-macro` flag of a target table.
-fn crate_types(tbl: &Tbl<'_>) -> Result<(Option<Vec<String>>, Option<bool>), Error> {
+/// Warns about the source files that are of several targets.
+fn shared_files(targets: &[Target], diag: &mut Diag) {
+    for (i, target) in targets.iter().enumerate() {
+        let same = |t: &&Target| t.path == target.path;
+        if targets[..i].iter().any(|t| same(&t)) || targets[i + 1..].iter().all(|t| !same(&t)) {
+            continue;
+        }
+        let list: Vec<String> = targets
+            .iter()
+            .filter(same)
+            .map(|t| format!("  * `{}` target `{}`", t.kind.listed(), t.name))
+            .collect();
+        diag.warn(
+            Stage::Sources,
+            format!(
+                "file `{}` found to be present in multiple build targets:\n{}",
+                target.path.display(),
+                list.join("\n")
+            ),
+        );
+    }
+}
+
+/// The crate types and the `proc-macro` flag of the table `tbl` of the
+/// target `name`.
+fn crate_types(
+    tbl: &Tbl<'_>,
+    kind: TargetKind,
+    name: &str,
+    cx: &Context<'_>,
+    diag: &mut Diag,
+) -> Result<(Option<Vec<String>>, Option<bool>), Error> {
+    let place = format!("the `{name}` {} target", kind.human());
+    for spellings in [("proc_macro", "proc-macro"), ("crate_type", "crate-type")] {
+        diag.underscore(Stage::Targets, cx.edition, tbl, spellings, &place)?;
+    }
     let types = match tbl.strings("crate-type")? {
         Some(types) => {
             tbl.ignore("crate_type");
@@ -317,11 +361,14 @@ fn library(
         None => {
             let legacy = Path::new("src").join(format!("{name}.rs"));
             if cx.edition == Edition::E2015 && cx.dir.join(&legacy).exists() {
-                diag.warn(format!(
-                    "path `{}` was erroneously implicitly accepted for library `{name}`,\n\
+                diag.warn(
+                    Stage::Targets,
+                    format!(
+                        "path `{}` was erroneously implicitly accepted for library `{name}`,\n\
                      please rename the file to `src/lib.rs` or set lib.path in Cargo.toml",
-                    legacy.display()
-                ));
+                        legacy.display()
+                    ),
+                );
                 legacy
             } else {
                 return Err(tbl.err_here(format!(
@@ -330,7 +377,7 @@ fn library(
             }
         }
     };
-    let (types, proc_macro) = crate_types(&tbl)?;
+    let (types, proc_macro) = crate_types(&tbl, TargetKind::Lib, &name, cx, diag)?;
     let (crate_types, proc_macro) = match (types, proc_macro) {
         (Some(types), _)
             if types.iter().any(|t| t == "dylib") && types.iter().any(|t| t == "cdylib") =>
@@ -341,10 +388,13 @@ fn library(
             ));
         }
         (Some(types), _) if types.iter().any(|t| t == "proc-macro") => {
-            diag.warn(format!(
-                "library `{name}` should only specify `proc-macro = true` instead of setting \
+            diag.warn(
+                Stage::Sources,
+                format!(
+                    "library `{name}` should only specify `proc-macro = true` instead of setting \
                  `crate-type`"
-            ));
+                ),
+            );
             if types.len() > 1 {
                 return Err(tbl.err(
                     "crate-type",
@@ -355,9 +405,15 @@ fn library(
         }
         (Some(types), Some(true)) => {
             // The crate types win, as in cargo.
-            diag.warn(format!(
-                "library `{name}` has conflicting `proc-macro = true` and `crate-type` settings"
-            ));
+            diag.warn(
+                Stage::Sources,
+                format!(
+                    "library `{name}` has conflicting `proc-macro = true` and `crate-type` \
+                 settings\nnote: this was previously accepted but will become a hard error in the \
+                 future; see <https://github.com/rust-lang/cargo/issues/17579>\nhelp: remove \
+                 `proc-macro` if this library is not intended to be a proc macro"
+                ),
+            );
             (types, false)
         }
         (Some(types), _) => (types, false),
@@ -379,7 +435,7 @@ fn library(
         required_features: Vec::new(),
     };
     common_keys(&tbl, &mut target)?;
-    tbl.finish(diag);
+    tbl.finish(Stage::Keys, diag);
     Ok(Some(target))
 }
 
@@ -403,6 +459,12 @@ fn section(
 ) -> Result<Vec<Target>, Error> {
     let key = kind.section();
     let human = kind.human();
+    let auto_key = match kind {
+        TargetKind::Bin => "autobins",
+        TargetKind::Example => "autoexamples",
+        TargetKind::Test => "autotests",
+        _ => "autobenches",
+    };
     let tables = root.tables(key)?;
     let mut targets: Vec<Declared<'_, '_>> = Vec::new();
     match &tables {
@@ -440,29 +502,37 @@ fn section(
                     })
                 })
                 .collect();
-            let autodiscover = match autodiscover {
-                Some(value) => value,
-                // The 2015 edition turns discovery off for a kind as soon as
-                // one target of that kind is declared.
-                None if cx.edition == Edition::E2015 => {
-                    if !remaining.is_empty() {
-                        let files: Vec<String> = remaining
-                            .iter()
-                            .map(|(_, path)| format!("* {}", path.display()))
-                            .collect();
-                        diag.warn(format!(
+            let autodiscover =
+                match autodiscover {
+                    Some(value) => value,
+                    // The 2015 edition turns discovery off for a kind as soon as
+                    // one target of that kind is declared.
+                    None if cx.edition == Edition::E2015 => {
+                        if !remaining.is_empty() {
+                            let files: Vec<String> = remaining
+                                .iter()
+                                .map(|(_, path)| format!("* {}", path.display()))
+                                .collect();
+                            diag.warn(Stage::Targets, format!(
                             "An explicit [[{key}]] section is specified in Cargo.toml which \
                              currently\ndisables Cargo from automatically inferring other \
                              {human} targets.\nThis inference behavior will change in the Rust \
                              2018 edition and the following\nfiles will be included as a {human} \
-                             target:\n\n{}",
+                             target:\n\n{}\n\nThis is likely to break cargo build or cargo \
+                             test as these files may not be\nready to be compiled as a {human} \
+                             target today. You can future-proof yourself\nand disable this \
+                             warning by adding `{auto_key} = false` to your [package]\nsection. \
+                             You may also move the files to a location where Cargo would \
+                             not\nautomatically infer them to be a target, such as in \
+                             subfolders.\n\nFor more information on this warning you can \
+                             consult\nhttps://github.com/rust-lang/cargo/issues/5330",
                             files.join("\n")
                         ));
+                        }
+                        false
                     }
-                    false
-                }
-                None => true,
-            };
+                    None => true,
+                };
             if autodiscover {
                 targets.extend(remaining.into_iter().map(|(name, path)| Declared {
                     tbl: None,
@@ -543,7 +613,7 @@ fn section(
         };
         if let Some(tbl) = declared.tbl {
             common_keys(tbl, &mut target)?;
-            let (types, proc_macro) = crate_types(tbl)?;
+            let (types, proc_macro) = crate_types(tbl, kind, &target.name, cx, diag)?;
             if kind == TargetKind::Example {
                 if let Some(types) = types {
                     target.crate_types = types;
@@ -570,7 +640,7 @@ fn section(
                     ),
                 ));
             }
-            tbl.finish(diag);
+            tbl.finish(Stage::Keys, diag);
         }
         out.push(target);
     }

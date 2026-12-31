@@ -1,7 +1,8 @@
 //! Typed access to TOML tables that remembers which keys were read, so the
 //! rest can be reported as `unused manifest key`.
 
-use super::{Error, Unsupported, Warning};
+use super::package::Edition;
+use super::{Error, Stage, Unsupported, Warning};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
@@ -22,11 +23,66 @@ impl Diag {
         }
     }
 
-    pub fn warn(&mut self, message: impl Into<String>) {
+    pub fn warn(&mut self, stage: Stage, message: impl Into<String>) {
         self.warnings.push(Warning {
             file: self.file.clone(),
             message: message.into(),
+            stage,
         });
+    }
+
+    /// The warnings in the order cargo prints them.
+    pub fn sorted(warnings: Vec<Warning>) -> Vec<Warning> {
+        let mut warnings = warnings;
+        warnings.sort_by(|a, b| {
+            a.stage.cmp(&b.stage).then_with(|| match a.stage {
+                Stage::Keys => a.message.cmp(&b.message),
+                _ => std::cmp::Ordering::Equal,
+            })
+        });
+        warnings
+    }
+
+    /// Reports the key at `path` as unknown.
+    pub fn unused(&mut self, stage: Stage, path: &str) {
+        self.warn(stage, format!("unused manifest key: {path}"));
+    }
+
+    /// Reports the underscore spelling `old` of the key `new` in `tbl`, if
+    /// it is there: a warning, or an error from the 2024 edition on.
+    /// `place` is what the table is of, such as ``the `serde` dependency``.
+    pub fn underscore(
+        &mut self,
+        stage: Stage,
+        edition: Edition,
+        tbl: &Tbl<'_>,
+        (old, new): (&str, &str),
+        place: &str,
+    ) -> Result<(), Error> {
+        if !tbl.contains(old) {
+            return Ok(());
+        }
+        if edition >= Edition::E2024 {
+            return Err(tbl.err(
+                old,
+                format!(
+                    "`{old}` is unsupported as of the 2024 edition; instead use `{new}`\n(in \
+                     {place})"
+                ),
+            ));
+        }
+        self.warn(
+            stage,
+            if tbl.contains(new) {
+                format!("`{old}` is redundant with `{new}`, preferring `{new}` in {place}")
+            } else {
+                format!(
+                    "`{old}` is deprecated in favor of `{new}` and will not work in the 2024 \
+                     edition\n(in {place})"
+                )
+            },
+        );
+        Ok(())
     }
 
     pub fn unsupported(&mut self, key: impl Into<String>, what: impl Into<String>) {
@@ -94,18 +150,45 @@ pub(super) fn string_array(value: &Value) -> Result<Vec<String>, String> {
 pub(super) struct Tbl<'a> {
     file: &'a Path,
     path: String,
+    /// The path without any quotes, as cargo names unknown keys.
+    plain: String,
     table: &'a Table,
     used: RefCell<Vec<&'a str>>,
 }
 
 impl<'a> Tbl<'a> {
     pub fn new(file: &'a Path, path: impl Into<String>, table: &'a Table) -> Tbl<'a> {
+        let path = path.into();
         Tbl {
             file,
-            path: path.into(),
+            plain: path.clone(),
+            path,
             table,
             used: RefCell::new(Vec::new()),
         }
+    }
+
+    /// The table `table` that is at `key` in this one.
+    pub fn sub<'b>(&self, key: &str, table: &'b Table) -> Tbl<'b>
+    where
+        'a: 'b,
+    {
+        let plain = if self.plain.is_empty() {
+            key.to_string()
+        } else {
+            format!("{}.{key}", self.plain)
+        };
+        Tbl {
+            plain,
+            ..Tbl::new(self.file, self.key(key), table)
+        }
+    }
+
+    /// This table, with its unknown keys named as if it was at `key` in
+    /// `parent`: cargo knows a deprecated section by its new name.
+    pub fn as_if_at(mut self, parent: &Tbl<'_>, key: &str) -> Tbl<'a> {
+        self.plain = parent.sub(key, self.table).plain;
+        self
     }
 
     /// The dotted path of `key` in this table.
@@ -116,11 +199,6 @@ impl<'a> Tbl<'a> {
     /// The manifest this table is in.
     pub fn file(&self) -> &'a Path {
         self.file
-    }
-
-    /// The dotted path of this table.
-    pub fn path(&self) -> &str {
-        &self.path
     }
 
     pub fn err(&self, key: &str, message: impl Into<String>) -> Error {
@@ -194,7 +272,7 @@ impl<'a> Tbl<'a> {
     pub fn table(&self, key: &str) -> Result<Option<Tbl<'a>>, Error> {
         match self.get(key) {
             None => Ok(None),
-            Some(Value::Table(table)) => Ok(Some(Tbl::new(self.file, self.key(key), table))),
+            Some(Value::Table(table)) => Ok(Some(self.sub(key, table))),
             Some(other) => Err(self.err(key, expected("a table", other))),
         }
     }
@@ -227,12 +305,17 @@ impl<'a> Tbl<'a> {
         self.table.iter().map(|(k, v)| (k.as_str(), v))
     }
 
+    /// Every entry, none of which counts as read for that.
+    pub fn entries_unread(&self) -> impl Iterator<Item = (&'a str, &'a Value)> + use<'a> {
+        self.table.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
     /// Reports the keys that were never read, as cargo does.
-    pub fn finish(&self, diag: &mut Diag) {
+    pub fn finish(&self, stage: Stage, diag: &mut Diag) {
         let used = self.used.borrow();
         for key in self.table.keys() {
             if !used.contains(&key.as_str()) {
-                diag.warn(format!("unused manifest key: {}", self.key(key)));
+                diag.unused(stage, &self.sub(key, self.table).plain);
             }
         }
     }

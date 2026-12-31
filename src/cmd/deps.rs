@@ -20,6 +20,7 @@ use crate::resolve::{
     self, ALL_PLATFORMS, Location, PackageSet, Resolve, ResolveOptions, RustVersionPolicy,
     TargetCfg, Unlock,
 };
+use crate::ui::{Shell, plural};
 use crate::{json, rustc, toolchain};
 use std::cell::RefCell;
 use std::path::Path;
@@ -48,6 +49,37 @@ pub struct Graph {
     pub registry: Registry,
 }
 
+/// Says what cargo warns about in the manifests of `ws`: what concerns the
+/// workspace as a whole and, for a command that builds, each manifest's
+/// unknown and deprecated keys, with their count.
+pub fn warn(shell: &mut Shell, ws: &Workspace, build: bool) {
+    for notice in ws.notices() {
+        shell.warning(notice);
+    }
+    if build {
+        warn_manifests(shell, ws);
+    }
+    for warning in ws.patch_warnings() {
+        shell.warning(warning);
+    }
+}
+
+/// Says what each manifest of `ws` holds that means nothing or is
+/// deprecated.
+fn warn_manifests(shell: &mut Shell, ws: &Workspace) {
+    for manifest in ws.manifest_warnings() {
+        for message in &manifest.messages {
+            shell.warning(format_args!("{}: {message}", manifest.file.display()));
+        }
+        let of = match &manifest.package {
+            Some(package) => format!("`{package}`"),
+            None => "workspace".to_string(),
+        };
+        let count = plural(manifest.messages.len(), "warning");
+        shell.warning(format_args!("{of} (manifest) generated {count}"));
+    }
+}
+
 /// Loads the workspace without resolving it, with its warnings said and
 /// what it asks for that is not supported refused.
 pub fn workspace(
@@ -55,9 +87,7 @@ pub fn workspace(
     manifest_path: Option<&Path>,
 ) -> Result<Workspace, Failure> {
     let ws = Workspace::load(&session.ctx.cwd, manifest_path).map_err(Failure::new)?;
-    for warning in ws.warnings() {
-        session.shell.warning(warning);
-    }
+    warn(&mut session.shell, &ws, false);
     let unsupported = ws.unsupported();
     if !unsupported.is_empty() {
         let lines: Vec<String> = unsupported.iter().map(|u| u.to_string()).collect();
@@ -284,6 +314,8 @@ fn generate_lockfile(session: &mut Session, args: &LockfileArgs) -> Outcome {
 /// platforms of `--target` need of it.
 fn fetch(session: &mut Session, args: &FetchArgs) -> Outcome {
     let graph = load(session, args.manifest_path.as_deref(), false, false)?;
+    // cargo treats this command as a build here.
+    warn_manifests(&mut session.shell, &graph.ws);
     let members: Vec<PackageId> = graph.resolved.members().map(|p| p.id.clone()).collect();
     let ids = if args.targets.is_empty() {
         let all = Platform::all();

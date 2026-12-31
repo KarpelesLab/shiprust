@@ -236,6 +236,8 @@ Besides what the top of this page lists, in small things:
   A compiler older than 1.81 is not asked. `ship fetch` does not look for
   build-dependencies without a build script. The other lints of
   `[lints.cargo]` are not implemented.
+- `ship` warns about the unknown and deprecated keys of a manifest in
+  cargo's words; the errors of a manifest are in `ship`'s own form.
 - `ship config get` shows what `ship` uses: an array that several
   configuration files set is the nearest file's (cargo joins them), and
   the paths of the `[source]` and `[patch]` tables are absolute.

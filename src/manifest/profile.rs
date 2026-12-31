@@ -1,7 +1,7 @@
 //! The `[profile.*]` tables and what they resolve to for one compilation.
 
 use super::table::{Diag, Tbl, expected};
-use super::{Error, Unsupported, Warning};
+use super::{Error, Stage, Unsupported, Warning};
 use std::collections::BTreeMap;
 use std::path::Path;
 use toml::{Table, Value};
@@ -249,12 +249,15 @@ impl Profiles {
                 continue;
             }
             if name == "doc" {
-                diag.warn("profile `doc` is deprecated and has no effect");
+                diag.warn(
+                    Stage::Profiles,
+                    "profile `doc` is deprecated and has no effect",
+                );
                 continue;
             }
-            let profile_tbl = Tbl::new(tbl.file(), tbl.key(name), table);
+            let profile_tbl = tbl.sub(name, table);
             let profile = raw_profile(name, &profile_tbl, diag)?;
-            profile_tbl.finish(diag);
+            profile_tbl.finish(Stage::Keys, diag);
             raw.insert(name.to_string(), profile);
         }
         let profiles = Profiles { raw };
@@ -600,7 +603,10 @@ fn raw_profile(name: &str, tbl: &Tbl<'_>, diag: &mut Diag) -> Result<RawProfile,
         ));
     }
     if matches!(name, "test" | "bench") && profile.settings.panic.is_some() {
-        diag.warn(format!("`panic` setting is ignored for `{name}` profile"));
+        diag.warn(
+            Stage::Profiles,
+            format!("`panic` setting is ignored for `{name}` profile"),
+        );
     }
     if let Some(packages) = tbl.table("package")? {
         for (spec, value) in packages.entries() {
@@ -610,17 +616,17 @@ fn raw_profile(name: &str, tbl: &Tbl<'_>, diag: &mut Diag) -> Result<RawProfile,
             if spec.contains('/') {
                 diag.unsupported(packages.key(spec), "package ID specifications with a URL");
             }
-            let spec_tbl = Tbl::new(tbl.file(), packages.key(spec), table);
+            let spec_tbl = packages.sub(spec, table);
             profile.package.insert(
                 spec.to_string(),
                 override_partial(&spec_tbl, "package", diag)?,
             );
-            spec_tbl.finish(diag);
+            spec_tbl.finish(Stage::Keys, diag);
         }
     }
     if let Some(build) = tbl.table("build-override")? {
         profile.build_override = Some(override_partial(&build, "build-override", diag)?);
-        build.finish(diag);
+        build.finish(Stage::Keys, diag);
     }
     Ok(profile)
 }
@@ -776,7 +782,10 @@ fn partial(tbl: &Tbl<'_>, diag: &mut Diag) -> Result<Partial, Error> {
     }
     if tbl.contains("hint-mostly-unused") {
         tbl.ignore("hint-mostly-unused");
-        diag.warn("ignoring `hint-mostly-unused` profile option");
+        diag.warn(
+            Stage::Profiles,
+            "ignoring `hint-mostly-unused` profile option",
+        );
     }
     Ok(out)
 }
