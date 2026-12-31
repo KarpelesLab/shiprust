@@ -1681,36 +1681,7 @@ fn detach() -> bool {
             Err(_) => return false,
         }
     }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = oscall::thread::linux::set_nice(19);
-        // MISSING IN OSCALL: an I/O priority call. This is
-        // ioprio_set(IOPRIO_WHO_PROCESS, self, IOPRIO_CLASS_IDLE) through
-        // oscall's raw layer.
-        const IOPRIO_WHO_PROCESS: usize = 1;
-        const IOPRIO_CLASS_IDLE: usize = 3;
-        const IOPRIO_CLASS_SHIFT: usize = 13;
-        // SAFETY: the call takes integers only and changes nothing but the
-        // I/O priority of this process.
-        let _ = unsafe {
-            oscall::raw::linux::syscall!(
-                IOPRIO_SET,
-                IOPRIO_WHO_PROCESS,
-                0usize,
-                IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT
-            )
-        };
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        // MISSING IN OSCALL: a process priority call outside Linux
-        // (`oscall::thread::linux::set_nice` is Linux only), so this one is
-        // libc's setpriority(PRIO_PROCESS, self, 19).
-        // SAFETY: the call takes integers only.
-        unsafe {
-            libc::setpriority(libc::PRIO_PROCESS as _, 0, 19);
-        }
-    }
+    crate::prio::Priority::lowest().lower_self();
     true
 }
 

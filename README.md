@@ -432,8 +432,21 @@ component add cargo` first, or `cargo` in `toolchain-components`. There is no
 
 `nice` and `ionice` apply to the build: the compiler, the linker and the
 build scripts. Tests run at low priority too. The program `ship run` starts
-is left alone unless `nice-run` is set; its build is still lowered (on
-macOS and the BSDs the niceness only, not the I/O priority).
+is left alone unless `nice-run` is set; its build is still lowered.
+
+What the settings become on each system:
+
+| Setting | Linux | macOS | Windows |
+|---|---|---|---|
+| `nice` | niceness | niceness | priority class: `1` to `18` is below normal, `19` is idle, `0` is no change |
+| `ionice = "idle"` | idle class | disk policy `IOPOL_THROTTLE` | very low I/O priority |
+| `ionice = "best-effort:N"` | best-effort class, level `N` | `IOPOL_UTILITY`, for any `N` | low I/O priority, for any `N` |
+
+`ship` only lowers priorities: one that is as low already is kept. On Linux
+the I/O priority has an effect only with a disk scheduler that honours it
+(BFQ, mq-deadline). On Windows `ship run` lowers its own I/O priority during
+the build, for the compilers to inherit, and restores it before it starts the
+program.
 
 A compilation, a link or a build script is a job. At most `-j` of them run at
 once (by default the number of logical CPUs). Before each job after the
@@ -441,7 +454,14 @@ first, `ship` reads the available memory. If it does not hold one
 `mem-per-job` on top of what is reserved for the jobs started in the last
 seconds, the job is not started: `ship` waits for a running job to finish or
 for a quarter of a second, and looks again. One job always runs, so a build
-makes progress however short of memory the machine is.
+makes progress however short of memory the machine is. The available memory
+is `MemAvailable` and the limits of the cgroup on Linux, the free, inactive
+and purgeable pages on macOS, and the available physical memory on Windows.
+
+The compilers and the build scripts share the `-j` with `ship` through a
+jobserver, the protocol of GNU make, so that their threads and the compilers
+they start count too. It is a pipe on Linux and macOS and a named semaphore on
+Windows. Started by a make that has one, `ship` uses make's.
 
 `oom-score-adj` is set on the compilers and the build scripts only. `ship`
 itself and the programs `ship run`, `ship test` and `ship bench` start keep
@@ -453,9 +473,8 @@ longest chain of jobs depending on it.
 ## Platforms
 
 Linux is where `ship` is developed and where everything above was verified.
-macOS and Windows are built and tested in CI. On macOS the I/O priority uses
-the system's throttling policy; on Windows the compilers are started at
-below-normal priority and there is no I/O priority.
+macOS and Windows are built and tested in CI. What differs between them is
+said where it matters: [priority and memory](#priority-and-memory) above.
 
 ## License
 

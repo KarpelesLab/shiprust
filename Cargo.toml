@@ -29,7 +29,3 @@ toml = "1.2.3"
 [dev-dependencies]
 # `server` serves the repositories of the tests, in-process and over HTTP.
 puregit = { version = "0.0.4", default-features = false, features = ["std", "client", "server"] }
-
-# Only for the calls oscall does not cover outside Linux (marked `LIBC:`).
-[target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
-libc = "0.2.192"

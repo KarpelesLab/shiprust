@@ -99,16 +99,7 @@ pub fn root(cfg: &Config) -> PathBuf {
 /// The real user id of this process.
 #[cfg(unix)]
 fn current_uid() -> u32 {
-    #[cfg(target_os = "linux")]
-    {
-        oscall::process::linux::user_id()
-    }
-    // LIBC: oscall has no getuid outside Linux.
-    #[cfg(not(target_os = "linux"))]
-    {
-        // SAFETY: getuid has no preconditions and cannot fail.
-        unsafe { libc::getuid() }
-    }
+    oscall::process::unix::accounts::user_id()
 }
 
 /// The root used when `root` cannot be trusted: `<root>-<uid>`. There is none

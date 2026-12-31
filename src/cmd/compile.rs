@@ -1006,9 +1006,12 @@ pub fn build_captured(
                 .join()
                 .unwrap_or_else(|_| Err(build::Error::new("the build stopped unexpectedly")))
         }),
-        // Elsewhere each compiler is given its priority when it is
-        // started (Windows), or the build is not lowered at all.
-        Lower::BuildOnly => build::build(&request, &mut reporter),
+        // Elsewhere each compiler is given its priority as it is started,
+        // and what cannot be given that way is lowered for the build.
+        Lower::BuildOnly => {
+            let _lowered = priority.lower_for_build();
+            build::build(&request, &mut reporter)
+        }
     };
     session.shell.finish_progress();
     result.map_err(Failure::new)

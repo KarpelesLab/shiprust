@@ -100,12 +100,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libc"
-version = "0.2.192"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
-
-[[package]]
 name = "oscall"
 version = "0.1.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -221,7 +215,6 @@ name = "shiprust"
 version = "0.0.0"
 dependencies = [
  "compcol 0.8.4",
- "libc",
  "oscall",
  "purecrypto",
  "puregit",

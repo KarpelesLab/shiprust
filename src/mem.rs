@@ -39,8 +39,11 @@
 //! reclaimable RAM and never swap, further bounded by the memory limits
 //! (`memory.max`, `memory.high`) of the cgroup v2 hierarchy the build runs
 //! in, so that a container is sized by its own limit. On macOS it is the
-//! free, inactive and purgeable pages. Other systems do not tell
-//! ([`available`] is `None`) and have no memory-based limit.
+//! free, inactive and purgeable pages. On Windows it is what the system calls
+//! available: the free pages and the standby list, which holds cached files.
+//! The memory limit of a job object the build may run in is not looked at.
+//! Where it cannot be told ([`available`] is `None`) there is no memory-based
+//! limit.
 //!
 //! Nothing here can fail a build.
 
@@ -224,37 +227,16 @@ pub fn available() -> Option<u64> {
 /// swap: the free, inactive and purgeable pages.
 #[cfg(target_os = "macos")]
 pub fn available() -> Option<u64> {
-    // LIBC: oscall 0.1.13 has nothing for the host's memory statistics
-    // (host_statistics64 with HOST_VM_INFO64, mach_host_self), only
-    // `oscall::mem::page_size`.
-    // SAFETY: host_statistics64 fills `stats`, a plain struct of counters,
-    // and is told its size in `count`.
-    unsafe {
-        let mut stats: libc::vm_statistics64 = std::mem::zeroed();
-        let mut count = libc::HOST_VM_INFO64_COUNT;
-        #[allow(deprecated)]
-        let host = libc::mach_host_self();
-        let ret = libc::host_statistics64(
-            host,
-            libc::HOST_VM_INFO64,
-            (&raw mut stats).cast(),
-            &mut count,
-        );
-        if ret != 0 {
-            return None;
-        }
-        let pages = u64::from(stats.free_count)
-            + u64::from(stats.inactive_count)
-            + u64::from(stats.purgeable_count);
-        Some(pages * oscall::mem::page_size() as u64)
-    }
+    let stats = oscall::mem::macos::vm_statistics().ok()?;
+    Some(stats.free + stats.inactive + stats.purgeable)
 }
 
-/// Not known here. (On Windows it would be `ullAvailPhys` from
-/// `GlobalMemoryStatusEx`.)
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// The physical memory, in bytes, that can be used now without writing
+/// anything to disk first (`GlobalMemoryStatusEx`).
+#[cfg(windows)]
 pub fn available() -> Option<u64> {
-    None
+    let memory = oscall::mem::windows::system_memory().ok()?;
+    Some(memory.available)
 }
 
 /// Parsers for the Linux files this module reads, as pure functions.
@@ -645,13 +627,11 @@ HugePages_Total:       0
         assert_eq!(memory.available(), Some(3));
         assert_eq!(memory.available(), Some(7));
         assert_eq!(memory.available(), None);
-        // The real one answers on the systems it knows, and plausibly.
+        // The real one answers, and plausibly.
         let real = Memory::system().available();
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert!(real.is_some_and(|bytes| bytes > 0));
-        } else {
-            assert_eq!(real, None);
-        }
+        assert!(real.is_some_and(|bytes| bytes > 0));
+        #[cfg(windows)]
+        assert!(real.unwrap() <= oscall::mem::physical_memory().unwrap());
     }
 
     #[test]

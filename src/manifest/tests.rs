@@ -158,8 +158,6 @@ fn this_repository_loads_as_cargo_sees_it() {
     let toml = dep(package, "toml");
     assert_eq!(toml.kind, DepKind::Normal);
     assert!(toml.version_req.is_some());
-    let libc = dep(package, "libc");
-    assert!(libc.target.as_deref().unwrap().starts_with("cfg("));
 }
 
 // ------------------------------------------------------------ package table
